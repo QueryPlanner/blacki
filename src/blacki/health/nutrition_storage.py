@@ -723,53 +723,47 @@ class NutritionStorage(SqlStorage):
 
     async def retry_failed(self, user_id: str, health_user_id: str) -> int:
         """Requeue only current-account failures with a matching failed revision."""
-        async with self._lock:
-            await self._conn.execute("BEGIN")
-            try:
-                rows = await self._fetch_all(
+        async with self._write_transaction():
+            rows = await self._fetch_all(
+                """
+                SELECT meal_id, desired_revision
+                FROM nutrition_exports
+                WHERE telegram_user_id = ? AND health_user_id = ?
+                  AND status = 'failed' AND desired_revision IS NOT NULL
+                """,
+                (user_id, health_user_id),
+            )
+            requeued = 0
+            for row in rows:
+                revision = await self._fetch_one(
                     """
-                    SELECT meal_id, desired_revision
-                    FROM nutrition_exports
-                    WHERE telegram_user_id = ? AND health_user_id = ?
-                      AND status = 'failed' AND desired_revision IS NOT NULL
+                    SELECT sequence
+                    FROM nutrition_revisions
+                    WHERE meal_id = ? AND resource_name = ? AND state = 'failed'
+                    ORDER BY sequence DESC
+                    LIMIT 1
                     """,
-                    (user_id, health_user_id),
+                    (int(row["meal_id"]), row["desired_revision"]),
                 )
-                requeued = 0
-                for row in rows:
-                    revision = await self._fetch_one(
-                        """
-                        SELECT sequence
-                        FROM nutrition_revisions
-                        WHERE meal_id = ? AND resource_name = ? AND state = 'failed'
-                        ORDER BY sequence DESC
-                        LIMIT 1
-                        """,
-                        (int(row["meal_id"]), row["desired_revision"]),
-                    )
-                    if revision is None:
-                        continue
-                    await self._conn.execute(
-                        "UPDATE nutrition_revisions SET state = 'queued' "
-                        "WHERE sequence = ?",
-                        (int(revision["sequence"]),),
-                    )
-                    cursor = await self._conn.execute(
-                        """
-                        UPDATE nutrition_exports
-                        SET status = 'pending', attempts = 0, next_attempt = 0,
-                            error_code = NULL
-                        WHERE meal_id = ? AND status = 'failed'
-                          AND desired_revision = ?
-                        """,
-                        (int(row["meal_id"]), row["desired_revision"]),
-                    )
-                    requeued += cursor.rowcount
-                await self._conn.execute("COMMIT")
-                return requeued
-            except BaseException:
-                await self._rollback()
-                raise
+                if revision is None:
+                    continue
+                await self._conn.execute(
+                    "UPDATE nutrition_revisions SET state = 'queued' "
+                    "WHERE sequence = ?",
+                    (int(revision["sequence"]),),
+                )
+                cursor = await self._conn.execute(
+                    """
+                    UPDATE nutrition_exports
+                    SET status = 'pending', attempts = 0, next_attempt = 0,
+                        error_code = NULL
+                    WHERE meal_id = ? AND status = 'failed'
+                      AND desired_revision = ?
+                    """,
+                    (int(row["meal_id"]), row["desired_revision"]),
+                )
+                requeued += cursor.rowcount
+            return requeued
 
     async def get_backfill(
         self, user_id: str, health_user_id: str, version: int = BACKFILL_VERSION
@@ -880,24 +874,18 @@ class NutritionStorage(SqlStorage):
     ) -> bool:
         """Advance a claimed backfill in a short transaction."""
         reference_time = time.time() if now is None else now
-        async with self._lock:
-            await self._conn.execute("BEGIN")
-            try:
-                updated = await self._advance_backfill_unlocked(
-                    user_id,
-                    health_user_id,
-                    cursor_meal_id,
-                    queued_count=queued_count,
-                    skipped_count=skipped_count,
-                    version=version,
-                    now=reference_time,
-                    lease_seconds=lease_seconds,
-                )
-                await self._conn.execute("COMMIT")
-                return updated
-            except BaseException:
-                await self._rollback()
-                raise
+        async with self._write_transaction():
+            updated = await self._advance_backfill_unlocked(
+                user_id,
+                health_user_id,
+                cursor_meal_id,
+                queued_count=queued_count,
+                skipped_count=skipped_count,
+                version=version,
+                now=reference_time,
+                lease_seconds=lease_seconds,
+            )
+            return updated
 
     async def _advance_backfill_unlocked(
         self,
@@ -979,11 +967,10 @@ class NutritionStorage(SqlStorage):
             await self._conn.execute("BEGIN")
             try:
                 yield
+                await self._conn.execute("COMMIT")
             except BaseException:
                 await self._rollback()
                 raise
-            else:
-                await self._conn.execute("COMMIT")
 
     async def _rollback(self) -> None:
         """Roll back a transaction without hiding the original exception."""

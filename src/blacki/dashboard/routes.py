@@ -142,6 +142,14 @@ def _parse_int(
     return parsed
 
 
+def _parse_limit(raw: str) -> int:
+    return _parse_int(raw, default=_DEFAULT_LIMIT, minimum=1, maximum=_MAX_LIMIT)
+
+
+def _parse_offset(raw: str) -> int:
+    return _parse_int(raw, default=0, minimum=0, maximum=_MAX_OFFSET)
+
+
 def _parse_text(
     raw: str | None,
     *,
@@ -348,18 +356,8 @@ def create_dashboard_router(
         """List users with bounded pagination and optional text filtering."""
         try:
             search_value = _parse_text(search)
-            limit_value = _parse_int(
-                limit,
-                default=_DEFAULT_LIMIT,
-                minimum=1,
-                maximum=_MAX_LIMIT,
-            )
-            offset_value = _parse_int(
-                offset,
-                default=0,
-                minimum=0,
-                maximum=_MAX_OFFSET,
-            )
+            limit_value = _parse_limit(limit)
+            offset_value = _parse_offset(offset)
         except _InvalidDashboardQueryError:
             return _invalid_query()
         return await _store_response(
@@ -379,18 +377,8 @@ def create_dashboard_router(
         """List sessions for one user with bounded pagination."""
         try:
             user_value = _parse_text(user_id, required=True)
-            limit_value = _parse_int(
-                limit,
-                default=_DEFAULT_LIMIT,
-                minimum=1,
-                maximum=_MAX_LIMIT,
-            )
-            offset_value = _parse_int(
-                offset,
-                default=0,
-                minimum=0,
-                maximum=_MAX_OFFSET,
-            )
+            limit_value = _parse_limit(limit)
+            offset_value = _parse_offset(offset)
         except _InvalidDashboardQueryError:
             return _invalid_query()
         return await _store_response(
@@ -434,7 +422,7 @@ def create_dashboard_router(
         try:
             user = _parse_text(user_id, required=True)
             session = _parse_text(session_id, required=True)
-            start = _parse_int(offset, default=0, minimum=0, maximum=_MAX_OFFSET)
+            start = _parse_offset(offset)
             key = None
             if trace_id or span_id:
                 if not valid_capture_id(trace_id, span_id):
@@ -471,7 +459,7 @@ def create_dashboard_router(
             )
             if selected is not None and known_revision is None:
                 raise _InvalidDashboardQueryError
-            start = _parse_int(offset, default=0, minimum=0, maximum=_MAX_OFFSET)
+            start = _parse_offset(offset)
         except _InvalidDashboardQueryError:
             return _invalid_query()
         return await _store_response(
@@ -496,12 +484,7 @@ def create_dashboard_router(
         try:
             level_value = _parse_text(level, max_length=32)
             search_value = _parse_text(search)
-            limit_value = _parse_int(
-                limit,
-                default=_DEFAULT_LIMIT,
-                minimum=1,
-                maximum=_MAX_LIMIT,
-            )
+            limit_value = _parse_limit(limit)
         except _InvalidDashboardQueryError:
             return _invalid_query()
         return await _store_response(
@@ -525,12 +508,7 @@ def create_dashboard_router(
         try:
             status_value = _parse_text(status, max_length=32)
             search_value = _parse_text(search)
-            limit_value = _parse_int(
-                limit,
-                default=_DEFAULT_LIMIT,
-                minimum=1,
-                maximum=_MAX_LIMIT,
-            )
+            limit_value = _parse_limit(limit)
         except _InvalidDashboardQueryError:
             return _invalid_query()
         return await _store_response(

@@ -1261,87 +1261,17 @@ class TelegramBot:
         caption: str | None,
         sender_user_id: int | None,
     ) -> None:
-        """Send an image/* Telegram document to ADK as native image input."""
-        if file_size is not None and file_size > _MAX_NATIVE_IMAGE_BYTES:
-            await self._send_photo_error(
-                chat_id=chat_id,
-                message_thread_id=message_thread_id,
-                text="❌ The image is too large to process (10 MB maximum).",
-            )
-            return
-
-        session_identity = self._build_session_identity(
-            chat_id=str(chat_id),
+        """Send an image Telegram document to ADK as native image input."""
+        await self._handle_native_image(
+            chat_id=chat_id,
             message_thread_id=message_thread_id,
-        )
-        state = self._build_session_state(
-            chat_id=str(chat_id),
-            message_thread_id=message_thread_id,
-            conversation_key=session_identity.conversation_key,
-            chat_type=self._chat_type_context.get(),
+            file_id=file_id,
+            file_size=file_size,
+            caption=caption,
+            file_unique_id=file_unique_id,
             sender_user_id=sender_user_id,
+            file_name=file_name,
         )
-
-        try:
-            from blacki.tools.sandbox_images import inspect_image_bytes
-
-            await self.api.send_chat_action(
-                chat_id=chat_id,
-                action="upload_document",
-                message_thread_id=message_thread_id,
-            )
-            file_info = await self.api.get_file(file_id)
-            file_path_api = file_info.get("file_path")
-            if not file_path_api:
-                raise ValueError("Telegram did not return an image file path")
-            image_bytes = await self.api.download_file(file_path_api)
-            if not image_bytes:
-                raise ValueError("Telegram returned an empty image")
-            if len(image_bytes) > _MAX_NATIVE_IMAGE_BYTES:
-                raise ValueError("Telegram image exceeds the 10 MB limit")
-            metadata = inspect_image_bytes(image_bytes)
-
-            ingest, _, _ = await self._shield_attachment_ingest(
-                state=state,
-                owner_id=str(sender_user_id) if sender_user_id is not None else None,
-                display_name=file_name,
-                media_kind="document",
-                mime_type=metadata.mime_type,
-                telegram_file_unique_id=file_unique_id,
-                data=image_bytes,
-                materialize_in_sandbox=False,
-                timeout_seconds=_NATIVE_IMAGE_STORAGE_TIMEOUT_SECONDS,
-            )
-            if ingest.warning:
-                await self._send_storage_warning_best_effort(
-                    chat_id, message_thread_id, ingest.warning
-                )
-
-            prompt = (
-                caption.strip()
-                if caption and caption.strip()
-                else _DEFAULT_IMAGE_PROMPT
-            )
-            await self._run_turn_and_send_response(
-                session_identity=session_identity,
-                chat_id=chat_id,
-                message_thread_id=message_thread_id,
-                state=state,
-                message_text=prompt,
-                user_parts=(
-                    types.Part.from_text(text=prompt),
-                    types.Part.from_bytes(
-                        data=image_bytes, mime_type=metadata.mime_type
-                    ),
-                ),
-            )
-        except Exception:
-            logger.exception("Failed to handle Telegram image document")
-            await self._send_photo_error(
-                chat_id=chat_id,
-                message_thread_id=message_thread_id,
-                text="❌ Sorry, I failed to process the image.",
-            )
 
     async def _handle_voice_upload(
         self,
@@ -1442,11 +1372,36 @@ class TelegramBot:
         chat_type: ChatType | None = None,
     ) -> None:
         """Download a Telegram photo and send it to ADK as native image input."""
+        await self._handle_native_image(
+            chat_id=chat_id,
+            message_thread_id=message_thread_id,
+            file_id=file_id,
+            file_size=file_size,
+            caption=caption,
+            file_unique_id=file_unique_id,
+            sender_user_id=sender_user_id,
+            chat_type=chat_type,
+        )
+
+    async def _handle_native_image(
+        self,
+        *,
+        chat_id: int,
+        message_thread_id: int | None,
+        file_id: str,
+        file_size: int | None,
+        caption: str | None,
+        file_unique_id: str | None,
+        sender_user_id: int | None,
+        file_name: str | None = None,
+        chat_type: ChatType | None = None,
+    ) -> None:
+        label = "image" if file_name is not None else "photo"
         if file_size is not None and file_size > _MAX_NATIVE_IMAGE_BYTES:
             await self._send_photo_error(
                 chat_id=chat_id,
                 message_thread_id=message_thread_id,
-                text="❌ The photo is too large to process (10 MB maximum).",
+                text=f"❌ The {label} is too large to process (10 MB maximum).",
             )
             return
 
@@ -1461,21 +1416,26 @@ class TelegramBot:
             chat_type=chat_type or self._chat_type_context.get(),
             sender_user_id=sender_user_id,
         )
-
+        action = "upload_document" if file_name is not None else "typing"
         try:
             await self.api.send_chat_action(
-                chat_id=chat_id,
-                action="typing",
-                message_thread_id=message_thread_id,
+                chat_id=chat_id, action=action, message_thread_id=message_thread_id
             )
-            image_bytes = await self._download_and_validate_photo(file_id)
+            if file_name is None:
+                media_kind = "photo"
+                file_name = f"photo-{file_unique_id or file_id}.jpg"
+                image_bytes = await self._download_and_validate_photo(file_id)
+                mime_type = "image/jpeg"
+            else:
+                media_kind = "document"
+                image_bytes, mime_type = await self._download_image_document(file_id)
 
             ingest, _, _ = await self._shield_attachment_ingest(
                 state=state,
                 owner_id=str(sender_user_id) if sender_user_id is not None else None,
-                display_name=f"photo-{file_unique_id or file_id}.jpg",
-                media_kind="photo",
-                mime_type="image/jpeg",
+                display_name=file_name,
+                media_kind=media_kind,
+                mime_type=mime_type,
                 telegram_file_unique_id=file_unique_id,
                 data=image_bytes,
                 materialize_in_sandbox=False,
@@ -1486,30 +1446,40 @@ class TelegramBot:
                     chat_id, message_thread_id, ingest.warning
                 )
 
-            prompt = (
-                caption.strip()
-                if caption and caption.strip()
-                else _DEFAULT_IMAGE_PROMPT
-            )
-            user_parts = (
-                types.Part.from_text(text=prompt),
-                types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
-            )
+            prompt = (caption or "").strip() or _DEFAULT_IMAGE_PROMPT
             await self._run_turn_and_send_response(
                 session_identity=session_identity,
                 chat_id=chat_id,
                 message_thread_id=message_thread_id,
                 state=state,
                 message_text=prompt,
-                user_parts=user_parts,
+                user_parts=(
+                    types.Part.from_text(text=prompt),
+                    types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
+                ),
             )
         except Exception:
-            logger.exception("Failed to handle Telegram photo")
+            log_kind = "image document" if label == "image" else "photo"
+            logger.exception("Failed to handle Telegram %s", log_kind)
             await self._send_photo_error(
                 chat_id=chat_id,
                 message_thread_id=message_thread_id,
-                text="❌ Sorry, I failed to process the photo.",
+                text=f"❌ Sorry, I failed to process the {label}.",
             )
+
+    async def _download_image_document(self, file_id: str) -> tuple[bytes, str]:
+        from blacki.tools.sandbox_images import inspect_image_bytes
+
+        file_info = await self.api.get_file(file_id)
+        file_path_api = file_info.get("file_path")
+        if not file_path_api:
+            raise ValueError("Telegram did not return an image file path")
+        image_bytes = await self.api.download_file(file_path_api)
+        if not image_bytes:
+            raise ValueError("Telegram returned an empty image")
+        if len(image_bytes) > _MAX_NATIVE_IMAGE_BYTES:
+            raise ValueError("Telegram image exceeds the 10 MB limit")
+        return image_bytes, inspect_image_bytes(image_bytes).mime_type
 
     async def _send_photo_error(
         self,
@@ -1734,7 +1704,9 @@ class TelegramBot:
 
     async def _connect_health(self, message: Message) -> None:
         """Send a short-lived Google authorization link to a private chat."""
-        if not await self._health_command_ready(message):
+        if not await self._connector_command_ready(
+            message, "Google Health", configured=self.google_health_service is not None
+        ):
             return
         service = cast(GoogleHealthService, self.google_health_service)
         try:
@@ -1774,34 +1746,38 @@ class TelegramBot:
             )
         except (GoogleHealthOAuthError, ValueError):
             logger.exception("Failed to create Google Health authorization link")
-            await self._send_health_text(
+            await self._send_protected_text(
                 message,
                 "Google Health is not available for this chat right now.",
             )
 
     async def _send_health_summary(self, message: Message) -> None:
         """Send the latest normalized health summary without provider access."""
-        if not await self._health_command_ready(message):
+        if not await self._connector_command_ready(
+            message, "Google Health", configured=self.google_health_service is not None
+        ):
             return
         service = cast(GoogleHealthService, self.google_health_service)
         try:
             summary = await service.summary(f"telegram-chat-{message.chat.id}")
-            await self._send_health_text(message, format_health_summary(summary))
+            await self._send_protected_text(message, format_health_summary(summary))
         except GoogleHealthOAuthError:
-            await self._send_health_text(
+            await self._send_protected_text(
                 message,
                 "Google Health summaries are available only in a private chat.",
             )
         except Exception:
             logger.exception("Failed to read Google Health summary")
-            await self._send_health_text(
+            await self._send_protected_text(
                 message,
                 "I couldn't read your Google Health summary right now.",
             )
 
     async def _refresh_health(self, message: Message) -> None:
         """Fetch a bounded window of provider data and show the result."""
-        if not await self._health_command_ready(message):
+        if not await self._connector_command_ready(
+            message, "Google Health", configured=self.google_health_service is not None
+        ):
             return
         service = cast(GoogleHealthService, self.google_health_service)
         try:
@@ -1813,22 +1789,24 @@ class TelegramBot:
                 )
             else:
                 text = _format_health_sync_result(result)
-            await self._send_health_text(message, text)
+            await self._send_protected_text(message, text)
         except GoogleHealthOAuthError:
-            await self._send_health_text(
+            await self._send_protected_text(
                 message,
                 "Google Health refreshes are available only in a private chat.",
             )
         except Exception:
             logger.exception("Failed to refresh Google Health data")
-            await self._send_health_text(
+            await self._send_protected_text(
                 message,
                 "I couldn't refresh your Google Health data right now.",
             )
 
     async def _request_health_disconnect(self, message: Message) -> None:
         """Ask for a final Telegram click before disconnecting health sync."""
-        if not await self._health_command_ready(message):
+        if not await self._connector_command_ready(
+            message, "Google Health", configured=self.google_health_service is not None
+        ):
             return
         await self.api.send_message(
             chat_id=message.chat.id,
@@ -1858,24 +1836,21 @@ class TelegramBot:
             protect_content=True,
         )
 
-    async def _health_command_ready(self, message: Message) -> bool:
-        """Require a configured connector and a private Telegram chat."""
+    async def _connector_command_ready(
+        self, message: Message, name: str, *, configured: bool
+    ) -> bool:
+        """Require a private chat and a configured connector before proceeding."""
         if message.chat.type != ChatType.PRIVATE:
-            await self._send_health_text(
-                message,
-                "Google Health is available only in a private Telegram chat.",
-            )
-            return False
-        if self.google_health_service is None:
-            await self._send_health_text(
-                message,
-                "Google Health is not configured on this Blacki server yet.",
-            )
-            return False
-        return True
+            text = f"{name} is available only in a private Telegram chat."
+        elif not configured:
+            text = f"{name} is not configured on this Blacki server yet."
+        else:
+            return True
+        await self._send_protected_text(message, text)
+        return False
 
-    async def _send_health_text(self, message: Message, text: str) -> None:
-        """Send private health content with Telegram forwarding protection."""
+    async def _send_protected_text(self, message: Message, text: str) -> None:
+        """Send a text reply with Telegram forwarding protection."""
         await self.api.send_message(
             chat_id=message.chat.id,
             text=text,
@@ -1911,10 +1886,10 @@ class TelegramBot:
                 if deleted
                 else "Google Health was already disconnected."
             )
-            await self._send_health_text(query.message, text)
+            await self._send_protected_text(query.message, text)
         except Exception:
             logger.exception("Failed to disconnect Google Health")
-            await self._send_health_text(
+            await self._send_protected_text(
                 query.message,
                 "I couldn't finish disconnecting Google Health. Please try again.",
             )
@@ -1943,34 +1918,11 @@ class TelegramBot:
             protect_content=True,
         )
 
-    async def _gmail_command_ready(self, message: Message) -> bool:
-        """Require a configured Gmail service and private Telegram chat."""
-        if message.chat.type != ChatType.PRIVATE:
-            await self._send_gmail_text(
-                message,
-                "Gmail is available only in a private Telegram chat.",
-            )
-            return False
-        if self.gmail_oauth_service is None:
-            await self._send_gmail_text(
-                message,
-                "Gmail is not configured on this Blacki server yet.",
-            )
-            return False
-        return True
-
-    async def _send_gmail_text(self, message: Message, text: str) -> None:
-        """Send private Gmail status text with Telegram forwarding protection."""
-        await self.api.send_message(
-            chat_id=message.chat.id,
-            text=text,
-            message_thread_id=message.message_thread_id,
-            protect_content=True,
-        )
-
     async def _connect_gmail(self, message: Message) -> None:
         """Send a short-lived Google authorization link for Gmail to a private chat."""
-        if not await self._gmail_command_ready(message):
+        if not await self._connector_command_ready(
+            message, "Gmail", configured=self.gmail_oauth_service is not None
+        ):
             return
 
         from blacki.gmail import (
@@ -1984,7 +1936,7 @@ class TelegramBot:
                 f"telegram-chat-{message.chat.id}"
             )
         except GmailAlreadyConnectedError:
-            await self._send_gmail_text(
+            await self._send_protected_text(
                 message,
                 "Gmail is already connected for this private chat. Use "
                 "/disconnect_gmail before connecting another account.",
@@ -1992,7 +1944,7 @@ class TelegramBot:
             return
         except GmailCredentialError:
             logger.exception("Failed to create Gmail authorization link")
-            await self._send_gmail_text(
+            await self._send_protected_text(
                 message,
                 "Gmail is not available for this chat right now.",
             )
@@ -2023,7 +1975,9 @@ class TelegramBot:
 
     async def _disconnect_gmail(self, message: Message) -> None:
         """Ask for inline confirmation before disconnecting Gmail."""
-        if not await self._gmail_command_ready(message):
+        if not await self._connector_command_ready(
+            message, "Gmail", configured=self.gmail_oauth_service is not None
+        ):
             return
 
         await self.api.send_message(
@@ -2107,7 +2061,7 @@ class TelegramBot:
         except Exception:
             logger.exception("Failed to disconnect Gmail")
             text = "I couldn't finish disconnecting Gmail. Please try again."
-        await self._send_gmail_text(query.message, text)
+        await self._send_protected_text(query.message, text)
 
     async def notify_gmail_connected(
         self,

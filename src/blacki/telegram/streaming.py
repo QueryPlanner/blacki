@@ -109,42 +109,10 @@ class StreamSession:
         is_final: bool,
     ) -> None:
         text = self._full_text[:TELEGRAM_MESSAGE_LIMIT]
-        if not text:
+        if not text or text == self._last_sent_text:
             return
-
-        if text == self._last_sent_text:
-            return
-
-        if self._message_id is None:
-            try:
-                message = await self.api.send_message(
-                    chat_id=chat_id,
-                    text=text,
-                    message_thread_id=message_thread_id,
-                    parse_mode=ParseMode.MARKDOWN_V2,
-                )
-                self._message_id = message.message_id
-                self._last_sent_text = text
-                self._wrote_successfully = True
-                return
-            except TelegramApiError as e:
-                await self._handle_write_error(
-                    e,
-                    chat_id=chat_id,
-                    message_thread_id=message_thread_id,
-                    is_final=is_final,
-                )
-                return
-
         try:
-            await self.api.edit_message_text(
-                chat_id=chat_id,
-                message_id=self._message_id,
-                text=text,
-                parse_mode=ParseMode.MARKDOWN_V2,
-            )
-            self._last_sent_text = text
-            self._wrote_successfully = True
+            await self._write_markdown(chat_id, message_thread_id, text)
         except TelegramApiError as e:
             await self._handle_write_error(
                 e,
@@ -152,6 +120,27 @@ class StreamSession:
                 message_thread_id=message_thread_id,
                 is_final=is_final,
             )
+
+    async def _write_markdown(
+        self, chat_id: int, message_thread_id: int | None, text: str
+    ) -> None:
+        if self._message_id is None:
+            message = await self.api.send_message(
+                chat_id=chat_id,
+                text=text,
+                message_thread_id=message_thread_id,
+                parse_mode=ParseMode.MARKDOWN_V2,
+            )
+            self._message_id = message.message_id
+        else:
+            await self.api.edit_message_text(
+                chat_id=chat_id,
+                message_id=self._message_id,
+                text=text,
+                parse_mode=ParseMode.MARKDOWN_V2,
+            )
+        self._last_sent_text = text
+        self._wrote_successfully = True
 
     async def _handle_write_error(
         self,
@@ -166,53 +155,23 @@ class StreamSession:
             self._wrote_successfully = True
             return
 
+        retry_delay: float | None = None
         if error.error_code == 429 and error.retry_after:
-            await asyncio.sleep(error.retry_after)
-            try:
-                if self._message_id is None:
-                    message = await self.api.send_message(
-                        chat_id=chat_id,
-                        text=self._full_text[:TELEGRAM_MESSAGE_LIMIT],
-                        message_thread_id=message_thread_id,
-                        parse_mode=ParseMode.MARKDOWN_V2,
-                    )
-                    self._message_id = message.message_id
-                else:
-                    await self.api.edit_message_text(
-                        chat_id=chat_id,
-                        message_id=self._message_id,
-                        text=self._full_text[:TELEGRAM_MESSAGE_LIMIT],
-                        parse_mode=ParseMode.MARKDOWN_V2,
-                    )
-                self._last_sent_text = self._full_text[:TELEGRAM_MESSAGE_LIMIT]
-                self._wrote_successfully = True
-                return
-            except TelegramApiError:
-                logger.warning("Retry after rate limit failed")
+            retry_delay = error.retry_after
+            retry_failure = "Retry after rate limit failed"
+        elif 500 <= (error.error_code or 0) <= 599:
+            retry_delay = 1.0
+            retry_failure = "Retry after server error failed"
 
-        if 500 <= (error.error_code or 0) <= 599:
-            await asyncio.sleep(1.0)
+        if retry_delay is not None:
+            await asyncio.sleep(retry_delay)
             try:
-                if self._message_id is None:
-                    message = await self.api.send_message(
-                        chat_id=chat_id,
-                        text=self._full_text[:TELEGRAM_MESSAGE_LIMIT],
-                        message_thread_id=message_thread_id,
-                        parse_mode=ParseMode.MARKDOWN_V2,
-                    )
-                    self._message_id = message.message_id
-                else:
-                    await self.api.edit_message_text(
-                        chat_id=chat_id,
-                        message_id=self._message_id,
-                        text=self._full_text[:TELEGRAM_MESSAGE_LIMIT],
-                        parse_mode=ParseMode.MARKDOWN_V2,
-                    )
-                self._last_sent_text = self._full_text[:TELEGRAM_MESSAGE_LIMIT]
-                self._wrote_successfully = True
+                await self._write_markdown(
+                    chat_id, message_thread_id, self._full_text[:TELEGRAM_MESSAGE_LIMIT]
+                )
                 return
             except TelegramApiError:
-                logger.warning("Retry after server error failed")
+                logger.warning(retry_failure)
 
         logger.warning("Stream write failed: %s", error)
 
