@@ -85,7 +85,7 @@ _MAX_NATIVE_IMAGE_BYTES = 10 * 1024 * 1024
 _MAX_TELEGRAM_FILE_BYTES = 20 * 1024 * 1024
 _IMAGE_FILE_EXTENSIONS = frozenset({".bmp", ".gif", ".jpeg", ".jpg", ".png", ".webp"})
 _DEFAULT_IMAGE_PROMPT = "Describe this image."
-_MAX_ALBUM_PHOTOS = 10
+_MAX_ALBUM_ITEMS = 10
 _MAX_ALBUM_BYTES = 20 * 1024 * 1024
 _NATIVE_IMAGE_STORAGE_TIMEOUT_SECONDS = 5.0
 
@@ -573,8 +573,9 @@ class TelegramBot:
         if update.message is None:
             return
 
-        # Check if this update is part of a photo album
-        if update.message.photo and update.message.media_group_id is not None:
+        if update.message.media_group_id is not None and (
+            update.message.photo or update.message.document is not None
+        ):
             await self._album_buffer.add_message(update.message, update.update_id)
             return
 
@@ -586,16 +587,10 @@ class TelegramBot:
         )
 
         current_seq = update.update_id
-        turn_kind = (
-            "media"
-            if update.message.photo
-            or (
-                update.message.document is not None
-                and _is_image_document(update.message.document.mime_type)
-            )
-            else "text"
-        )
-        if _model_command_argument(update.message.text or ""):
+        turn_kind = "media" if update.message.photo else "text"
+        if update.message.document is not None:
+            turn_kind = "document"
+        elif _model_command_argument(update.message.text or ""):
             turn_kind = "settings"
 
         for active_album in self._album_buffer.get_active(chat_id, message_thread_id):
@@ -607,12 +602,7 @@ class TelegramBot:
                     if current_task is not None and current_task.cancelling() > 0:
                         raise
                 except Exception as exc:
-                    # A failed album turn already reports its own user-facing
-                    # error via _send_photo_error inside _handle_album_turn.
-                    # This wait only unblocks processing of the next message
-                    # in this conversation, so it must not raise on the
-                    # album's behalf, but it is logged at warning level (not
-                    # debug) so an unexpected failure here stays visible.
+                    # Let the next message proceed if the album turn failed.
                     logger.warning("Album buffer wait suppressed error: %s", exc)
 
         await self._run_sequenced_turn(
@@ -802,8 +792,9 @@ class TelegramBot:
             existing_task is not None
             and not existing_task.done()
             and seq >= existing_seq
-            and existing_kind != "settings"
-            and not (turn_kind == "media" and existing_kind == "media")
+            # A later message must not discard a document before it is saved.
+            and existing_kind not in {"settings", "document"}
+            and not (turn_kind in {"media", "document"} and existing_kind == "media")
         )
         if supersedes_existing and existing_task is not None:
             logger.info(
@@ -862,7 +853,7 @@ class TelegramBot:
                 self._handle_album_turn(album),
                 progress_chat_id=album.chat_id,
                 progress_thread_id=album.message_thread_id,
-                turn_kind="media",
+                turn_kind="document" if album.is_document_group else "media",
             )
         except asyncio.CancelledError:
             self._album_buffer.mark_retryable(album)
@@ -877,7 +868,7 @@ class TelegramBot:
                 album.future.set_result(None)
 
     async def _handle_album_turn(self, album: _BufferedAlbum) -> None:
-        """Download album images and run a single ADK turn.
+        """Process the album in one ADK turn.
 
         Resolves ``album.future`` before returning on every exit path, so
         this method is safe to call directly and does not rely on a caller
@@ -892,7 +883,10 @@ class TelegramBot:
                 elif any(_is_forwarded(message) for message in messages):
                     turn.message_id = None
             with wiki_turn(turn):
-                await self._run_album_turn(album)
+                if album.is_document_group:
+                    await self._run_document_album_turn(album)
+                else:
+                    await self._run_album_turn(album)
         finally:
             if album.future is not None and not album.future.done():
                 album.future.set_result(None)
@@ -903,13 +897,13 @@ class TelegramBot:
         message_thread_id = album.message_thread_id
         messages = sorted(album.messages, key=lambda item: item.message_id)
 
-        if len(messages) > _MAX_ALBUM_PHOTOS:
+        if len(messages) > _MAX_ALBUM_ITEMS:
             await self._send_photo_error(
                 chat_id=chat_id,
                 message_thread_id=message_thread_id,
                 text=(
                     f"❌ The album contains too many photos "
-                    f"({_MAX_ALBUM_PHOTOS} maximum)."
+                    f"({_MAX_ALBUM_ITEMS} maximum)."
                 ),
             )
             return
@@ -1053,6 +1047,142 @@ class TelegramBot:
                 chat_id=chat_id,
                 message_thread_id=message_thread_id,
                 text="❌ Sorry, I failed to process the photo.",
+            )
+
+    async def _run_document_album_turn(self, album: _BufferedAlbum) -> None:
+        """Give ADK the caption and every available document in one turn."""
+        from blacki.user_files.service import sanitize_display_name
+
+        chat_id = album.chat_id
+        thread_id = album.message_thread_id
+        if len(album.messages) > _MAX_ALBUM_ITEMS:
+            await self.api.send_message(
+                chat_id=chat_id,
+                message_thread_id=thread_id,
+                text=f"❌ The file group exceeds the {_MAX_ALBUM_ITEMS}-file limit.",
+            )
+            return
+
+        identity = self._build_session_identity(
+            chat_id=str(chat_id), message_thread_id=thread_id
+        )
+        sender = self._album_sender_user_id(album.messages)
+        owner_id = str(sender) if sender is not None else None
+        state = self._build_session_state(
+            chat_id=str(chat_id),
+            message_thread_id=thread_id,
+            conversation_key=identity.conversation_key,
+            chat_type=album.chat_type,
+            sender_user_id=sender,
+        )
+        available: list[str] = []
+        unavailable: list[str] = []
+        image_parts: list[types.Part] = []
+        image_bytes_total = 0
+        warnings: set[str] = set()
+        documents = (
+            (message, document)
+            for message in album.messages
+            if (document := message.document) is not None
+        )
+        for message, document in documents:
+            name = sanitize_display_name(document.file_name or "document")
+            try:
+                if _is_image_document(document.mime_type):
+                    if (document.file_size or 0) > _MAX_NATIVE_IMAGE_BYTES:
+                        raise ValueError("Telegram image exceeds the 10 MB limit")
+                    image, mime_type = await self._download_image_document(
+                        document.file_id
+                    )
+                    if image_bytes_total + len(image) > _MAX_ALBUM_BYTES:
+                        raise ValueError("Document group images exceed the 20 MB limit")
+                    ingest, _, _ = await self._shield_attachment_ingest(
+                        state=state,
+                        owner_id=owner_id,
+                        display_name=name,
+                        media_kind="document",
+                        mime_type=mime_type,
+                        telegram_file_unique_id=document.file_unique_id,
+                        data=image,
+                        materialize_in_sandbox=False,
+                        timeout_seconds=_NATIVE_IMAGE_STORAGE_TIMEOUT_SECONDS,
+                    )
+                    image_parts.extend(
+                        (
+                            types.Part.from_text(text=f"Image file: {name}"),
+                            types.Part.from_bytes(data=image, mime_type=mime_type),
+                        )
+                    )
+                    image_bytes_total += len(image)
+                    available.append(f"- {name} (attached image)")
+                else:
+                    ingest, path, _ = await self._ingest_telegram_file(
+                        state=state,
+                        owner_id=owner_id,
+                        file_id=document.file_id,
+                        file_unique_id=document.file_unique_id,
+                        file_name=name,
+                        file_size=document.file_size,
+                        mime_type=document.mime_type,
+                        media_kind="document",
+                        sandbox_message_id=message.message_id,
+                    )
+                    if path is not None:
+                        available.append(f"- {name} (sandbox path: {path})")
+                        logger.info(
+                            "File %s saved to sandbox for chat %s", name, chat_id
+                        )
+                    elif ingest.stored_file is not None:
+                        unavailable.append(f"- {name} was saved and can be restored.")
+                    else:
+                        unavailable.append(f"- {name} could not be processed.")
+                if ingest.warning:
+                    warnings.add(ingest.warning)
+            except Exception as exc:
+                logger.warning(
+                    "Telegram group attachment failed (%s)", type(exc).__name__
+                )
+                unavailable.append(f"- {name} could not be processed.")
+
+        for warning in sorted(warnings):
+            await self._send_storage_warning_best_effort(chat_id, thread_id, warning)
+        status = ""
+        if unavailable:
+            status = "\n".join(["Files I couldn't open", *unavailable])
+            await self._send_storage_warning_best_effort(chat_id, thread_id, status)
+        if not available:
+            return
+
+        lines = ["User uploaded these files:", *available]
+        if status:
+            lines.append(status)
+        lines.extend(
+            f"Caption provided by user: {message.caption.strip()}"
+            for message in album.messages
+            if message.caption and message.caption.strip()
+        )
+        prompt = "\n".join(lines)
+        try:
+            await self._run_turn_and_send_response(
+                session_identity=identity,
+                chat_id=chat_id,
+                message_thread_id=thread_id,
+                state=state,
+                message_text=prompt,
+                user_parts=(
+                    [types.Part.from_text(text=prompt), *image_parts]
+                    if image_parts
+                    else None
+                ),
+            )
+        except Exception as exc:
+            logger.warning(
+                "Telegram document group turn failed (%s)", type(exc).__name__
+            )
+            await self.api.send_message(
+                chat_id=chat_id,
+                message_thread_id=thread_id,
+                text="❌ I received the files, but couldn't complete the request.",
             )
 
     @staticmethod
@@ -1507,6 +1637,7 @@ class TelegramBot:
         data: bytes,
         materialize_in_sandbox: bool = True,
         timeout_seconds: float | None = None,
+        sandbox_message_id: int | None = None,
     ) -> tuple[IngestResult, str | None, str | None]:
         """Run attachment ingest, optionally bounding native-image storage."""
         from blacki.user_files.service import IngestResult
@@ -1521,6 +1652,7 @@ class TelegramBot:
                 telegram_file_unique_id=telegram_file_unique_id,
                 data=data,
                 materialize_in_sandbox=materialize_in_sandbox,
+                sandbox_message_id=sandbox_message_id,
             )
         )
         self._background_tasks.add(task)
@@ -1588,6 +1720,7 @@ class TelegramBot:
         telegram_file_unique_id: str | None,
         data: bytes,
         materialize_in_sandbox: bool = True,
+        sandbox_message_id: int | None = None,
     ) -> tuple[IngestResult, str | None, str | None]:
         """Persist an attachment when configured and create its sandbox copy."""
         from blacki.sandbox.manager import get_sandbox_manager
@@ -1626,10 +1759,16 @@ class TelegramBot:
         if sandbox is None:
             return ingest, None, str(result.get("error") or "Sandbox is unavailable")
         safe_name = sanitize_display_name(display_name)
-        if ingest.stored_file is not None:
+        if sandbox_message_id is not None:
+            safe_name = f"telegram-{sandbox_message_id}-{safe_name}"
+        elif ingest.stored_file is not None:
             safe_name = f"{ingest.stored_file.object_id}-{safe_name}"
         sandbox_path = f"/workspace/uploads/{safe_name}"
-        await sandbox.files.write_file(sandbox_path, data)
+        try:
+            await sandbox.files.write_file(sandbox_path, data)
+        except Exception as exc:
+            logger.warning("Sandbox attachment write failed (%s)", type(exc).__name__)
+            return ingest, None, "Sandbox could not save the attachment"
         return ingest, sandbox_path, None
 
     async def _send_storage_warning(
@@ -2285,33 +2424,21 @@ class TelegramBot:
         )
 
         try:
-            if file_size is not None and file_size > _MAX_TELEGRAM_FILE_BYTES:
-                raise ValueError("Telegram attachment exceeds the 20 MB limit")
             await self.api.send_chat_action(
                 chat_id=chat_id,
                 action="upload_document",
                 message_thread_id=message_thread_id,
             )
 
-            file_info = await self.api.get_file(file_id)
-            file_path_api = file_info.get("file_path")
-            if not file_path_api:
-                raise Exception("Failed to get file_path from Telegram API")
-
-            file_bytes = await self.api.download_file(file_path_api)
-            if not file_bytes:
-                raise ValueError("Telegram returned an empty attachment")
-            if len(file_bytes) > _MAX_TELEGRAM_FILE_BYTES:
-                raise ValueError("Telegram attachment exceeds the 20 MB limit")
-
-            ingest, sandbox_path, sandbox_error = await self._shield_attachment_ingest(
+            ingest, sandbox_path, sandbox_error = await self._ingest_telegram_file(
                 state=state,
                 owner_id=str(sender_user_id) if sender_user_id is not None else None,
-                display_name=file_name,
-                media_kind=media_kind,
+                file_id=file_id,
+                file_unique_id=file_unique_id,
+                file_name=file_name,
+                file_size=file_size,
                 mime_type=mime_type,
-                telegram_file_unique_id=file_unique_id,
-                data=file_bytes,
+                media_kind=media_kind,
             )
             if ingest.warning:
                 await self._send_storage_warning(
@@ -2366,6 +2493,43 @@ class TelegramBot:
                 message_thread_id=message_thread_id,
                 parse_mode=ParseMode.MARKDOWN_V2,
             )
+
+    async def _ingest_telegram_file(
+        self,
+        *,
+        state: dict[str, str],
+        owner_id: str | None,
+        file_id: str,
+        file_unique_id: str | None,
+        file_name: str,
+        file_size: int | None,
+        mime_type: str | None,
+        media_kind: str,
+        sandbox_message_id: int | None = None,
+    ) -> tuple[IngestResult, str | None, str | None]:
+        """Download one attachment within Telegram's limit and ingest it."""
+        if file_size is not None and file_size > _MAX_TELEGRAM_FILE_BYTES:
+            raise ValueError("Telegram attachment exceeds the 20 MB limit")
+        file_info = await self.api.get_file(file_id)
+        file_path = file_info.get("file_path")
+        if not file_path:
+            raise ValueError("Telegram did not return an attachment file path")
+        data = await self.api.download_file(file_path)
+        if not data:
+            raise ValueError("Telegram returned an empty attachment")
+        if len(data) > _MAX_TELEGRAM_FILE_BYTES:
+            raise ValueError("Telegram attachment exceeds the 20 MB limit")
+
+        return await self._shield_attachment_ingest(
+            state=state,
+            owner_id=owner_id,
+            display_name=file_name,
+            media_kind=media_kind,
+            mime_type=mime_type,
+            telegram_file_unique_id=file_unique_id,
+            data=data,
+            sandbox_message_id=sandbox_message_id,
+        )
 
     async def _run_user_turn_with_retry(
         self,
