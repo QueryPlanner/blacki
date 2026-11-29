@@ -198,19 +198,16 @@ class MiniAppService:
             return {"status": "ok", "message": "Card removed"}
         # Built-in widgets that change records only run on locked built-in pages, so a
         # page Blacki wrote can never put a misleading label on a destructive action.
-        if (
-            action in {"meal.edit", "meal.delete", "file.delete", "workout.save"}
-            and not builtin
-        ):
-            raise ActionError("this action is only available on built-in pages")
-        if action == "meal.edit":
-            return await self._edit_meal(user, args)
-        if action == "meal.delete":
-            return await self._delete_meal(user, args)
-        if action == "file.delete":
-            return await self._delete_file(user, args)
-        if action == "workout.save":
-            return await self._save_workout(user, args)
+        builtin_only = {
+            "meal.edit": self._edit_meal,
+            "meal.delete": self._delete_meal,
+            "file.delete": self._delete_file,
+            "workout.save": self._save_workout,
+        }
+        if action in builtin_only:
+            if not builtin:
+                raise ActionError("this action is only available on built-in pages")
+            return await builtin_only[action](user, args)
         if action == "prefs.theme":
             theme = args.get("theme")
             if not isinstance(theme, dict) or len(json.dumps(theme)) > 4000:
@@ -236,13 +233,8 @@ class MiniAppService:
             raise ActionError("tracker values are too large")
         storage = self.container.declarative_db_storage
         await storage.initialize()
-        async with self.container.conn.execute(
-            "SELECT query_type FROM saved_query_templates WHERE user_id = ? AND template_name = ?",  # noqa: E501
-            (user.chat_user_id, template),
-        ) as cursor:
-            row = await cursor.fetchone()
         # Only INSERT templates: a page must never run a stored UPDATE or DELETE.
-        if row is None or str(row[0]).upper() != "INSERT":
+        if await self._template_type(user, template) != "INSERT":
             raise ActionError("that tracker can't be logged from the app")
         try:
             await storage.execute_query_template(user.chat_user_id, template, values)
@@ -283,8 +275,6 @@ class MiniAppService:
     async def _edit_meal(
         self, user: MiniAppUser, args: dict[str, Any]
     ) -> dict[str, Any]:
-        from blacki.calories.service import get_meal_service
-
         meal_id, owner = await self._owned_meal(user, args.get("id"))
         updates: dict[str, Any] = {}
         raw_changes = args.get("changes")
@@ -311,27 +301,13 @@ class MiniAppService:
             updates["description"] = name
         if not updates:
             raise ActionError("nothing to save")
-        try:
-            _, status = await get_meal_service().mutate(
-                owner, private=True, entry_id=meal_id, updates=updates
-            )
-        except ValueError as exc:
-            raise ActionError(str(exc)) from exc
-        return {"status": "ok", "message": "Meal saved", "sync": status}
+        return await _mutate_meal(owner, meal_id, "Meal saved", updates=updates)
 
     async def _delete_meal(
         self, user: MiniAppUser, args: dict[str, Any]
     ) -> dict[str, Any]:
-        from blacki.calories.service import get_meal_service
-
         meal_id, owner = await self._owned_meal(user, args.get("id"))
-        try:
-            _, status = await get_meal_service().mutate(
-                owner, private=True, entry_id=meal_id
-            )
-        except ValueError as exc:
-            raise ActionError(str(exc)) from exc
-        return {"status": "ok", "message": "Meal deleted", "sync": status}
+        return await _mutate_meal(owner, meal_id, "Meal deleted")
 
     async def _delete_file(
         self, user: MiniAppUser, args: dict[str, Any]
@@ -525,22 +501,16 @@ class MiniAppService:
                         )
                     pages_in_script.add(block["target"])
                 prepared.append(await self._prepare_block(user, block, base_version))
+                continue
             except (LangError, CompileError) as exc:
                 errors = exc.errors if isinstance(exc, CompileError) else [exc]
                 lines = [_shift(e, block.get("offset", 0)) for e in errors]
-                return _not_saved(
-                    prepared,
-                    {"status": "error", "target": block.get("target"), "errors": lines},
-                )
             except (StaleVersionError, ValueError, LookupError) as exc:
-                return _not_saved(
-                    prepared,
-                    {
-                        "status": "error",
-                        "target": block.get("target"),
-                        "errors": [str(exc)],
-                    },
-                )
+                lines = [str(exc)]
+            return _not_saved(
+                prepared,
+                {"status": "error", "target": block.get("target"), "errors": lines},
+            )
         try:
             outcomes = await self.store.apply_writes([p.write for p in prepared])
         except WriteBatchError as failed:
@@ -663,6 +633,15 @@ class MiniAppService:
             page.result["warning"] = "not shown on the page: " + ", ".join(ir["unused"])
         return page
 
+    async def _template_type(self, user: MiniAppUser, name: str) -> str | None:
+        """Return a saved template's upper-case query type, if it exists."""
+        async with self.container.conn.execute(
+            "SELECT query_type FROM saved_query_templates WHERE user_id = ? AND template_name = ?",  # noqa: E501
+            (user.chat_user_id, name),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return None if row is None else str(row[0]).upper()
+
     async def _check_templates(self, user: MiniAppUser, ir: dict[str, Any]) -> None:
         """@Log needs an existing INSERT template and tracker reads a SELECT one."""
         needed: list[tuple[str, str]] = []
@@ -676,15 +655,24 @@ class MiniAppService:
             return
         await self.container.declarative_db_storage.initialize()
         for name, kind in needed:
-            async with self.container.conn.execute(
-                "SELECT query_type FROM saved_query_templates WHERE user_id = ? AND template_name = ?",  # noqa: E501
-                (user.chat_user_id, name),
-            ) as cursor:
-                row = await cursor.fetchone()
-            if row is None or str(row[0]).upper() != kind:
+            if await self._template_type(user, name) != kind:
                 raise ValueError(
                     f"template {name!r} must exist and be a {kind} template"
                 )
+
+
+async def _mutate_meal(
+    owner: str, meal_id: int, message: str, **changes: Any
+) -> dict[str, Any]:
+    from blacki.calories.service import get_meal_service
+
+    try:
+        _, status = await get_meal_service().mutate(
+            owner, private=True, entry_id=meal_id, **changes
+        )
+    except ValueError as exc:
+        raise ActionError(str(exc)) from exc
+    return {"status": "ok", "message": message, "sync": status}
 
 
 def _param_text(p: Any) -> str:

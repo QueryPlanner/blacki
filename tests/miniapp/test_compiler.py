@@ -482,13 +482,14 @@ def test_compiler_additional_branches() -> None:
     assert len(exc_info.value.errors) == 25
 
     # 93-94: _BailError on root
-    original_components = comp.COMPONENTS
-    try:
-        comp.COMPONENTS = {k: v for k, v in original_components.items() if k != "Page"}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            comp,
+            "COMPONENTS",
+            {k: v for k, v in comp.COMPONENTS.items() if k != "Page"},
+        )
         with pytest.raises(CompileError, match="unknown part 'Page'"):
             compile_program(parse('root = Page("T", [Text("Hi")])'))
-    finally:
-        comp.COMPONENTS = original_components
 
     # 218: negative number literal in _literal_value
     ir_neg = compile_program(
@@ -524,8 +525,6 @@ def test_compiler_additional_branches() -> None:
 
     # 320: implicit_source validation error (e.g. testing invalid params
     # via mock/custom ComponentSpec)
-    import blacki.miniapp.compiler as comp
-
     dummy_spec = ComponentSpec(
         "DummyBadImplicit",
         "Data",
@@ -534,28 +533,25 @@ def test_compiler_additional_branches() -> None:
         implicit_source="health.sleep",
         implicit_params={"days": "999"},
     )
-    original_components = comp.COMPONENTS
-    try:
-        comp.COMPONENTS = {**original_components, "DummyBadImplicit": dummy_spec}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            comp, "COMPONENTS", {**comp.COMPONENTS, "DummyBadImplicit": dummy_spec}
+        )
         with pytest.raises(
             CompileError, match="health.sleep days must be a whole number 1..90"
         ):
             compile_program(parse('root = Page("T", [DummyBadImplicit()])'))
-    finally:
-        comp.COMPONENTS = original_components
 
     # 388-392: bool parameter validation failure
     dummy_bool = ComponentSpec(
         "DummyBool", "Control", "doc", (Param("flag", "bool", required=True),)
     )
-    try:
-        comp.COMPONENTS = {**original_components, "DummyBool": dummy_bool}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(comp, "COMPONENTS", {**comp.COMPONENTS, "DummyBool": dummy_bool})
         with pytest.raises(CompileError, match="DummyBool flag must be true or false"):
             compile_program(parse('root = Page("T", [DummyBool(123)])'))
         ir_bool = compile_program(parse('root = Page("T", [DummyBool(true)])'))
         assert ir_bool["root"]["props"]["children"][0]["props"]["flag"] is True
-    finally:
-        comp.COMPONENTS = original_components
 
     # 463: field shorthand Ref: x: date
     # In KeyBars: KeyBars(sleep, "date", "asleep") vs KeyBars(sleep, date, asleep)
@@ -594,8 +590,8 @@ def test_compiler_additional_branches() -> None:
             Param("data", "query", required=True),
         ),
     )
-    try:
-        comp.COMPONENTS = {**original_components, "DummyPred": dummy_pred}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(comp, "COMPONENTS", {**comp.COMPONENTS, "DummyPred": dummy_pred})
         with pytest.raises(CompileError, match="DummyPred data must name a Query"):
             compile_program(
                 parse(
@@ -603,21 +599,17 @@ def test_compiler_additional_branches() -> None:
                     "not_a_query = 123"
                 )
             )
-    finally:
-        comp.COMPONENTS = original_components
 
     # 512: unsupported param kind
     dummy_unk = ComponentSpec(
         "DummyUnk", "Data", "doc", (Param("unknown", "unknown_kind", required=True),)
     )
-    try:
-        comp.COMPONENTS = {**original_components, "DummyUnk": dummy_unk}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(comp, "COMPONENTS", {**comp.COMPONENTS, "DummyUnk": dummy_unk})
         with pytest.raises(
             CompileError, match="DummyUnk unknown has an unsupported kind"
         ):
             compile_program(parse('root = Page("T", [DummyUnk(1)])'))
-    finally:
-        comp.COMPONENTS = original_components
 
     # 523-524: _query_ref with inline Query (success and failure)
     ir_inline_q = compile_program(
@@ -650,8 +642,8 @@ def test_compiler_additional_branches() -> None:
             Param("data", "query", required=True),
         ),
     )
-    try:
-        comp.COMPONENTS = {**original_components, "DummyAny": dummy_any}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(comp, "COMPONENTS", {**comp.COMPONENTS, "DummyAny": dummy_any})
         ir_any = compile_program(
             parse(
                 'q = Query("tracker", {template: "water"})\n'
@@ -662,8 +654,6 @@ def test_compiler_additional_branches() -> None:
             ir_any["root"]["props"]["children"][0]["props"]["cond"]["l"]["f"]
             == "arbitrary_field"
         )
-    finally:
-        comp.COMPONENTS = original_components
 
     # 592-593: _expr when node cannot be used as value (e.g. ListExpr in expr position)
     with pytest.raises(CompileError, match="this can't be used as a value"):
@@ -674,13 +664,10 @@ def test_compiler_additional_branches() -> None:
     from blacki.miniapp.catalog import FunctionSpec
 
     dummy_fn = FunctionSpec("DummyFn", "doc", "sig")
-    orig_functions = comp.FUNCTIONS
-    try:
-        comp.FUNCTIONS = {**orig_functions, "DummyFn": dummy_fn}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(comp, "FUNCTIONS", {**comp.FUNCTIONS, "DummyFn": dummy_fn})
         with pytest.raises(CompileError, match="DummyFn can't be used here"):
             compile_program(parse('root = Page("T", [Stat("S", DummyFn())])'))
-    finally:
-        comp.FUNCTIONS = orig_functions
 
     # 706: action kwargs
     ir_act_kw = compile_program(
@@ -693,10 +680,7 @@ def test_compiler_additional_branches() -> None:
     # 713: action optional param omitted (when p.required is False)
 
     dummy_act = ActionSpec("DummyAct", "doc", (Param("opt", "text", required=False),))
-    original_actions = comp.ACTIONS
-    try:
-        comp.ACTIONS = {**original_actions, "DummyAct": dummy_act}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(comp, "ACTIONS", {**comp.ACTIONS, "DummyAct": dummy_act})
         ir_act = compile_program(parse('root = Page("T", [Button("B", @DummyAct())])'))
         assert ir_act["root"]["props"]["children"][0]["props"]["action"]["args"] == {}
-    finally:
-        comp.ACTIONS = original_actions

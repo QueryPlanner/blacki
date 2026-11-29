@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import math
 from datetime import UTC, datetime, time, timedelta
+from functools import partial
 from typing import Any
 
 from blacki.container import AppContainer, get_container
@@ -293,19 +294,18 @@ class MealService:
         if not health_user_id:
             return "authorization_required"
 
+        enqueue = partial(
+            nutrition.enqueue,
+            meal_id=entry_id,
+            owner_id=user_id,
+            telegram_user_id=canonical or user_id,
+            health_user_id=health_user_id,
+        )
         if entry is None:
             target = await self._latest_remote_resource(
                 nutrition, entry_id, health_user_id
             )
-            await nutrition.enqueue(
-                meal_id=entry_id,
-                owner_id=user_id,
-                telegram_user_id=canonical or user_id,
-                health_user_id=health_user_id,
-                payload=None,
-                operation="delete",
-                target_resource_name=target,
-            )
+            await enqueue(payload=None, operation="delete", target_resource_name=target)
         else:
             payload = nutrition_payload(entry)
             if previous is not None and (
@@ -326,28 +326,14 @@ class MealService:
                     nutrition, entry_id, health_user_id
                 )
                 if target is not None:
-                    await nutrition.enqueue(
-                        meal_id=entry_id,
-                        owner_id=user_id,
-                        telegram_user_id=canonical or user_id,
-                        health_user_id=health_user_id,
-                        payload=None,
-                        operation="delete",
-                        target_resource_name=target,
+                    await enqueue(
+                        payload=None, operation="delete", target_resource_name=target
                     )
-            await nutrition.enqueue(
-                meal_id=entry_id,
-                owner_id=user_id,
-                telegram_user_id=canonical or user_id,
-                health_user_id=health_user_id,
-                payload=payload,
-                operation="upsert",
-            )
+            await enqueue(payload=payload, operation="upsert")
 
         if eligible:
             return "pending"
-        await container_execute(
-            self.container.conn,
+        await self.container.conn.execute(
             "UPDATE nutrition_exports SET status = ? WHERE meal_id = ?",
             ("authorization_required", entry_id),
         )
@@ -378,11 +364,6 @@ class MealService:
             return None
         resource_name = await latest_remote_resource(meal_id, health_user_id)
         return str(resource_name) if resource_name is not None else None
-
-
-async def container_execute(conn: Any, query: str, params: tuple[Any, ...]) -> None:
-    """Execute a mutation using the caller's already-held transaction."""
-    await conn.execute(query, params)
 
 
 def _nutrition_authorized(connection: Any | None) -> bool:

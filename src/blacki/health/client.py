@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -19,8 +18,6 @@ from .config import (
     GOOGLE_HEALTH_TOKEN_URL,
     GoogleHealthConfig,
 )
-
-logger = logging.getLogger(__name__)
 
 
 class GoogleHealthApiError(RuntimeError):
@@ -328,17 +325,7 @@ class GoogleHealthClient:
                 error_code="transport_error",
                 transport=True,
             ) from exc
-        payload = _json_object(
-            response, retry_after_seconds=_retry_after_seconds(response)
-        )
-        if response.status_code >= 400:
-            _raise_provider_error(
-                payload,
-                response.status_code,
-                token_endpoint=True,
-                retry_after_seconds=_retry_after_seconds(response),
-            )
-        return payload
+        return _checked_payload(response, token_endpoint=True)
 
     async def _api_request(
         self,
@@ -368,17 +355,7 @@ class GoogleHealthClient:
                 error_code="transport_error",
                 transport=True,
             ) from exc
-        payload = _json_object(
-            response, retry_after_seconds=_retry_after_seconds(response)
-        )
-        if response.status_code >= 400:
-            _raise_provider_error(
-                payload,
-                response.status_code,
-                token_endpoint=False,
-                retry_after_seconds=_retry_after_seconds(response),
-            )
-        return payload
+        return _checked_payload(response, token_endpoint=False)
 
     async def _ensure_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -416,6 +393,22 @@ def _parse_token_response(
         refresh_token=refresh_token if isinstance(refresh_token, str) else None,
         scopes=scopes,
     )
+
+
+def _checked_payload(
+    response: httpx.Response, *, token_endpoint: bool
+) -> dict[str, Any]:
+    """Decode a JSON object and raise a safe error for an HTTP failure."""
+    retry_after_seconds = _retry_after_seconds(response)
+    payload = _json_object(response, retry_after_seconds=retry_after_seconds)
+    if response.status_code >= 400:
+        _raise_provider_error(
+            payload,
+            response.status_code,
+            token_endpoint=token_endpoint,
+            retry_after_seconds=retry_after_seconds,
+        )
+    return payload
 
 
 def _json_object(
@@ -567,7 +560,8 @@ def _filter_for_data_type(data_type: str, start_time: str, end_time: str) -> str
             f'sleep.interval.end_time >= "{start_time}" AND '
             f'sleep.interval.end_time < "{end_time}"'
         )
+    filter_name = data_type.replace("-", "_")
     return (
-        f'{data_type.replace("-", "_")}.interval.start_time >= "{start_time}" AND '
-        f'{data_type.replace("-", "_")}.interval.start_time < "{end_time}"'
+        f'{filter_name}.interval.start_time >= "{start_time}" AND '
+        f'{filter_name}.interval.start_time < "{end_time}"'
     )

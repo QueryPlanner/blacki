@@ -74,6 +74,19 @@ async def service() -> AsyncGenerator[MiniAppService]:
     await conn.close()
 
 
+def _client(
+    config: MiniAppConfig,
+    *,
+    with_bot: bool = True,
+    client_ip: str = "127.0.0.1",
+    base_url: str = "http://localhost:8090",
+) -> AsyncClient:
+    """Build a test client for a fresh Mini App with the given settings."""
+    app = create_miniapp_app(config, bot_token="123456:ABC-DEF" if with_bot else None)
+    transport = ASGITransport(app=app, client=(client_ip, 12345))
+    return AsyncClient(transport=transport, base_url=base_url)
+
+
 @pytest.fixture
 def config() -> MiniAppConfig:
     return MiniAppConfig(
@@ -173,11 +186,7 @@ async def test_is_strict_loopback() -> None:
 
 @pytest.mark.asyncio
 async def test_routes_static_and_root(config: MiniAppConfig) -> None:
-    app = create_miniapp_app(config, bot_token="123456:ABC-DEF")
-    transport = ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with AsyncClient(
-        transport=transport, base_url="http://localhost:8090"
-    ) as client:
+    async with _client(config) as client:
         # Root redirect
         r_root = await client.get("/", follow_redirects=False)
         assert r_root.status_code == 307
@@ -197,11 +206,7 @@ async def test_routes_static_and_root(config: MiniAppConfig) -> None:
 
 @pytest.mark.asyncio
 async def test_session_dev_and_telegram(config: MiniAppConfig) -> None:
-    app = create_miniapp_app(config, bot_token="123456:ABC-DEF")
-    transport = ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with AsyncClient(
-        transport=transport, base_url="http://localhost:8090"
-    ) as client:
+    async with _client(config) as client:
         # 1. Dev shortcut success (the dev user still needs access)
         hooks.authorize = _authorizer(True)
         r_dev = await client.post("/miniapp/api/session", json={"dev": True})
@@ -213,22 +218,14 @@ async def test_session_dev_and_telegram(config: MiniAppConfig) -> None:
 
         # 2. Dev shortcut failure when disabled
         cfg_no_dev = MiniAppConfig(dev_telegram_user_id=None)
-        app_no_dev = create_miniapp_app(cfg_no_dev, bot_token="123456:ABC-DEF")
-        transport_no_dev = ASGITransport(app=app_no_dev, client=("127.0.0.1", 12345))
-        async with AsyncClient(
-            transport=transport_no_dev, base_url="http://localhost:8090"
-        ) as client_no_dev:
+        async with _client(cfg_no_dev) as client_no_dev:
             r_dev_off = await client_no_dev.post(
                 "/miniapp/api/session", json={"dev": True}
             )
             assert r_dev_off.status_code == 403
 
         # 3. Telegram init_data without bot token configured
-        app_no_bot = create_miniapp_app(config, bot_token=None)
-        transport_no_bot = ASGITransport(app=app_no_bot, client=("127.0.0.1", 12345))
-        async with AsyncClient(
-            transport=transport_no_bot, base_url="http://localhost:8090"
-        ) as client_no_bot:
+        async with _client(config, with_bot=False) as client_no_bot:
             r_no_bot = await client_no_bot.post(
                 "/miniapp/api/session", json={"dev": False, "init_data": "some_data"}
             )
@@ -262,11 +259,7 @@ async def test_dev_sign_in_requires_explicit_opt_in() -> None:
     """A dev user id alone, from a real loopback caller, must not sign in."""
     off = MiniAppConfig(dev_telegram_user_id=12345, allow_dev_sign_in=False)
     hooks.authorize = _authorizer(True)
-    app = create_miniapp_app(off, bot_token="123456:ABC-DEF")
-    transport = ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with AsyncClient(
-        transport=transport, base_url="http://localhost:8090"
-    ) as client:
+    async with _client(off) as client:
         response = await client.post("/miniapp/api/session", json={"dev": True})
     assert response.status_code == 403
 
@@ -291,9 +284,9 @@ async def test_dev_sign_in_refused_for_remote_or_proxied_callers(
     extra_headers: dict[str, str],
 ) -> None:
     hooks.authorize = _authorizer(True)
-    app = create_miniapp_app(config, bot_token="123456:ABC-DEF")
-    transport = ASGITransport(app=app, client=(client_ip, 12345))
-    async with AsyncClient(transport=transport, base_url=f"http://{host}") as client:
+    async with _client(
+        config, client_ip=client_ip, base_url=f"http://{host}"
+    ) as client:
         response = await client.post(
             "/miniapp/api/session", json={"dev": True}, headers=extra_headers
         )
@@ -310,21 +303,13 @@ async def test_dev_sign_in_rewritten_loopback_host_relies_on_opt_in_flag(
     stay off whenever a proxy fronts the Mini App port.
     """
     hooks.authorize = _authorizer(True)
-    on = create_miniapp_app(config, bot_token="123456:ABC-DEF")
-    transport = ASGITransport(app=on, client=("127.0.0.1", 12345))
-    async with AsyncClient(
-        transport=transport, base_url="http://localhost:8090"
-    ) as client:
+    async with _client(config) as client:
         assert (
             await client.post("/miniapp/api/session", json={"dev": True})
         ).status_code == 200
 
     off = MiniAppConfig(dev_telegram_user_id=12345, allow_dev_sign_in=False)
-    off_app = create_miniapp_app(off, bot_token="123456:ABC-DEF")
-    off_transport = ASGITransport(app=off_app, client=("127.0.0.1", 12345))
-    async with AsyncClient(
-        transport=off_transport, base_url="http://localhost:8090"
-    ) as client:
+    async with _client(off) as client:
         assert (
             await client.post("/miniapp/api/session", json={"dev": True})
         ).status_code == 403
@@ -337,11 +322,7 @@ async def test_dev_sign_in_still_needs_access(
 ) -> None:
     """The opted-in dev identity is subject to the same access check."""
     hooks.authorize = None if authorizer is None else _authorizer(authorizer)
-    app = create_miniapp_app(config, bot_token="123456:ABC-DEF")
-    transport = ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with AsyncClient(
-        transport=transport, base_url="http://localhost:8090"
-    ) as client:
+    async with _client(config) as client:
         response = await client.post("/miniapp/api/session", json={"dev": True})
     assert response.status_code == 403
     assert response.json() == {"error": "no access"}
@@ -352,11 +333,7 @@ async def test_dev_user_loses_access_when_revoked(
     config: MiniAppConfig, service: MiniAppService
 ) -> None:
     """Dev sessions get no bypass: revoking access ends them on the next request."""
-    app = create_miniapp_app(config, bot_token="123456:ABC-DEF")
-    transport = ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with AsyncClient(
-        transport=transport, base_url="http://localhost:8090"
-    ) as client:
+    async with _client(config) as client:
         hooks.authorize = _authorizer(True)
         token = (await client.post("/miniapp/api/session", json={"dev": True})).json()[
             "token"
@@ -372,11 +349,7 @@ async def test_dev_user_loses_access_when_revoked(
 async def test_auth_headers_and_revocation(
     config: MiniAppConfig, service: MiniAppService
 ) -> None:
-    app = create_miniapp_app(config, bot_token="123456:ABC-DEF")
-    transport = ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with AsyncClient(
-        transport=transport, base_url="http://localhost:8090"
-    ) as client:
+    async with _client(config) as client:
         # Missing auth header
         r_no_auth = await client.get("/miniapp/api/nav")
         assert r_no_auth.status_code == 401
@@ -422,11 +395,7 @@ async def test_pages_and_cards_endpoints(
     config: MiniAppConfig, service: MiniAppService
 ) -> None:
     hooks.authorize = _authorizer(True)
-    app = create_miniapp_app(config, bot_token="123456:ABC-DEF")
-    transport = ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with AsyncClient(
-        transport=transport, base_url="http://localhost:8090"
-    ) as client:
+    async with _client(config) as client:
         r_sess = await client.post("/miniapp/api/session", json={"dev": True})
         token = r_sess.json()["token"]
         headers = {"Authorization": f"Bearer {token}"}
@@ -470,11 +439,7 @@ async def test_pages_and_cards_endpoints(
 @pytest.mark.asyncio
 async def test_action_endpoint(config: MiniAppConfig, service: MiniAppService) -> None:
     hooks.authorize = _authorizer(True)
-    app = create_miniapp_app(config, bot_token="123456:ABC-DEF")
-    transport = ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with AsyncClient(
-        transport=transport, base_url="http://localhost:8090"
-    ) as client:
+    async with _client(config) as client:
         r_sess = await client.post("/miniapp/api/session", json={"dev": True})
         token = r_sess.json()["token"]
         headers = {"Authorization": f"Bearer {token}"}

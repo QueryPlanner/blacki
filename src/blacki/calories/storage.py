@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import logging
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -12,11 +11,6 @@ from blacki.health.config import (
     telegram_chat_id_for_health_user,
 )
 from blacki.storage.base import SqlStorage
-
-if TYPE_CHECKING:
-    import asyncio
-
-    import aiosqlite
 
 _ALLOWED_UPDATE_COLUMNS = frozenset(
     {
@@ -30,8 +24,6 @@ _ALLOWED_UPDATE_COLUMNS = frozenset(
         "logged_date",
     }
 )
-
-logger = logging.getLogger(__name__)
 
 
 class CalorieEntry(BaseModel):
@@ -64,9 +56,6 @@ class DailySummary(BaseModel):
 class SqliteCalorieStorage(SqlStorage):
     """Storage for calorie tracking using SQLite via aiosqlite."""
 
-    def __init__(self, conn: aiosqlite.Connection, lock: asyncio.Lock) -> None:
-        super().__init__(conn, lock)
-
     async def _create_tables(self) -> None:
         await self._conn.execute("""
             CREATE TABLE IF NOT EXISTS calorie_logs (
@@ -89,7 +78,7 @@ class SqliteCalorieStorage(SqlStorage):
 
     async def add_entry(self, entry: CalorieEntry) -> int:
         """Insert a calorie entry and return its new row ID."""
-        rid = await self._execute(
+        return await self._execute(
             """
             INSERT INTO calorie_logs
                 (
@@ -110,7 +99,6 @@ class SqliteCalorieStorage(SqlStorage):
                 entry.logged_date,
             ),
         )
-        return rid
 
     async def health_backfill_high_water(self, health_user_id: str) -> int:
         """Return the current meal ID high-water mark for one private chat."""
@@ -185,37 +173,15 @@ class SqliteCalorieStorage(SqlStorage):
         )
 
         entries = [self._row_to_entry(r) for r in rows]
-
-        summary = DailySummary(date=date_str, entry_count=len(entries), entries=entries)
-
-        has_protein = False
-        has_carbs = False
-        has_fat = False
-
-        summary.total_protein_g = 0
-        summary.total_carbs_g = 0
-        summary.total_fat_g = 0
-
-        for e in entries:
-            summary.total_calories += e.calories
-            if e.protein_g is not None:
-                has_protein = True
-                summary.total_protein_g += e.protein_g
-            if e.carbs_g is not None:
-                has_carbs = True
-                summary.total_carbs_g += e.carbs_g
-            if e.fat_g is not None:
-                has_fat = True
-                summary.total_fat_g += e.fat_g
-
-        if not has_protein:
-            summary.total_protein_g = None
-        if not has_carbs:
-            summary.total_carbs_g = None
-        if not has_fat:
-            summary.total_fat_g = None
-
-        return summary
+        return DailySummary(
+            date=date_str,
+            total_calories=sum(e.calories for e in entries),
+            total_protein_g=_sum_known([e.protein_g for e in entries]),
+            total_carbs_g=_sum_known([e.carbs_g for e in entries]),
+            total_fat_g=_sum_known([e.fat_g for e in entries]),
+            entry_count=len(entries),
+            entries=entries,
+        )
 
     async def get_date_range_summary(
         self, user_id: str, start_date: str, end_date: str
@@ -239,28 +205,20 @@ class SqliteCalorieStorage(SqlStorage):
             (user_id, start_date, end_date),
         )
 
-        summaries = []
-        for r in rows:
-            summaries.append(
-                DailySummary(
-                    date=str(r["logged_date"]),
-                    total_calories=int(r["total_calories"])
-                    if r["total_calories"] is not None
-                    else 0,
-                    total_protein_g=float(r["total_protein_g"])
-                    if r["total_protein_g"] is not None
-                    else None,
-                    total_carbs_g=float(r["total_carbs_g"])
-                    if r["total_carbs_g"] is not None
-                    else None,
-                    total_fat_g=float(r["total_fat_g"])
-                    if r["total_fat_g"] is not None
-                    else None,
-                    entry_count=int(r["entry_count"]),
-                    entries=[],
-                )
+        return [
+            DailySummary(
+                date=str(r["logged_date"]),
+                total_calories=int(r["total_calories"])
+                if r["total_calories"] is not None
+                else 0,
+                total_protein_g=_optional_float(r["total_protein_g"]),
+                total_carbs_g=_optional_float(r["total_carbs_g"]),
+                total_fat_g=_optional_float(r["total_fat_g"]),
+                entry_count=int(r["entry_count"]),
+                entries=[],
             )
-        return summaries
+            for r in rows
+        ]
 
     async def update_entry(self, entry_id: int, user_id: str, **fields: Any) -> bool:
         """Update a specific calorie entry."""
@@ -301,9 +259,9 @@ class SqliteCalorieStorage(SqlStorage):
             user_id=row["user_id"],
             description=row["description"],
             calories=int(row["calories"]),
-            protein_g=float(row["protein_g"]) if row["protein_g"] is not None else None,
-            carbs_g=float(row["carbs_g"]) if row["carbs_g"] is not None else None,
-            fat_g=float(row["fat_g"]) if row["fat_g"] is not None else None,
+            protein_g=_optional_float(row["protein_g"]),
+            carbs_g=_optional_float(row["carbs_g"]),
+            fat_g=_optional_float(row["fat_g"]),
             meal_type=row["meal_type"],
             logged_at=row["logged_at"],
             logged_date=str(row["logged_date"]),
@@ -330,3 +288,13 @@ def _is_private_health_user_id(health_user_id: str) -> bool:
     """Reject group-chat identities before any historical meal query."""
     chat_id = telegram_chat_id_for_health_user(health_user_id)
     return chat_id is not None and chat_id > 0
+
+
+def _optional_float(value: Any) -> float | None:
+    return float(value) if value is not None else None
+
+
+def _sum_known(values: list[float | None]) -> float | None:
+    """Sum the known values, or return None when every value is unknown."""
+    known = [value for value in values if value is not None]
+    return sum(known) if known else None

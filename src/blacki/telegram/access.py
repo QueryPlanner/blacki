@@ -3,16 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 from blacki.storage.base import SqlStorage
 from blacki.utils.timezone import now_utc
-
-if TYPE_CHECKING:
-    import asyncio
-
-    import aiosqlite
-
 
 AuthorizationSource = Literal["legacy", "passphrase"]
 
@@ -28,9 +22,6 @@ class TelegramIdentity:
 
 class TelegramAccessStorage(SqlStorage):
     """Persist Telegram authorization and dashboard-only identity labels."""
-
-    def __init__(self, conn: aiosqlite.Connection, lock: asyncio.Lock) -> None:
-        super().__init__(conn, lock)
 
     async def _create_tables(self) -> None:
         await self._conn.executescript("""

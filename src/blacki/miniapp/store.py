@@ -192,11 +192,8 @@ class MiniAppStore(SqlStorage):
             for r in rows
         ]
         home = next(p for p in pages if p["id"] == AGENT_HOME_PAGE)
-        return (
-            [p for p in pages if p is not home][:5]
-            + [home]
-            + [p for p in pages if p is not home][5:]
-        )
+        others = [p for p in pages if p is not home]
+        return [*others[:5], home, *others[5:]]
 
     async def get_page(self, owner: str, page_id: str) -> dict[str, Any] | None:
         """Return an agent page's current row, or None if it doesn't exist."""
@@ -245,15 +242,15 @@ class MiniAppStore(SqlStorage):
         return version
 
     async def delete_page(self, owner: str, page_id: str) -> bool:
-        try:
-            await self._single(PageDelete(owner, page_id))
-        except LookupError:
-            return False
-        return True
+        return await self._found(PageDelete(owner, page_id))
 
     async def move_page(self, owner: str, page_id: str, position: int) -> bool:
+        return await self._found(PageMove(owner, page_id, position))
+
+    async def _found(self, write: PageDelete | PageMove) -> bool:
+        """Run a delete or move; False when the page doesn't exist."""
         try:
-            await self._single(PageMove(owner, page_id, position))
+            await self._single(write)
         except LookupError:
             return False
         return True

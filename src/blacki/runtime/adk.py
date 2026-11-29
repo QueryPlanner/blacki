@@ -128,28 +128,31 @@ def _pending_confirmations(session: Session) -> list[PendingConfirmation]:
     pending: list[PendingConfirmation] = []
     for event in session.events:
         for function_call in event.get_function_calls():
+            confirmation = _confirmation_from_call(function_call)
             if (
-                function_call.name != _CONFIRMATION_FUNCTION
-                or not function_call.id
-                or function_call.id in answered_ids
+                confirmation is not None
+                and confirmation.interrupt_id not in answered_ids
             ):
-                continue
-            args = function_call.args or {}
-            original = args.get("originalFunctionCall")
-            if not isinstance(original, dict):
-                continue
-            tool_name = original.get("name")
-            tool_args = original.get("args", {})
-            if not isinstance(tool_name, str) or not isinstance(tool_args, dict):
-                continue
-            pending.append(
-                PendingConfirmation(
-                    interrupt_id=function_call.id,
-                    tool_name=tool_name,
-                    tool_args=tool_args,
-                )
-            )
+                pending.append(confirmation)
     return pending
+
+
+def _confirmation_from_call(
+    function_call: types.FunctionCall,
+) -> PendingConfirmation | None:
+    """Return the confirmation request a function call carries, if any."""
+    if function_call.name != _CONFIRMATION_FUNCTION or not function_call.id:
+        return None
+    original = (function_call.args or {}).get("originalFunctionCall")
+    if not isinstance(original, dict):
+        return None
+    tool_name = original.get("name")
+    tool_args = original.get("args", {})
+    if not isinstance(tool_name, str) or not isinstance(tool_args, dict):
+        return None
+    return PendingConfirmation(
+        interrupt_id=function_call.id, tool_name=tool_name, tool_args=tool_args
+    )
 
 
 def _format_confirmation(
@@ -251,9 +254,7 @@ def build_session_db_kwargs(env: ServerEnv) -> dict[str, Any]:
     a single connection and ignores pool settings.
     """
     session_uri = build_session_service_uri(env)
-    is_sqlite = session_uri is None or session_uri.startswith("sqlite")
-
-    if is_sqlite:
+    if session_uri is None or session_uri.startswith("sqlite"):
         return {"connect_args": {"timeout": 15}}
     return {}
 
@@ -363,10 +364,7 @@ class AdkRuntime:
         """
         existing_session = await self._get_latest_session(locator=locator)
         if existing_session is not None:
-            if state:
-                for key, value in state.items():
-                    existing_session.state[key] = value
-
+            existing_session.state.update(state or {})
             return existing_session
 
         return await self._create_versioned_session(
@@ -543,33 +541,9 @@ class AdkRuntime:
                     )
 
                 for function_call in event_function_calls:
-                    if function_call.name != _CONFIRMATION_FUNCTION:
-                        continue
-                    args = function_call.args or {}
-                    original = args.get("originalFunctionCall")
-                    if (
-                        not function_call.id
-                        or not isinstance(original, dict)
-                        or not isinstance(original.get("name"), str)
-                        or not isinstance(original.get("args", {}), dict)
-                    ):
-                        continue
-                    pending_after_turn.append(
-                        PendingConfirmation(
-                            interrupt_id=function_call.id,
-                            tool_name=original["name"],
-                            tool_args=original.get("args", {}),
-                        )
-                    )
-
-                has_function_call = (
-                    event.content is not None
-                    and event.content.parts
-                    and any(
-                        getattr(p, "function_call", None) is not None
-                        for p in event.content.parts
-                    )
-                )
+                    confirmation = _confirmation_from_call(function_call)
+                    if confirmation is not None:
+                        pending_after_turn.append(confirmation)
 
                 if event.content and event.content.parts:
                     event_thoughts = _thought_text(event.content.parts)
@@ -580,7 +554,7 @@ class AdkRuntime:
                             partial_thoughts = event_thoughts
                         else:
                             thoughts_parts.append(event_thoughts)
-                    if event_content and not has_function_call:
+                    if event_content and not event_function_calls:
                         if event.partial:
                             partial_content = event_content
                         else:
@@ -634,10 +608,7 @@ class AdkRuntime:
         matching_sessions = [
             session
             for session in response.sessions
-            if _matches_session_prefix(
-                session_id=session.id,
-                session_id_prefix=locator.session_id_prefix,
-            )
+            if session.id.startswith(version_prefix)
             and session.id.removeprefix(version_prefix).isdigit()
         ]
         if not matching_sessions:
@@ -716,17 +687,12 @@ def create_adk_runtime(
     agent_app: App | None = None,
 ) -> AdkRuntime:
     """Create a shared ADK runtime using the current environment config."""
-    session_service_uri = build_session_service_uri(env)
-    session_db_kwargs = build_session_db_kwargs(env)
     session_service = create_session_service(
-        session_service_uri=session_service_uri,
-        session_db_kwargs=session_db_kwargs,
+        session_service_uri=build_session_service_uri(env),
+        session_db_kwargs=build_session_db_kwargs(env),
         agent_dir=env.agent_dir,
     )
-    return AdkRuntime(
-        session_service=session_service,
-        agent_app=agent_app,
-    )
+    return AdkRuntime(session_service=session_service, agent_app=agent_app)
 
 
 def _build_session_state(
@@ -741,10 +707,6 @@ def _build_session_state(
 
 def _build_versioned_session_id(*, session_id_prefix: str, version: int) -> str:
     return f"{session_id_prefix}{SESSION_VERSION_SEPARATOR}{version}"
-
-
-def _matches_session_prefix(*, session_id: str, session_id_prefix: str) -> bool:
-    return session_id.startswith(f"{session_id_prefix}{SESSION_VERSION_SEPARATOR}")
 
 
 def _extract_session_version(*, session_id: str, session_id_prefix: str) -> int:

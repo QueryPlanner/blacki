@@ -109,24 +109,20 @@ class ResponsesRequest:
             "store": False,
             "stream": stream,
         }
-        if self.instructions is not None:
-            kwargs["instructions"] = self.instructions
-        if self.tools:
-            kwargs["tools"] = self.tools
-        if self.tool_choice is not None:
-            kwargs["tool_choice"] = self.tool_choice
-        if self.reasoning is not None:
-            kwargs["reasoning"] = dict(self.reasoning)
-        if self.max_output_tokens is not None:
-            kwargs["max_output_tokens"] = self.max_output_tokens
-        if self.temperature is not None:
-            kwargs["temperature"] = self.temperature
-        if self.top_p is not None:
-            kwargs["top_p"] = self.top_p
-        if self.extra_body:
-            kwargs["extra_body"] = dict(self.extra_body)
-        if self.extra_headers:
-            kwargs["extra_headers"] = dict(self.extra_headers)
+        optional: dict[str, Any] = {
+            "instructions": self.instructions,
+            "tools": self.tools or None,
+            "tool_choice": self.tool_choice,
+            "reasoning": None if self.reasoning is None else dict(self.reasoning),
+            "max_output_tokens": self.max_output_tokens,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "extra_body": dict(self.extra_body) if self.extra_body else None,
+            "extra_headers": dict(self.extra_headers) if self.extra_headers else None,
+        }
+        kwargs.update(
+            (key, value) for key, value in optional.items() if value is not None
+        )
         return kwargs
 
 
@@ -348,16 +344,15 @@ def _system_instruction_text(value: object) -> str | None:
         return None
     if isinstance(value, str):
         text = value.strip()
-        return text or None
-    if isinstance(value, types.Content):
+    elif isinstance(value, types.Content):
         text = _join_text_parts(value.parts or [])
-        return text or None
-    if isinstance(value, (list, tuple)):
+    elif isinstance(value, (list, tuple)):
         text = _join_text_parts(value)
-        return text or None
-    raise OpenAIRequestError(
-        f"Unsupported system_instruction type: {type(value).__name__}"
-    )
+    else:
+        raise OpenAIRequestError(
+            f"Unsupported system_instruction type: {type(value).__name__}"
+        )
+    return text or None
 
 
 def _join_text_parts(parts: Sequence[types.Part]) -> str:
@@ -611,14 +606,14 @@ def _insert_missing_tool_results(
     pending: list[str],
 ) -> None:
     logger.warning("Missing tool results for call_id(s): %s", ", ".join(pending))
-    for call_id in pending:
-        items.append(
-            {
-                "type": _FUNCTION_CALL_OUTPUT,
-                "call_id": call_id,
-                "output": _MISSING_TOOL_RESULT,
-            }
-        )
+    items.extend(
+        {
+            "type": _FUNCTION_CALL_OUTPUT,
+            "call_id": call_id,
+            "output": _MISSING_TOOL_RESULT,
+        }
+        for call_id in pending
+    )
 
 
 def _tool_choice(config: types.GenerateContentConfig) -> str | dict[str, Any] | None:

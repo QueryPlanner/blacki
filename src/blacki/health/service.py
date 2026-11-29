@@ -6,7 +6,7 @@ import hashlib
 import logging
 import secrets
 from dataclasses import dataclass
-from datetime import UTC, datetime, time, timedelta
+from datetime import timedelta
 from typing import Any
 
 from blacki.utils.timezone import now_utc
@@ -92,7 +92,7 @@ class GoogleHealthService:
         health_user_id = _canonical_user_id(telegram_user_id)
         state = secrets.token_urlsafe(32)
         await self.storage.store_oauth_state(
-            hashlib.sha256(state.encode("utf-8")).hexdigest(),
+            _hash_state(state),
             health_user_id,
             expires_at=now_utc()
             + timedelta(seconds=self.config.oauth_state_ttl_seconds),
@@ -110,9 +110,7 @@ class GoogleHealthService:
         """Validate state, exchange code, resolve identity, and store credentials."""
         if not state:
             raise GoogleHealthOAuthError("OAuth state is missing")
-        authorization = await self.storage.consume_oauth_state(
-            hashlib.sha256(state.encode("utf-8")).hexdigest()
-        )
+        authorization = await self.storage.consume_oauth_state(_hash_state(state))
         if authorization is None:
             raise GoogleHealthOAuthError("OAuth state is invalid or expired")
         user_id, consent_version = authorization
@@ -162,18 +160,12 @@ class GoogleHealthService:
         """Revoke the remote token best-effort, then delete local health data."""
         user_id = _canonical_user_id(telegram_user_id)
         connection = await self.storage.get_connection(user_id)
-        if connection is not None and connection.encrypted_refresh_token is not None:
+        refresh_token = self._decrypt_existing_token(connection)
+        if refresh_token is not None:
             try:
-                refresh_token = self.config.cipher.decrypt(
-                    connection.encrypted_refresh_token
-                )
-            except TokenEncryptionError:
-                refresh_token = None
-            if refresh_token is not None:
-                try:
-                    await self.client.revoke_token(refresh_token)
-                except GoogleHealthApiError:
-                    logger.warning("Google Health remote token revocation failed")
+                await self.client.revoke_token(refresh_token)
+            except GoogleHealthApiError:
+                logger.warning("Google Health remote token revocation failed")
         return await self.storage.delete_connection(user_id)
 
     async def _sync_result(
@@ -191,6 +183,15 @@ class GoogleHealthService:
             telegram_user_id=telegram_user_id,
             google_health_sync=counts,
             **fields,
+        )
+
+    async def _require_reauthorization(
+        self, user_id: str, error_code: str
+    ) -> SyncResult:
+        """Pause a connection until the user authorizes Google Health again."""
+        await self.storage.mark_reauthorization_required(user_id, error_code)
+        return await self._sync_result(
+            status="reauthorization_required", telegram_user_id=user_id
         )
 
     async def refresh_user(
@@ -238,12 +239,7 @@ class GoogleHealthService:
                 connection.encrypted_refresh_token
             )
         except TokenEncryptionError:
-            await self.storage.mark_reauthorization_required(
-                user_id, "stored_token_invalid"
-            )
-            return await self._sync_result(
-                status="reauthorization_required", telegram_user_id=user_id
-            )
+            return await self._require_reauthorization(user_id, "stored_token_invalid")
 
         try:
             token = await self.client.refresh_access_token(refresh_token)
@@ -254,20 +250,12 @@ class GoogleHealthService:
                 exc.status_code,
                 exc.error_code,
             )
-            await self.storage.mark_reauthorization_required(
+            return await self._require_reauthorization(
                 user_id, exc.error_code or "authorization_required"
-            )
-            return await self._sync_result(
-                status="reauthorization_required", telegram_user_id=user_id
             )
         except GoogleHealthApiError as exc:
             if exc.error_code == "invalid_grant":
-                await self.storage.mark_reauthorization_required(
-                    user_id, "invalid_grant"
-                )
-                return await self._sync_result(
-                    status="reauthorization_required", telegram_user_id=user_id
-                )
+                return await self._require_reauthorization(user_id, "invalid_grant")
             logger.warning(
                 "Google Health token refresh failed: status_code=%s error_code=%s",
                 exc.status_code,
@@ -298,11 +286,8 @@ class GoogleHealthService:
                 if exc.status_code == 403:
                     unavailable.append(data_type)
                     continue
-                await self.storage.mark_reauthorization_required(
+                return await self._require_reauthorization(
                     user_id, exc.error_code or "authorization_required"
-                )
-                return await self._sync_result(
-                    status="reauthorization_required", telegram_user_id=user_id
                 )
             except GoogleHealthApiError as exc:
                 logger.warning(
@@ -495,14 +480,13 @@ def _canonical_user_id(user_id: str) -> str:
     return canonical
 
 
+def _hash_state(state: str) -> str:
+    return hashlib.sha256(state.encode("utf-8")).hexdigest()
+
+
 def _sync_window(days: int) -> tuple[str, str]:
-    safe_days = max(1, min(days, 14))
-    current = now_utc()
-    start = datetime.combine(
-        current.date() - timedelta(days=safe_days - 1), time.min, tzinfo=UTC
-    )
-    end = datetime.combine(current.date() + timedelta(days=1), time.min, tzinfo=UTC)
-    return _timestamp(start), _timestamp(end)
+    start_date, end_date = _date_window(days)
+    return f"{start_date}T00:00:00Z", f"{end_date}T00:00:00Z"
 
 
 def _date_window(days: int) -> tuple[str, str]:
@@ -514,43 +498,29 @@ def _date_window(days: int) -> tuple[str, str]:
     )
 
 
-def _timestamp(value: datetime) -> str:
-    return value.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
-
-
 def _build_trends(summaries: list[dict[str, Any]]) -> dict[str, Any]:
-    trends: dict[str, Any] = {}
-    for key in (
-        "steps",
-        "active_minutes",
-        "active_zone_minutes",
-        "resting_heart_rate_bpm",
-    ):
-        values = [
-            day[key]
-            for day in summaries
-            if isinstance(day, dict) and isinstance(day.get(key), (int, float))
-        ]
-        if values:
-            trends[key] = {
-                "average": round(sum(values) / len(values), 1),
-                "latest": values[-1],
-                "days_with_data": len(values),
-            }
-    sleep_values = [
-        minutes
-        for day in summaries
-        if isinstance(day, dict)
-        for minutes in [_sleep_minutes_in_day(day)]
-        if minutes is not None
+    days = [day for day in summaries if isinstance(day, dict)]
+    series: dict[str, list[Any]] = {
+        key: [day[key] for day in days if isinstance(day.get(key), (int, float))]
+        for key in (
+            "steps",
+            "active_minutes",
+            "active_zone_minutes",
+            "resting_heart_rate_bpm",
+        )
+    }
+    series["sleep_minutes"] = [
+        minutes for day in days if (minutes := _sleep_minutes_in_day(day)) is not None
     ]
-    if sleep_values:
-        trends["sleep_minutes"] = {
-            "average": round(sum(sleep_values) / len(sleep_values), 1),
-            "latest": sleep_values[-1],
-            "days_with_data": len(sleep_values),
+    return {
+        key: {
+            "average": round(sum(values) / len(values), 1),
+            "latest": values[-1],
+            "days_with_data": len(values),
         }
-    return trends
+        for key, values in series.items()
+        if values
+    }
 
 
 def _sleep_minutes_in_day(day: dict[str, Any]) -> int | None:

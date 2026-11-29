@@ -140,16 +140,11 @@ class AlbumBuffer:
 
         loop = asyncio.get_running_loop()
         album.debounce_handle = loop.call_later(
-            _ALBUM_DEBOUNCE_SECONDS,
-            self._on_debounce_expired,
-            album,
+            _ALBUM_DEBOUNCE_SECONDS, self._on_debounce_expired, album
         )
 
-        try:
-            if album.future is not None:
-                await asyncio.shield(album.future)
-        except asyncio.CancelledError:
-            raise
+        if album.future is not None:
+            await asyncio.shield(album.future)
 
     async def _max_wait(self, album: _BufferedAlbum) -> None:
         """Flush the album after the maximum wait timeout."""
@@ -179,21 +174,24 @@ class AlbumBuffer:
             return
         album.processed = True
 
+        key = self._release(album)
+        key_message_ids = {message.message_id for message in album.messages}
+        if key_message_ids:
+            self._inflight_message_ids[key] = key_message_ids
+
+        self._on_flush(album)
+
+    def _release(self, album: _BufferedAlbum) -> tuple[int, int | None, str]:
+        """Drop an album from the buffer, cancel its timers, and return its key."""
         key = (album.chat_id, album.message_thread_id, album.media_group_id)
         self._buffers.pop(key, None)
-
         if album.debounce_handle is not None:
             album.debounce_handle.cancel()
             album.debounce_handle = None
         if album.max_wait_task is not None:
             album.max_wait_task.cancel()
             album.max_wait_task = None
-
-        key_message_ids = {message.message_id for message in album.messages}
-        if key_message_ids:
-            self._inflight_message_ids[key] = key_message_ids
-
-        self._on_flush(album)
+        return key
 
     def mark_completed(self, album: _BufferedAlbum) -> None:
         """Suppress retries after the flushed album finishes successfully."""
@@ -213,17 +211,7 @@ class AlbumBuffer:
 
     def cleanup(self, album: _BufferedAlbum) -> None:
         """Cancel timers and tasks and release a buffered album."""
-        key = (album.chat_id, album.message_thread_id, album.media_group_id)
-        self._buffers.pop(key, None)
-
-        if album.debounce_handle is not None:
-            album.debounce_handle.cancel()
-            album.debounce_handle = None
-
-        if album.max_wait_task is not None:
-            album.max_wait_task.cancel()
-            album.max_wait_task = None
-
+        self._release(album)
         if album.future is not None and not album.future.done():
             album.future.cancel()
 

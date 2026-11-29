@@ -90,16 +90,9 @@ class SettingsMenu:
         """Send the compact model-and-thinking settings panel."""
         profile = await self._load_profile(chat_id)
         text, reply_markup = self._build_model_menu(profile)
-        try:
-            await self._api.send_message(
-                chat_id=chat_id,
-                text=text,
-                parse_mode=ParseMode.MARKDOWN_V2,
-                message_thread_id=message_thread_id,
-                reply_markup=reply_markup,
-            )
-        except Exception:
-            logger.exception("Failed to send model menu")
+        await self._send_menu(
+            chat_id, message_thread_id, text, reply_markup, "Failed to send model menu"
+        )
 
     async def send_thinking_menu(
         self, chat_id: int, message_thread_id: int | None
@@ -107,6 +100,22 @@ class SettingsMenu:
         """Send the reasoning-effort menu for the effective model."""
         profile = await self._load_profile(chat_id)
         text, reply_markup = await self._build_thinking_menu(profile)
+        await self._send_menu(
+            chat_id,
+            message_thread_id,
+            text,
+            reply_markup,
+            "Failed to send thinking menu",
+        )
+
+    async def _send_menu(
+        self,
+        chat_id: int,
+        message_thread_id: int | None,
+        text: str,
+        reply_markup: InlineKeyboardMarkup,
+        failure_log: str,
+    ) -> None:
         try:
             await self._api.send_message(
                 chat_id=chat_id,
@@ -116,7 +125,7 @@ class SettingsMenu:
                 reply_markup=reply_markup,
             )
         except Exception:
-            logger.exception("Failed to send thinking menu")
+            logger.exception(failure_log)
 
     async def set_model(
         self, chat_id: int, message_thread_id: int | None, model_id: str
@@ -181,23 +190,19 @@ class SettingsMenu:
         current_display_name = self._model_display_name(effective_model)
         current_thinking = self._reasoning_display(profile)
 
-        buttons: list[list[InlineKeyboardButton]] = []
-
-        buttons.append(
+        buttons = [
             [
                 InlineKeyboardButton(
                     text=f"🧠 Thinking: {current_thinking}",
                     callback_data=_SETTINGS_THINKING,
                 )
-            ]
-        )
-        buttons.append(
+            ],
             [
                 InlineKeyboardButton(
                     text="↩️ Reset settings", callback_data=_SETTINGS_RESET
                 )
-            ]
-        )
+            ],
+        ]
 
         text = format_for_telegram(
             "⚙️ **Inference settings**\n\n"
@@ -263,10 +268,7 @@ class SettingsMenu:
                 query.id, text="Model preset expired. Use /model <model-id>."
             )
             return
-        if action == "reasoning" and value not in {
-            _INHERIT_REASONING,
-            *tuple(_REASONING_LABELS),
-        }:
+        if action == "reasoning" and value not in _REASONING_LABELS:
             await self._api.answer_callback_query(
                 query.id, text="Unknown thinking option"
             )
@@ -430,9 +432,7 @@ class SettingsMenu:
     def _reasoning_display(self, profile: InferenceProfile) -> str:
         """Render the profile's current reasoning setting."""
         reasoning = profile.reasoning
-        if reasoning is None:
-            return _REASONING_LABELS[_INHERIT_REASONING]
-        value = self._effort_value(reasoning.effort)
+        value = None if reasoning is None else self._effort_value(reasoning.effort)
         if value is None:
             return _REASONING_LABELS[_INHERIT_REASONING]
         return _REASONING_LABELS.get(value, value.title())

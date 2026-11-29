@@ -11,7 +11,7 @@ import httpx
 
 from blacki.container import get_container
 
-from .client import HTTP_TIMEOUT_SECONDS, GmailService, exchange_code_for_tokens
+from .client import GmailService, _LazyHttpClient, exchange_code_for_tokens
 from .config import (
     GMAIL_STATE_TTL_SECONDS,
     GmailConfig,
@@ -41,7 +41,7 @@ class GmailOAuthCompletion:
     connected: bool
 
 
-class GmailOAuthService:
+class GmailOAuthService(_LazyHttpClient):
     """Create and complete OAuth flows against one shared Gmail configuration."""
 
     def __init__(
@@ -51,16 +51,10 @@ class GmailOAuthService:
         *,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
+        super().__init__(http_client)
         self.config = config
         self.storage = storage
-        self._http_client = http_client
-        self._owns_http_client = http_client is None
         self._gmail_service: GmailService | None = None
-
-    async def _client(self) -> httpx.AsyncClient:
-        if self._http_client is None:
-            self._http_client = httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS)
-        return self._http_client
 
     async def _service(self) -> GmailService:
         if self._gmail_service is None:
@@ -138,9 +132,7 @@ class GmailOAuthService:
         if self._gmail_service is not None:
             await self._gmail_service.close()
             self._gmail_service = None
-        if self._owns_http_client and self._http_client is not None:
-            await self._http_client.aclose()
-            self._http_client = None
+        await super().close()
 
 
 async def begin_gmail_authorization(

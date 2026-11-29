@@ -16,8 +16,8 @@ import os
 import re
 import sqlite3
 from collections import defaultdict, deque
-from collections.abc import Iterable, Iterator, Mapping
-from contextlib import ExitStack
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -101,40 +101,28 @@ def _parse_timestamp(value: Any) -> float | None:
     """Parse ADK/SQLite timestamps without raising on damaged rows."""
     if isinstance(value, bool) or value is None:
         return None
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            return _normalize_epoch_seconds(float(text))
+        except ValueError:
+            pass
+        try:
+            value = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
     if isinstance(value, (int, float)):
         try:
-            numeric = float(value)
+            return _normalize_epoch_seconds(float(value))
         except (OverflowError, TypeError, ValueError):
             return None
-        return _normalize_epoch_seconds(numeric)
     if isinstance(value, datetime):
         parsed = value if value.tzinfo else value.replace(tzinfo=UTC)
         try:
             return _normalize_epoch_seconds(parsed.timestamp())
         except (OSError, OverflowError, ValueError):
             return None
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    if not text:
-        return None
-    number: float | None
-    try:
-        number = float(text)
-    except ValueError:
-        number = None
-    if number is not None:
-        return _normalize_epoch_seconds(number)
-    try:
-        parsed_dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed_dt.tzinfo is None:
-        parsed_dt = parsed_dt.replace(tzinfo=UTC)
-    try:
-        return _normalize_epoch_seconds(parsed_dt.timestamp())
-    except (OSError, OverflowError, ValueError):
-        return None
+    return None
 
 
 def _normalize_epoch_seconds(value: float) -> float | None:
@@ -186,10 +174,7 @@ def _parse_json_object(value: Any) -> tuple[dict[str, Any], bool]:
     if isinstance(value, Mapping):
         return dict(value), False
     if isinstance(value, (bytes, bytearray, memoryview)):
-        try:
-            value = bytes(value).decode("utf-8", errors="replace")
-        except (TypeError, ValueError):  # pragma: no cover - bytes always decode
-            return {}, True
+        value = bytes(value).decode("utf-8", errors="replace")
     if not isinstance(value, str):
         return {}, value is not None
     try:
@@ -211,6 +196,20 @@ def _row_value(row: sqlite3.Row, name: str) -> Any:
 def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
     rows = connection.execute(f"PRAGMA table_info({table})").fetchall()
     return {str(row[1]) for row in rows}
+
+
+@contextmanager
+def _readonly_connection(path: Path) -> Iterator[sqlite3.Connection]:
+    # mode=ro and query_only keep the dashboard from creating tables, running
+    # migrations, or mutating the bot's active databases.
+    uri = f"file:{quote(path.resolve().as_posix(), safe='/')}?mode=ro"
+    connection = sqlite3.connect(uri, uri=True, timeout=1.0, isolation_level=None)
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA query_only = ON")
+        yield connection
+    finally:
+        connection.close()
 
 
 def _select_table_rows(
@@ -251,6 +250,17 @@ def _select_table_rows(
     return list(connection.execute(query, parameters).fetchall())
 
 
+_LEGACY_EVENT_COLUMNS = (
+    "author",
+    "content",
+    "usage_metadata",
+    "error_code",
+    "error_message",
+    "partial",
+    "turn_complete",
+)
+
+
 def _load_snapshot_sync(path: Path, app_name: str) -> _Snapshot:
     warnings: list[str] = []
     sessions: list[_SessionRow] = []
@@ -263,33 +273,21 @@ def _load_snapshot_sync(path: Path, app_name: str) -> _Snapshot:
     except OSError:
         return _Snapshot((), (), (DEGRADED_DATABASE_WARNING,))
 
-    connection: sqlite3.Connection | None = None
     try:
-        # The URI intentionally uses mode=ro.  No dashboard operation can
-        # create tables, run migrations, or mutate the bot's active database.
-        uri = f"file:{quote(path.resolve().as_posix(), safe='/')}?mode=ro"
-        connection = sqlite3.connect(
-            uri,
-            uri=True,
-            timeout=1.0,
-            isolation_level=None,
-        )
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA query_only = ON")
-        connection.execute("BEGIN")
-
-        tables = {
-            str(row[0])
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table'"
-            ).fetchall()
-        }
-        if "sessions" not in tables:
-            warnings.append(DEGRADED_DATABASE_WARNING)
-        else:
-            session_columns = _table_columns(connection, "sessions")
-            required = {"app_name", "user_id", "id"}
-            if not required.issubset(session_columns):
+        with _readonly_connection(path) as connection:
+            connection.execute("BEGIN")
+            tables = {
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            session_columns = (
+                _table_columns(connection, "sessions")
+                if "sessions" in tables
+                else set()
+            )
+            if not {"app_name", "user_id", "id"} <= session_columns:
                 warnings.append(DEGRADED_DATABASE_WARNING)
             else:
                 rows = _select_table_rows(
@@ -314,12 +312,10 @@ def _load_snapshot_sync(path: Path, app_name: str) -> _Snapshot:
                         )
                     )
 
-        if "events" not in tables:
-            warnings.append(MISSING_EVENTS_WARNING)
-        else:
-            event_columns = _table_columns(connection, "events")
-            required = {"app_name", "user_id", "session_id"}
-            if not required.issubset(event_columns):
+            event_columns = (
+                _table_columns(connection, "events") if "events" in tables else set()
+            )
+            if not {"app_name", "user_id", "session_id"} <= event_columns:
                 warnings.append(MISSING_EVENTS_WARNING)
             else:
                 rows = _select_table_rows(
@@ -341,25 +337,14 @@ def _load_snapshot_sync(path: Path, app_name: str) -> _Snapshot:
                     # v0 ADK databases stored these fields as columns rather
                     # than event_data.  Merge only scalar/object fields that
                     # the canonical adapter understands.
-                    legacy_values = {
-                        "author": _row_value(row, "author"),
-                        "content": _row_value(row, "content"),
-                        "usage_metadata": _row_value(row, "usage_metadata"),
-                        "error_code": _row_value(row, "error_code"),
-                        "error_message": _row_value(row, "error_message"),
-                        "partial": _row_value(row, "partial"),
-                        "turn_complete": _row_value(row, "turn_complete"),
-                    }
-                    for key, value in legacy_values.items():
-                        if key not in data and value is not None:
-                            if key in {"content", "usage_metadata"}:
-                                parsed_value, legacy_malformed = _parse_json_object(
-                                    value
-                                )
-                                malformed_event_count += int(legacy_malformed)
-                                data[key] = parsed_value
-                            else:
-                                data[key] = value
+                    for key in _LEGACY_EVENT_COLUMNS:
+                        value = _row_value(row, key)
+                        if key in data or value is None:
+                            continue
+                        if key in {"content", "usage_metadata"}:
+                            value, legacy_malformed = _parse_json_object(value)
+                            malformed_event_count += int(legacy_malformed)
+                        data[key] = value
 
                     event_id = _row_value(row, "id")
                     if not isinstance(event_id, str):
@@ -380,16 +365,13 @@ def _load_snapshot_sync(path: Path, app_name: str) -> _Snapshot:
                             data=data,
                         )
                     )
-        connection.rollback()
+            connection.rollback()
     except (OSError, sqlite3.Error, ValueError):
         # The UI should remain usable when the bot is rotating or repairing a
         # database.  Do not include paths or driver exceptions in API output.
         sessions = []
         events = []
         warnings = [DEGRADED_DATABASE_WARNING]
-    finally:
-        if connection is not None:
-            connection.close()
 
     if malformed_event_count:
         warnings.append("Some session events could not be decoded.")
@@ -404,30 +386,23 @@ def _load_telegram_identities_sync(path: Path) -> dict[int, tuple[str, str | Non
     """Read dashboard-only Telegram labels without modifying the tools database."""
     if not path.is_file():
         return {}
-    connection: sqlite3.Connection | None = None
     try:
-        uri = f"file:{quote(path.resolve().as_posix(), safe='/')}?mode=ro"
-        connection = sqlite3.connect(uri, uri=True, timeout=1.0, isolation_level=None)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA query_only = ON")
-        rows = connection.execute(
-            """
-            SELECT telegram_user_id, display_name, username
-            FROM telegram_identities
-            """
-        ).fetchall()
-        return {
-            int(row["telegram_user_id"]): (str(row["display_name"]), row["username"])
-            for row in rows
-            if isinstance(row["telegram_user_id"], int)
-            and isinstance(row["display_name"], str)
-            and (row["username"] is None or isinstance(row["username"], str))
-        }
+        with _readonly_connection(path) as connection:
+            rows = connection.execute(
+                """
+                SELECT telegram_user_id, display_name, username
+                FROM telegram_identities
+                """
+            ).fetchall()
     except (OSError, sqlite3.Error, ValueError):
         return {}
-    finally:
-        if connection is not None:
-            connection.close()
+    return {
+        int(row["telegram_user_id"]): (str(row["display_name"]), row["username"])
+        for row in rows
+        if isinstance(row["telegram_user_id"], int)
+        and isinstance(row["display_name"], str)
+        and (row["username"] is None or isinstance(row["username"], str))
+    }
 
 
 def _iter_raw_jsonl_lines(
@@ -458,16 +433,11 @@ def _iter_raw_jsonl_lines(
                 yield b"", True
             else:
                 yield line.rstrip(b"\r"), False
-        if not oversized and len(buffer) > max_line_bytes:
-            # Discard the already-read prefix.  The rest is consumed in
-            # bounded chunks until the newline marks the end of this record.
+        if oversized or len(buffer) > max_line_bytes:
+            # Discard an oversized record in bounded chunks until its newline
+            # arrives, so one malformed record cannot grow the buffer.
             buffer.clear()
             oversized = True
-        elif oversized:
-            # Keep discarding chunks until the record terminator arrives.
-            # Without this branch, one malformed record can grow the buffer
-            # without bound after it first crosses the configured limit.
-            buffer.clear()
     if oversized:
         yield b"", True
     elif buffer:
@@ -551,21 +521,13 @@ def _event_content(event: _EventRow) -> dict[str, Any]:
 
 
 def _tool_status(response: Mapping[str, Any]) -> str:
-    status = response.get("status")
-    if isinstance(status, str) and status.lower() in {"error", "failed", "failure"}:
-        return "error"
-    if any(key in response for key in ("error", "error_code", "errorCode")):
-        return "error"
-    nested = response.get("response")
-    if isinstance(nested, Mapping):
-        nested_status = nested.get("status")
-        if isinstance(nested_status, str) and nested_status.lower() in {
-            "error",
-            "failed",
-            "failure",
-        }:
+    for candidate in (response, response.get("response")):
+        if not isinstance(candidate, Mapping):
+            continue
+        status = candidate.get("status")
+        if isinstance(status, str) and status.lower() in {"error", "failed", "failure"}:
             return "error"
-        if any(key in nested for key in ("error", "error_code", "errorCode")):
+        if any(key in candidate for key in ("error", "error_code", "errorCode")):
             return "error"
     return "completed"
 
@@ -602,18 +564,17 @@ def _event_messages(event: _EventRow) -> list[JsonObject]:
     role_value = content.get("role")
     author = str(event.data.get("author") or "").lower()
     role = "human" if role_value == "user" or author == "user" else "model"
+    timestamp = _iso_timestamp(event.timestamp)
     result: list[JsonObject] = []
     for index, part in enumerate(parts):
-        if not isinstance(part, Mapping):
-            continue
-        if part.get("thought"):
+        if not isinstance(part, Mapping) or part.get("thought"):
             continue
         text = part.get("text")
         if isinstance(text, str) and text:
             result.append(
                 {
                     "id": event.event_id,
-                    "timestamp": _iso_timestamp(event.timestamp),
+                    "timestamp": timestamp,
                     "role": role,
                     "text": text,
                 }
@@ -621,35 +582,34 @@ def _event_messages(event: _EventRow) -> list[JsonObject]:
         attachment = _attachment_item(part, event=event, index=index)
         if attachment is not None:
             result.append(attachment)
-        function_call = part.get("function_call") or part.get("functionCall")
-        if isinstance(function_call, Mapping):
-            name = function_call.get("name")
+        for key, camel_key in (
+            ("function_call", "functionCall"),
+            ("function_response", "functionResponse"),
+        ):
+            call = part.get(key) or part.get(camel_key)
+            if not isinstance(call, Mapping):
+                continue
+            name = call.get("name")
             if isinstance(name, str) and name:
                 result.append(
                     {
                         "id": f"{event.event_id}:tool:{index}",
-                        "timestamp": _iso_timestamp(event.timestamp),
+                        "timestamp": timestamp,
                         "type": "tool",
                         "name": name,
-                        "status": "requested",
-                    }
-                )
-        function_response = part.get("function_response") or part.get(
-            "functionResponse"
-        )
-        if isinstance(function_response, Mapping):
-            name = function_response.get("name")
-            if isinstance(name, str) and name:
-                result.append(
-                    {
-                        "id": f"{event.event_id}:tool:{index}",
-                        "timestamp": _iso_timestamp(event.timestamp),
-                        "type": "tool",
-                        "name": name,
-                        "status": _tool_status(function_response),
+                        "status": (
+                            "requested"
+                            if key == "function_call"
+                            else _tool_status(call)
+                        ),
                     }
                 )
     return result
+
+
+def _first_present(mapping: Mapping[str, Any], *keys: str) -> Any:
+    """Return the first present key's value, even ``None``, or 0."""
+    return next((mapping[key] for key in keys if key in mapping), 0)
 
 
 def _event_usage(event: _EventRow) -> tuple[int, int, int]:
@@ -657,30 +617,26 @@ def _event_usage(event: _EventRow) -> tuple[int, int, int]:
     if not isinstance(usage, Mapping):
         return 0, 0, 0
     input_tokens = _number(
-        usage.get(
+        _first_present(
+            usage,
             "prompt_token_count",
-            usage.get(
-                "promptTokenCount",
-                usage.get("input_tokens", usage.get("inputTokens", 0)),
-            ),
+            "promptTokenCount",
+            "input_tokens",
+            "inputTokens",
         )
     )
     output_tokens = _number(
-        usage.get(
+        _first_present(
+            usage,
             "candidates_token_count",
-            usage.get(
-                "candidatesTokenCount",
-                usage.get("output_tokens", usage.get("outputTokens", 0)),
-            ),
+            "candidatesTokenCount",
+            "output_tokens",
+            "outputTokens",
         )
     )
     total_tokens = _number(
-        usage.get(
-            "total_token_count",
-            usage.get(
-                "totalTokenCount",
-                usage.get("total_tokens", usage.get("totalTokens", 0)),
-            ),
+        _first_present(
+            usage, "total_token_count", "totalTokenCount", "total_tokens", "totalTokens"
         )
     )
     if not total_tokens:
@@ -698,6 +654,10 @@ def _money_value(value: Any) -> float | None:
     if not math.isfinite(number) or number < 0:
         return None
     return round(number, 9)
+
+
+def _sum_or_none(values: list[float]) -> float | None:
+    return round(sum(values), 9) if values else None
 
 
 def _event_cost(event: _EventRow) -> dict[str, Any] | None:
@@ -756,46 +716,40 @@ def _event_cost_summary(
 ) -> dict[str, Any]:
     if until is None:
         until = datetime.now(tz=UTC).timestamp()
-    selected = [event for event in events if _in_window(event.timestamp, since, until)]
-    records = 0
-    reported_records = 0
-    estimated_records = 0
+    records = usage_records = 0
     input_tokens = output_tokens = total_tokens = 0
     costs: list[float] = []
     upstream_costs: list[float] = []
     estimates: list[float] = []
-    for event in selected:
+    for event in events:
+        if not _in_window(event.timestamp, since, until):
+            continue
         input_count, output_count, total_count = _event_usage(event)
-        if input_count or output_count or total_count:
-            input_tokens += input_count
-            output_tokens += output_count
-            total_tokens += total_count
+        usage_records += int(bool(input_count or output_count or total_count))
+        input_tokens += input_count
+        output_tokens += output_count
+        total_tokens += total_count
         cost = _event_cost(event)
         if cost is None:
             continue
         records += 1
         if cost["cost_usd"] is not None:
-            reported_records += 1
             costs.append(cost["cost_usd"])
         if cost["estimated_cost_usd"] is not None:
-            estimated_records += 1
             estimates.append(cost["estimated_cost_usd"])
         if cost["upstream_cost_usd"] is not None:
             upstream_costs.append(cost["upstream_cost_usd"])
-    usage_records = sum(1 for event in selected if any(_event_usage(event)))
     return {
         "records": records,
-        "reported_records": reported_records,
-        "estimated_records": estimated_records,
+        "reported_records": len(costs),
+        "estimated_records": len(estimates),
         "usage_records": usage_records,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "total_tokens": total_tokens,
-        "cost_usd": round(sum(costs), 9) if costs else None,
-        "upstream_cost_usd": (
-            round(sum(upstream_costs), 9) if upstream_costs else None
-        ),
-        "estimated_cost_usd": round(sum(estimates), 9) if estimates else None,
+        "cost_usd": _sum_or_none(costs),
+        "upstream_cost_usd": _sum_or_none(upstream_costs),
+        "estimated_cost_usd": _sum_or_none(estimates),
     }
 
 
@@ -898,12 +852,22 @@ def _group_event_costs(
 
 
 def _event_is_error(event: _EventRow) -> bool:
-    if event.data.get("error_code") or event.data.get("errorCode"):
-        return True
-    if event.data.get("error_message") or event.data.get("errorMessage"):
-        return True
-    error = event.data.get("error")
-    return bool(error)
+    return any(
+        event.data.get(key)
+        for key in ("error_code", "errorCode", "error_message", "errorMessage", "error")
+    )
+
+
+def _latency_summary(values: Iterable[float]) -> dict[str, float]:
+    ordered = sorted(values)
+    if not ordered:
+        return {"average": 0.0, "p95": 0.0, "max": 0.0}
+    p95_index = min(len(ordered) - 1, math.ceil(len(ordered) * 0.95) - 1)
+    return {
+        "average": round(sum(ordered) / len(ordered), 2),
+        "p95": round(ordered[p95_index], 2),
+        "max": round(ordered[-1], 2),
+    }
 
 
 def _event_stats(events: Iterable[_EventRow]) -> dict[str, Any]:
@@ -929,16 +893,8 @@ def _event_stats(events: Iterable[_EventRow]) -> dict[str, Any]:
     latencies = [
         (max(timestamps) - min(timestamps)) * 1000
         for timestamps in invocation_timestamps.values()
-        if len(timestamps) > 1 and max(timestamps) >= min(timestamps)
+        if len(timestamps) > 1
     ]
-    latencies.sort()
-    average = sum(latencies) / len(latencies) if latencies else 0.0
-    if latencies:
-        p95_index = min(len(latencies) - 1, math.ceil(len(latencies) * 0.95) - 1)
-        p95 = latencies[p95_index]
-        maximum = latencies[-1]
-    else:
-        p95 = maximum = 0.0
     return {
         "messages": message_count,
         "invocations": len(invocation_timestamps),
@@ -947,11 +903,7 @@ def _event_stats(events: Iterable[_EventRow]) -> dict[str, Any]:
         "tokens": total_tokens,
         "errors": event_errors,
         "request_errors": len(error_invocations),
-        "latency_ms": {
-            "average": round(average, 2),
-            "p95": round(p95, 2),
-            "max": round(maximum, 2),
-        },
+        "latency_ms": _latency_summary(latencies),
     }
 
 
@@ -959,10 +911,7 @@ def _session_version(session_id: str) -> tuple[str, int | None]:
     match = _SESSION_VERSION_RE.match(session_id)
     if match is None:
         return session_id, None
-    try:
-        return match.group("prefix"), int(match.group("version"))
-    except (TypeError, ValueError):  # pragma: no cover - regex only captures digits
-        return session_id, None
+    return match.group("prefix"), int(match.group("version"))
 
 
 def _session_sort_key(session: _SessionRow) -> tuple[int, float, str]:
@@ -974,21 +923,21 @@ def _session_sort_key(session: _SessionRow) -> tuple[int, float, str]:
     )
 
 
+def _event_sort_key(event: _EventRow) -> tuple[float, str]:
+    return (event.timestamp if event.timestamp is not None else 0.0, event.event_id)
+
+
 def _session_events(
     events: Iterable[_EventRow], *, user_id: str, session_id: str
 ) -> list[_EventRow]:
-    selected = [
-        event
-        for event in events
-        if event.user_id == user_id and event.session_id == session_id
-    ]
-    selected.sort(
-        key=lambda event: (
-            event.timestamp if event.timestamp is not None else 0.0,
-            event.event_id,
-        )
+    return sorted(
+        (
+            event
+            for event in events
+            if event.user_id == user_id and event.session_id == session_id
+        ),
+        key=_event_sort_key,
     )
-    return selected
 
 
 def _session_item(
@@ -1205,30 +1154,22 @@ def _attributes(value: Any) -> JsonObject:
     )
 
 
-def _trace_item(record: dict[str, Any]) -> JsonObject | None:
+def _span_id_field(record: Mapping[str, Any], key: str, camel_key: str) -> Any:
     context = _as_dict(record.get("context"))
-    trace_id = (
-        record.get("trace_id")
-        or record.get("traceId")
-        or context.get("trace_id")
-        or context.get("traceId")
+    return _otel_id(
+        record.get(key)
+        or record.get(camel_key)
+        or context.get(key)
+        or context.get(camel_key)
     )
-    trace_id = _otel_id(trace_id)
+
+
+def _trace_item(record: dict[str, Any]) -> JsonObject | None:
+    trace_id = _span_id_field(record, "trace_id", "traceId")
     if not isinstance(trace_id, str) or not trace_id:
         return None
-    span_id = (
-        record.get("span_id")
-        or record.get("spanId")
-        or context.get("span_id")
-        or context.get("spanId")
-    )
-    parent_id = (
-        record.get("parent_id")
-        or record.get("parentId")
-        or context.get("parent_id")
-        or context.get("parentId")
-    )
-    span_id, parent_id = _otel_id(span_id), _otel_id(parent_id)
+    span_id = _span_id_field(record, "span_id", "spanId")
+    parent_id = _span_id_field(record, "parent_id", "parentId")
     start = _trace_time(record, "start_time")
     end = _trace_time(record, "end_time")
     duration = (
@@ -1239,27 +1180,18 @@ def _trace_item(record: dict[str, Any]) -> JsonObject | None:
     raw_name = record.get("name")
     name = raw_name if isinstance(raw_name, str) else "span"
     kind = record.get("kind")
-    if not isinstance(kind, str):
-        kind = str(kind) if kind is not None else None
     if kind is not None:
-        kind = kind.removeprefix("SpanKind.")
-    events: list[JsonObject] = []
+        kind = str(kind).removeprefix("SpanKind.")
     raw_events = record.get("events")
-    if isinstance(raw_events, list):
-        for raw_event in raw_events[:100]:
-            if not isinstance(raw_event, Mapping):
-                continue
-            event_name = raw_event.get("name")
-            if not isinstance(event_name, str):
-                continue
-            event_item: JsonObject = {
-                "name": event_name,
-                "timestamp": _iso_timestamp(
-                    _parse_timestamp(raw_event.get("timestamp"))
-                ),
-                "attributes": _attributes(raw_event.get("attributes")),
-            }
-            events.append(event_item)
+    events: list[JsonObject] = [
+        {
+            "name": raw_event["name"],
+            "timestamp": _iso_timestamp(_parse_timestamp(raw_event.get("timestamp"))),
+            "attributes": _attributes(raw_event.get("attributes")),
+        }
+        for raw_event in (raw_events[:100] if isinstance(raw_events, list) else [])
+        if isinstance(raw_event, Mapping) and isinstance(raw_event.get("name"), str)
+    ]
     attributes = _attributes(record.get("attributes"))
     return {
         "trace_id": trace_id,
@@ -1317,39 +1249,18 @@ def _trace_summary(spans: list[JsonObject]) -> JsonObject:
     """Collapse spans for one trace into a safe operator-facing summary."""
     ordered = sorted(spans, key=_trace_sort_key, reverse=True)
     latest = ordered[0]
-    starts = [
-        timestamp
-        for span in spans
-        if (timestamp := _parse_timestamp(span.get("start_time"))) is not None
-    ]
-    ends = [
-        timestamp
-        for span in spans
-        if (timestamp := _parse_timestamp(span.get("end_time"))) is not None
-    ]
-    start = min(starts) if starts else None
-    end = max(ends) if ends else None
+
+    def values(key: str, parse: Callable[[Any], float | None]) -> list[float]:
+        return [value for span in spans if (value := parse(span.get(key))) is not None]
+
+    start = min(values("start_time", _parse_timestamp), default=None)
+    end = max(values("end_time", _parse_timestamp), default=None)
     duration = (end - start) * 1000 if start is not None and end is not None else 0.0
     attributes: JsonObject = {}
     for span in reversed(ordered):
         raw_attributes = span.get("attributes")
         if isinstance(raw_attributes, Mapping):
             attributes.update(raw_attributes)
-    cost_values = [
-        value
-        for span in spans
-        if (value := _money_value(span.get("cost_usd"))) is not None
-    ]
-    estimated_values = [
-        value
-        for span in spans
-        if (value := _money_value(span.get("estimated_cost_usd"))) is not None
-    ]
-    upstream_values = [
-        value
-        for span in spans
-        if (value := _money_value(span.get("upstream_cost_usd"))) is not None
-    ]
     return {
         "trace_id": latest.get("trace_id"),
         "span_id": latest.get("span_id"),
@@ -1363,13 +1274,9 @@ def _trace_summary(spans: list[JsonObject]) -> JsonObject:
         "span_count": len(spans),
         "spans": len(spans),
         "attributes": attributes,
-        "cost_usd": round(sum(cost_values), 9) if cost_values else None,
-        "estimated_cost_usd": (
-            round(sum(estimated_values), 9) if estimated_values else None
-        ),
-        "upstream_cost_usd": (
-            round(sum(upstream_values), 9) if upstream_values else None
-        ),
+        "cost_usd": _sum_or_none(values("cost_usd", _money_value)),
+        "estimated_cost_usd": _sum_or_none(values("estimated_cost_usd", _money_value)),
+        "upstream_cost_usd": _sum_or_none(values("upstream_cost_usd", _money_value)),
         "events": [],
     }
 
@@ -1390,20 +1297,39 @@ def _trace_groups(
 def _trace_latency_stats(
     groups: Iterable[tuple[JsonObject, list[JsonObject]]],
 ) -> dict[str, float]:
-    durations = sorted(
+    return _latency_summary(
         float(summary.get("duration_ms", 0.0))
         for summary, _spans in groups
         if isinstance(summary.get("duration_ms"), (int, float))
         and float(summary.get("duration_ms", 0.0)) >= 0
     )
-    if not durations:
-        return {"average": 0.0, "p95": 0.0, "max": 0.0}
-    p95_index = min(len(durations) - 1, math.ceil(len(durations) * 0.95) - 1)
-    return {
-        "average": round(sum(durations) / len(durations), 2),
-        "p95": round(durations[p95_index], 2),
-        "max": round(durations[-1], 2),
-    }
+
+
+def _ledger_costs(
+    cumulative: Mapping[Any, LedgerSummary],
+    monthly: Mapping[Any, LedgerSummary],
+    key: Any,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    return (
+        _ledger_cost_summary(cumulative.get(key, LedgerSummary())),
+        _ledger_cost_summary(monthly.get(key, LedgerSummary())),
+    )
+
+
+def _paged(
+    items: list[JsonObject], limit: int, offset: int, warnings: list[str]
+) -> JsonObject:
+    return page_result(
+        items[offset : offset + limit],
+        total=len(items),
+        limit=limit,
+        offset=offset,
+        warnings=warnings,
+    )
+
+
+def _trace_spans(scan: _JsonlScan) -> list[JsonObject]:
+    return [item for record in scan.records if (item := _trace_item(record))]
 
 
 def scan_traces_sync(path: Path) -> _JsonlScan:
@@ -1454,12 +1380,7 @@ class DashboardStore:
         for event in snapshot.events:
             grouped[(event.user_id, event.session_id)].append(event)
         for selected in grouped.values():
-            selected.sort(
-                key=lambda event: (
-                    event.timestamp if event.timestamp is not None else 0.0,
-                    event.event_id,
-                )
-            )
+            selected.sort(key=_event_sort_key)
         return grouped
 
     async def _cost_ledger(
@@ -1485,9 +1406,7 @@ class DashboardStore:
             asyncio.to_thread(scan_traces_sync, self.log_dir / "blacki-traces.log"),
         )
         log_items = [_log_item(record) for record in log_scan.records]
-        trace_span_items = [
-            item for record in trace_scan.records if (item := _trace_item(record))
-        ]
+        trace_span_items = _trace_spans(trace_scan)
         normalized_window, since, until, window_warnings = _window_bounds(window)
         if since is None:
             known_times = [
@@ -1521,26 +1440,6 @@ class DashboardStore:
             selected_since=since,
             selected_until=until,
         )
-        fallback_selected_cost = _event_cost_summary(
-            selected_events,
-            since=since,
-            until=until,
-        )
-        fallback_cumulative_cost = _event_cost_summary(
-            snapshot.events,
-            until=until,
-        )
-        fallback_monthly_cost = _event_cost_summary(
-            snapshot.events,
-            since=month_start,
-            until=until,
-        )
-        _, fallback_monthly_user_costs = _group_event_costs(
-            snapshot.events,
-            group_key="user_id",
-            month_start=month_start,
-            now=until,
-        )
         if cost_ledger.available:
             selected_cost = _ledger_cost_summary(cost_ledger.selected)
             cumulative_cost = _ledger_cost_summary(cost_ledger.cumulative)
@@ -1550,10 +1449,19 @@ class DashboardStore:
                 for key, value in cost_ledger.monthly_users.items()
             }
         else:
-            selected_cost = fallback_selected_cost
-            cumulative_cost = fallback_cumulative_cost
-            monthly_cost = fallback_monthly_cost
-            monthly_user_costs = fallback_monthly_user_costs
+            selected_cost = _event_cost_summary(
+                selected_events, since=since, until=until
+            )
+            cumulative_cost = _event_cost_summary(snapshot.events, until=until)
+            monthly_cost = _event_cost_summary(
+                snapshot.events, since=month_start, until=until
+            )
+            _, monthly_user_costs = _group_event_costs(
+                snapshot.events,
+                group_key="user_id",
+                month_start=month_start,
+                now=until,
+            )
         stats["cost_usd"] = selected_cost["cost_usd"]
         stats["cumulative_cost_usd"] = cumulative_cost["cost_usd"]
         stats["monthly_cost_usd"] = monthly_cost["cost_usd"]
@@ -1603,11 +1511,7 @@ class DashboardStore:
         selected_log_items = [
             item
             for item in log_items
-            if _in_window(
-                _parse_timestamp(item.get("timestamp")),
-                since,
-                until,
-            )
+            if _in_window(_parse_timestamp(item.get("timestamp")), since, until)
         ]
         selected_trace_spans = [
             item
@@ -1652,12 +1556,17 @@ class DashboardStore:
         stats["error_rate"] = (
             stats["errors"] / stats["requests"] if stats["requests"] else 0.0
         )
-        warnings = list(snapshot.warnings)
-        warnings.extend(_scan_warning(log_scan, missing=MISSING_TELEMETRY_WARNING))
-        warnings.extend(_scan_warning(trace_scan, missing=MISSING_TRACES_WARNING))
-        warnings.extend(window_warnings)
-        warnings.extend(cost_ledger.warnings)
-        warnings = list(dict.fromkeys(warnings))
+        warnings = list(
+            dict.fromkeys(
+                [
+                    *snapshot.warnings,
+                    *_scan_warning(log_scan, missing=MISSING_TELEMETRY_WARNING),
+                    *_scan_warning(trace_scan, missing=MISSING_TRACES_WARNING),
+                    *window_warnings,
+                    *cost_ledger.warnings,
+                ]
+            )
+        )
         result: JsonObject = {
             "window": normalized_window,
             "from": _iso_timestamp(since),
@@ -1705,12 +1614,6 @@ class DashboardStore:
             selected_since=None,
             selected_until=now,
         )
-        fallback_user_costs, fallback_monthly_user_costs = _group_event_costs(
-            snapshot.events,
-            group_key="user_id",
-            month_start=month_start,
-            now=now,
-        )
         identities = (
             await asyncio.to_thread(
                 _load_telegram_identities_sync, self.identity_db_path
@@ -1752,24 +1655,12 @@ class DashboardStore:
             events = [event for event in snapshot.events if event.user_id == user_id]
             stats = _event_stats(events)
             if cost_ledger.available:
-                cumulative_cost = _ledger_cost_summary(
-                    cost_ledger.users.get(user_id, LedgerSummary())
-                )
-                monthly_cost = _ledger_cost_summary(
-                    cost_ledger.monthly_users.get(user_id, LedgerSummary())
+                cumulative_cost, monthly_cost = _ledger_costs(
+                    cost_ledger.users, cost_ledger.monthly_users, user_id
                 )
             else:
-                cumulative_cost = fallback_user_costs.get(
-                    user_id, _event_cost_summary(events, until=now)
-                )
-                monthly_cost = fallback_monthly_user_costs.get(
-                    user_id,
-                    _event_cost_summary(
-                        events,
-                        since=month_start,
-                        until=now,
-                    ),
-                )
+                cumulative_cost = _event_cost_summary(events, until=now)
+                monthly_cost = _event_cost_summary(events, since=month_start, until=now)
             latest = sessions[0] if sessions else None
             versions = [
                 version
@@ -1797,14 +1688,8 @@ class DashboardStore:
                     **_cost_fields(cumulative_cost, monthly_cost),
                 }
             )
-        warnings = list(snapshot.warnings)
-        warnings.extend(cost_ledger.warnings)
-        return page_result(
-            items[page_offset : page_offset + page_limit],
-            total=len(items),
-            limit=page_limit,
-            offset=page_offset,
-            warnings=warnings,
+        return _paged(
+            items, page_limit, page_offset, [*snapshot.warnings, *cost_ledger.warnings]
         )
 
     async def list_sessions(self, user_id: str, limit: int, offset: int) -> JsonObject:
@@ -1815,12 +1700,6 @@ class DashboardStore:
             selected_since=None,
             selected_until=now,
         )
-        fallback_session_costs, fallback_monthly_session_costs = _group_event_costs(
-            snapshot.events,
-            group_key="session_id",
-            month_start=month_start,
-            now=now,
-        )
         page_limit = clamp_limit(limit)
         page_offset = clamp_offset(offset)
         selected = [
@@ -1830,52 +1709,45 @@ class DashboardStore:
         grouped = self._events_by_session(snapshot)
         latest = selected[0].session_id if selected else None
         retained_ids = [session.session_id for session in selected[1:]]
-        items = [
-            _session_item(
-                session,
-                grouped.get((user_id, session.session_id), []),
-                is_current=session.session_id == latest,
-                retained_session_ids=retained_ids,
-                cost_fields=_cost_fields(
-                    _ledger_cost_summary(
-                        cost_ledger.sessions.get(
-                            (user_id, session.session_id), LedgerSummary()
-                        )
-                    )
-                    if cost_ledger.available
-                    else fallback_session_costs.get(
-                        f"{user_id}\x00{session.session_id}",
-                        _event_cost_summary(
-                            grouped.get((user_id, session.session_id), []),
-                            until=now,
-                        ),
-                    ),
-                    _ledger_cost_summary(
-                        cost_ledger.monthly_sessions.get(
-                            (user_id, session.session_id), LedgerSummary()
-                        )
-                    )
-                    if cost_ledger.available
-                    else fallback_monthly_session_costs.get(
-                        f"{user_id}\x00{session.session_id}",
-                        _event_cost_summary(
-                            grouped.get((user_id, session.session_id), []),
-                            since=month_start,
-                            until=now,
-                        ),
-                    ),
-                ),
+        # Fallback costs sum each session's events in database order.
+        session_costs, monthly_session_costs = (
+            ({}, {})
+            if cost_ledger.available
+            else _group_event_costs(
+                snapshot.events,
+                group_key="session_id",
+                month_start=month_start,
+                now=now,
             )
-            for session in selected
-        ]
-        warnings = list(snapshot.warnings)
-        warnings.extend(cost_ledger.warnings)
-        return page_result(
-            items[page_offset : page_offset + page_limit],
-            total=len(items),
-            limit=page_limit,
-            offset=page_offset,
-            warnings=warnings,
+        )
+        items: list[JsonObject] = []
+        for session in selected:
+            key = (user_id, session.session_id)
+            events = grouped.get(key, [])
+            if cost_ledger.available:
+                cumulative_cost, monthly_cost = _ledger_costs(
+                    cost_ledger.sessions, cost_ledger.monthly_sessions, key
+                )
+            else:
+                group_key = f"{user_id}\x00{session.session_id}"
+                cumulative_cost = session_costs.get(
+                    group_key, _event_cost_summary(events, until=now)
+                )
+                monthly_cost = monthly_session_costs.get(
+                    group_key,
+                    _event_cost_summary(events, since=month_start, until=now),
+                )
+            items.append(
+                _session_item(
+                    session,
+                    events,
+                    is_current=session.session_id == latest,
+                    retained_session_ids=retained_ids,
+                    cost_fields=_cost_fields(cumulative_cost, monthly_cost),
+                )
+            )
+        return _paged(
+            items, page_limit, page_offset, [*snapshot.warnings, *cost_ledger.warnings]
         )
 
     async def get_session(self, user_id: str, session_id: str) -> JsonObject | None:
@@ -1910,11 +1782,10 @@ class DashboardStore:
             selected_until=now,
         )
         if cost_ledger.available:
-            cumulative_cost = _ledger_cost_summary(
-                cost_ledger.sessions.get((user_id, session_id), LedgerSummary())
-            )
-            monthly_cost = _ledger_cost_summary(
-                cost_ledger.monthly_sessions.get((user_id, session_id), LedgerSummary())
+            cumulative_cost, monthly_cost = _ledger_costs(
+                cost_ledger.sessions,
+                cost_ledger.monthly_sessions,
+                (user_id, session_id),
             )
         else:
             cumulative_cost = _event_cost_summary(selected_events, until=now)
@@ -1934,9 +1805,7 @@ class DashboardStore:
             message for event in selected_events for message in _event_messages(event)
         ]
         item["degraded"] = bool(snapshot.warnings)
-        warnings = list(snapshot.warnings)
-        warnings.extend(cost_ledger.warnings)
-        item["warnings"] = warnings
+        item["warnings"] = [*snapshot.warnings, *cost_ledger.warnings]
         return item
 
     async def list_logs(self, level: str | None, search: str, limit: int) -> JsonObject:
@@ -1960,13 +1829,8 @@ class DashboardStore:
                 continue
             items.append(item)
         items.sort(key=_log_sort_key, reverse=True)
-        warnings = _scan_warning(scan, missing=MISSING_TELEMETRY_WARNING)
-        return page_result(
-            items[:page_limit],
-            total=len(items),
-            limit=page_limit,
-            offset=0,
-            warnings=warnings,
+        return _paged(
+            items, page_limit, 0, _scan_warning(scan, missing=MISSING_TELEMETRY_WARNING)
         )
 
     async def list_traces(
@@ -1978,14 +1842,8 @@ class DashboardStore:
         scan = await asyncio.to_thread(
             scan_traces_sync, self.log_dir / "blacki-traces.log"
         )
-        span_items: list[JsonObject] = []
-        for record in scan.records:
-            item = _trace_item(record)
-            if item is None:
-                continue
-            span_items.append(item)
         items: list[JsonObject] = []
-        for summary, spans in _trace_groups(span_items):
+        for summary, spans in _trace_groups(_trace_spans(scan)):
             if (
                 wanted_status
                 and str(summary.get("status", "")).upper() != wanted_status
@@ -1997,13 +1855,8 @@ class DashboardStore:
             ):
                 continue
             items.append(summary)
-        warnings = _scan_warning(scan, missing=MISSING_TRACES_WARNING)
-        return page_result(
-            items[:page_limit],
-            total=len(items),
-            limit=page_limit,
-            offset=0,
-            warnings=warnings,
+        return _paged(
+            items, page_limit, 0, _scan_warning(scan, missing=MISSING_TRACES_WARNING)
         )
 
     async def get_trace(self, trace_id: str) -> JsonObject | None:
@@ -2011,17 +1864,14 @@ class DashboardStore:
             scan_traces_sync, self.log_dir / "blacki-traces.log"
         )
         requested = str(trace_id)
-        matches: list[JsonObject] = []
-        for record in scan.records:
-            item = _trace_item(record)
-            if item is not None and item.get("trace_id") == requested:
-                matches.append(item)
-        groups = _trace_groups(matches)
+        groups = _trace_groups(
+            item for item in _trace_spans(scan) if item.get("trace_id") == requested
+        )
         if not groups:
             return None
-        result, ordered_spans = groups[0]
-        ordered_spans = sorted(ordered_spans, key=_trace_sort_key, reverse=True)
-        result = dict(result)
+        summary, spans = groups[0]
+        ordered_spans = sorted(spans, key=_trace_sort_key, reverse=True)
+        result = dict(summary)
         result["spans"] = ordered_spans
         result["span_count"] = len(ordered_spans)
         warnings = _scan_warning(scan, missing=MISSING_TRACES_WARNING)

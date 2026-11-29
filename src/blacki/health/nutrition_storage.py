@@ -108,28 +108,6 @@ class NutritionStorage(SqlStorage):
         dispatched remotely). The worker resolves prior in-flight/uncertain
         revisions before allowing a replacement create.
         """
-        await self._enqueue_unlocked(
-            meal_id=meal_id,
-            owner_id=owner_id,
-            telegram_user_id=telegram_user_id,
-            health_user_id=health_user_id,
-            payload=payload,
-            operation=operation,
-            target_resource_name=target_resource_name,
-        )
-
-    async def _enqueue_unlocked(
-        self,
-        *,
-        meal_id: int,
-        owner_id: str,
-        telegram_user_id: str,
-        health_user_id: str,
-        payload: dict[str, Any] | None,
-        operation: str,
-        target_resource_name: str | None = None,
-    ) -> None:
-        """Persist an export while the caller owns the transaction or lock."""
         if operation not in {"upsert", "delete"}:
             raise ValueError(f"unsupported nutrition export operation: {operation}")
 
@@ -139,17 +117,7 @@ class NutritionStorage(SqlStorage):
             (meal_id,),
         )
         if existing is not None:
-            if str(existing["owner_id"]) != owner_id:
-                raise ValueError("nutrition export owner cannot change")
-            if str(existing["telegram_user_id"]) != telegram_user_id:
-                raise ValueError("nutrition export identity cannot change")
-            old_health_user_id = str(existing["health_user_id"])
-            if (
-                old_health_user_id
-                and old_health_user_id != health_user_id
-                and str(existing["status"]) != "cancelled"
-            ):
-                raise ValueError("nutrition export account cannot change")
+            _check_export_identity(existing, owner_id, telegram_user_id, health_user_id)
 
         if operation == "upsert":
             if payload is None:
@@ -319,25 +287,6 @@ class NutritionStorage(SqlStorage):
         expected_revision: str | None | object = _MISSING,
     ) -> bool:
         """Record a result without clobbering a newer desired edit."""
-        async with self._write_transaction():
-            return await self._result_unlocked(
-                meal_id,
-                status,
-                error=error,
-                next_attempt=next_attempt,
-                expected_revision=expected_revision,
-            )
-
-    async def _result_unlocked(
-        self,
-        meal_id: int,
-        status: str,
-        *,
-        error: str | None = None,
-        next_attempt: float = 0,
-        expected_revision: str | None | object = _MISSING,
-    ) -> bool:
-        """Update export status while the caller owns the lock or tx."""
         params: list[Any] = [status, error, next_attempt, meal_id]
         where = "meal_id = ? AND status != 'cancelled'"
         if expected_revision is not _MISSING:
@@ -346,15 +295,16 @@ class NutritionStorage(SqlStorage):
             else:
                 where += " AND desired_revision IS ?"
                 params.append(expected_revision)
-        cursor = await self._conn.execute(
-            f"""
-            UPDATE nutrition_exports
-            SET status = ?, error_code = ?, attempts = attempts + 1,
-                next_attempt = ?
-            WHERE {where}
-            """,  # noqa: S608
-            tuple(params),
-        )
+        async with self._write_transaction():
+            cursor = await self._conn.execute(
+                f"""
+                UPDATE nutrition_exports
+                SET status = ?, error_code = ?, attempts = attempts + 1,
+                    next_attempt = ?
+                WHERE {where}
+                """,  # noqa: S608
+                tuple(params),
+            )
         return cursor.rowcount > 0
 
     async def record_remote_result(self, sequence: int) -> None:
@@ -433,17 +383,8 @@ class NutritionStorage(SqlStorage):
         )
         history: dict[str, Any] | None = None
         if existing is not None:
-            if str(existing["owner_id"]) != owner_id:
-                raise ValueError("nutrition export owner cannot change")
-            if str(existing["telegram_user_id"]) != telegram_user_id:
-                raise ValueError("nutrition export identity cannot change")
+            _check_export_identity(existing, owner_id, telegram_user_id, health_user_id)
             old_health_user_id = str(existing["health_user_id"])
-            if (
-                old_health_user_id
-                and old_health_user_id != health_user_id
-                and str(existing["status"]) != "cancelled"
-            ):
-                raise ValueError("nutrition export account cannot change")
             if str(existing["status"]) != "cancelled":
                 return "existing"
 
@@ -490,7 +431,7 @@ class NutritionStorage(SqlStorage):
             return "history"
 
         if history is not None:
-            await self._enqueue_unlocked(
+            await self.enqueue(
                 meal_id=meal_id,
                 owner_id=owner_id,
                 telegram_user_id=telegram_user_id,
@@ -499,7 +440,7 @@ class NutritionStorage(SqlStorage):
                 operation="delete",
                 target_resource_name=str(history["resource_name"]),
             )
-        await self._enqueue_unlocked(
+        await self.enqueue(
             meal_id=meal_id,
             owner_id=owner_id,
             telegram_user_id=telegram_user_id,
@@ -875,7 +816,7 @@ class NutritionStorage(SqlStorage):
         """Advance a claimed backfill in a short transaction."""
         reference_time = time.time() if now is None else now
         async with self._write_transaction():
-            updated = await self._advance_backfill_unlocked(
+            return await self._advance_backfill_unlocked(
                 user_id,
                 health_user_id,
                 cursor_meal_id,
@@ -885,7 +826,6 @@ class NutritionStorage(SqlStorage):
                 now=reference_time,
                 lease_seconds=lease_seconds,
             )
-            return updated
 
     async def _advance_backfill_unlocked(
         self,
@@ -976,6 +916,26 @@ class NutritionStorage(SqlStorage):
         """Roll back a transaction without hiding the original exception."""
         with suppress(Exception):
             await self._conn.execute("ROLLBACK")
+
+
+def _check_export_identity(
+    existing: dict[str, Any],
+    owner_id: str,
+    telegram_user_id: str,
+    health_user_id: str,
+) -> None:
+    """Reject an export that would rebind an existing meal's identity."""
+    if str(existing["owner_id"]) != owner_id:
+        raise ValueError("nutrition export owner cannot change")
+    if str(existing["telegram_user_id"]) != telegram_user_id:
+        raise ValueError("nutrition export identity cannot change")
+    old_health_user_id = str(existing["health_user_id"])
+    if (
+        old_health_user_id
+        and old_health_user_id != health_user_id
+        and str(existing["status"]) != "cancelled"
+    ):
+        raise ValueError("nutrition export account cannot change")
 
 
 def _first_dict_payload(rows: list[dict[str, Any]]) -> dict[str, Any] | None:

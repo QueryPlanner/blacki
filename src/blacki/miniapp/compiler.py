@@ -10,8 +10,9 @@ from __future__ import annotations
 import contextlib
 import difflib
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NoReturn
 
 from .catalog import ACTIONS, COMPONENTS, FUNCTIONS, REDUCERS, Param
 from .lang import (
@@ -61,9 +62,19 @@ class _Ctx:
         if len(self.errors) < 25:
             self.errors.append(LangError(message, line))
 
+    def bail(self, message: str, line: int | None) -> NoReturn:
+        """Record an error and abort the current parameter."""
+        self.err(message, line)
+        raise _BailError
+
 
 class _BailError(Exception):
     """Abort the current parameter after recording an error."""
+
+
+def _suggest(name: str, options: Iterable[str], prefix: str = "") -> str:
+    hint = difflib.get_close_matches(name, list(options), n=1)
+    return f"; did you mean {prefix}{hint[0]}?" if hint else ""
 
 
 def compile_program(
@@ -197,7 +208,7 @@ def _declare_query(ctx: _Ctx, name: str, call: Call) -> str | None:
 def _mentions_var(expr: Any) -> bool:
     if isinstance(expr, VarRef):
         return True
-    if isinstance(expr, (BinaryOp,)):
+    if isinstance(expr, BinaryOp):
         return _mentions_var(expr.left) or _mentions_var(expr.right)
     if isinstance(expr, Negate):
         return _mentions_var(expr.operand)
@@ -243,11 +254,9 @@ def _component(
     line = expr.line
     if isinstance(expr, Ref):
         if expr.name not in ctx.program.statements:
-            ctx.err(f"{expr.name!r} is not defined", line)
-            raise _BailError
+            ctx.bail(f"{expr.name!r} is not defined", line)
         if expr.name in ctx.resolving:
-            ctx.err(f"{expr.name!r} refers to itself", line)
-            raise _BailError
+            ctx.bail(f"{expr.name!r} refers to itself", line)
         ctx.used.add(expr.name)
         ctx.resolving.append(expr.name)
         try:
@@ -257,24 +266,17 @@ def _component(
         finally:
             ctx.resolving.pop()
     if not isinstance(expr, Call) or expr.is_action:
-        ctx.err("expected a part such as Stat(...) or a name that holds one", line)
-        raise _BailError
+        ctx.bail("expected a part such as Stat(...) or a name that holds one", line)
     spec = COMPONENTS.get(expr.name)
     if spec is None:
-        hint = difflib.get_close_matches(expr.name, list(COMPONENTS), n=1)
-        extra = f"; did you mean {hint[0]}?" if hint else ""
-        ctx.err(f"unknown part {expr.name!r}{extra}", line)
-        raise _BailError
+        ctx.bail(f"unknown part {expr.name!r}{_suggest(expr.name, COMPONENTS)}", line)
     if allowed and expr.name not in allowed:
-        ctx.err(f"{expr.name} can't go here; expected {' or '.join(allowed)}", line)
-        raise _BailError
+        ctx.bail(f"{expr.name} can't go here; expected {' or '.join(allowed)}", line)
     if depth > MAX_DEPTH:
-        ctx.err("parts are nested too deeply", line)
-        raise _BailError
+        ctx.bail("parts are nested too deeply", line)
     ctx.nodes += 1
     if ctx.nodes > MAX_NODES:
-        ctx.err(f"a page can hold at most {MAX_NODES} parts", line)
-        raise _BailError
+        ctx.bail(f"a page can hold at most {MAX_NODES} parts", line)
 
     given: dict[str, Expr] = {}
     if len(expr.args) > len(spec.params):
@@ -309,8 +311,6 @@ def _component(
         except _BailError:
             continue
 
-    if spec.name == "Pin":  # pragma: no cover - Pin is an action, kept for clarity
-        pass
     if spec.implicit_source:
         params: dict[str, Any] = {}
         for key, source in spec.implicit_params.items():
@@ -359,14 +359,11 @@ def _param(
     if kind in {"text", "rich"}:
         value = _literal_value(_deref(ctx, expr))
         if not isinstance(value, str):
-            ctx.err(f"{where} must be text in quotes", line)
-            raise _BailError
+            ctx.bail(f"{where} must be text in quotes", line)
         if len(value) > p.max_len:
-            ctx.err(f"{where} is longer than {p.max_len} characters", line)
-            raise _BailError
+            ctx.bail(f"{where} is longer than {p.max_len} characters", line)
         if kind == "rich" and _BOLD_ONLY.search(value):
-            ctx.err(f"{where} can't contain < or >; only **bold** is allowed", line)
-            raise _BailError
+            ctx.bail(f"{where} can't contain < or >; only **bold** is allowed", line)
         return value
     if kind in {"number", "int"}:
         value = _literal_value(_deref(ctx, expr))
@@ -374,36 +371,30 @@ def _param(
         if kind == "int":
             ok = ok and isinstance(value, int)
         if not ok:
-            ctx.err(
+            ctx.bail(
                 f"{where} must be a {'whole ' if kind == 'int' else ''}number", line
             )
-            raise _BailError
         if (p.min is not None and value < p.min) or (
             p.max is not None and value > p.max
         ):
-            ctx.err(f"{where} must be between {p.min:g} and {p.max:g}", line)
-            raise _BailError
+            ctx.bail(f"{where} must be between {p.min:g} and {p.max:g}", line)
         return value
     if kind == "bool":
         value = _literal_value(_deref(ctx, expr))
         if not isinstance(value, bool):
-            ctx.err(f"{where} must be true or false", line)
-            raise _BailError
+            ctx.bail(f"{where} must be true or false", line)
         return value
     if kind == "enum":
         value = _literal_value(_deref(ctx, expr))
         if value not in p.options:
-            ctx.err(f"{where} must be one of {', '.join(p.options)}", line)
-            raise _BailError
+            ctx.bail(f"{where} must be one of {', '.join(p.options)}", line)
         return value
     if kind == "texts":
         target = _deref(ctx, expr)
         if not isinstance(target, ListExpr):
-            ctx.err(f'{where} must be a list of text like ["a", "b"]', line)
-            raise _BailError
+            ctx.bail(f'{where} must be a list of text like ["a", "b"]', line)
         if not target.items or len(target.items) > p.max_items:
-            ctx.err(f"{where} needs 1 to {p.max_items} items", line)
-            raise _BailError
+            ctx.bail(f"{where} needs 1 to {p.max_items} items", line)
         out = []
         for item in target.items:
             value = _literal_value(item)
@@ -412,15 +403,13 @@ def _param(
                 or len(value) > p.max_len
                 or _BOLD_ONLY.search(value)
             ):
-                ctx.err(f"{where} items must be short text without < or >", item.line)
-                raise _BailError
+                ctx.bail(f"{where} items must be short text without < or >", item.line)
             out.append(value)
         return out
     if kind == "page":
         value = _literal_value(_deref(ctx, expr))
         if not isinstance(value, str) or not PAGE_ID.match(value):
-            ctx.err(f'{where} must be a page id like "health"', line)
-            raise _BailError
+            ctx.bail(f'{where} must be a page id like "health"', line)
         return value
     if kind == "sets":
         target = _deref(ctx, expr)
@@ -428,8 +417,7 @@ def _param(
             not isinstance(target, ListExpr)
             or not 1 <= len(target.items) <= p.max_items
         ):
-            ctx.err(f"{where} must be a list like [[60, 8], [70, 6]]", line)
-            raise _BailError
+            ctx.bail(f"{where} must be a list like [[60, 8], [70, 6]]", line)
         out_sets = []
         for item in target.items:
             pair = (
@@ -446,11 +434,10 @@ def _param(
                 or not 0 <= pair[0] <= 500
                 or not 1 <= pair[1] <= 100
             ):
-                ctx.err(
+                ctx.bail(
                     f"{where} items must be [kg, reps] with kg 0..500 and reps 1..100",
                     item.line,
                 )
-                raise _BailError
             out_sets.append(pair)
         return out_sets
     if kind == "query":
@@ -462,12 +449,12 @@ def _param(
         if isinstance(expr, Ref) and expr.name not in ctx.program.statements:
             value = expr.name  # allow  x: date  as shorthand for "date"
         if not isinstance(value, str):
-            ctx.err(f'{where} must be a field name in quotes, like "date"', line)
-            raise _BailError
+            ctx.bail(f'{where} must be a field name in quotes, like "date"', line)
         known = query_fields.get(p.of)
         if known and value not in known:
-            ctx.err(f"{where} {value!r} is not in this data ({', '.join(known)})", line)
-            raise _BailError
+            ctx.bail(
+                f"{where} {value!r} is not in this data ({', '.join(known)})", line
+            )
         return value
     if kind == "predicate":
         if p.of not in query_fields:
@@ -482,11 +469,10 @@ def _param(
         return _expr(ctx, expr, scope=None)
     if kind == "var":
         if not isinstance(expr, VarRef) or expr.name not in ctx.vars:
-            ctx.err(
+            ctx.bail(
                 f"{where} must be a page value like $goal, declared with  $goal = 140",
                 line,
             )
-            raise _BailError
         ctx.used.add(f"${expr.name}")
         return expr.name
     if kind == "action":
@@ -496,11 +482,9 @@ def _param(
         if kind == "child":
             return _component(ctx, target, depth + 1, p.allowed)
         if not isinstance(target, ListExpr):
-            ctx.err(f"{where} must be a list like [a, b]", line)
-            raise _BailError
+            ctx.bail(f"{where} must be a list like [a, b]", line)
         if len(target.items) > p.max_items:
-            ctx.err(f"{where} holds at most {p.max_items} parts", line)
-            raise _BailError
+            ctx.bail(f"{where} holds at most {p.max_items} parts", line)
         children = []
         for item in target.items:
             try:
@@ -508,8 +492,7 @@ def _param(
             except _BailError:
                 continue
         return children
-    ctx.err(f"{where} has an unsupported kind {kind}", line)  # pragma: no cover
-    raise _BailError
+    ctx.bail(f"{where} has an unsupported kind {kind}", line)  # pragma: no cover
 
 
 def _query_ref(ctx: _Ctx, expr: Expr, where: str) -> str:
@@ -522,10 +505,9 @@ def _query_ref(ctx: _Ctx, expr: Expr, where: str) -> str:
         if name:
             return name
         raise _BailError
-    ctx.err(
+    ctx.bail(
         f'{where} must name a Query, e.g.  sleep = Query("health.sleep")', expr.line
     )
-    raise _BailError
 
 
 # ---------------------------------------------------------------- expressions
@@ -539,15 +521,13 @@ def _expr(
         expr.value is None or isinstance(expr.value, (int, float, str, bool))
     ):
         if isinstance(expr.value, str) and len(expr.value) > 200:
-            ctx.err("text value is too long", line)
-            raise _BailError
+            ctx.bail("text value is too long", line)
         return {"k": "lit", "v": expr.value}
     if isinstance(expr, Negate):
         return {"k": "neg", "a": _expr(ctx, expr.operand, scope, allow_any_field)}
     if isinstance(expr, VarRef):
         if expr.name not in ctx.vars:
-            ctx.err(f"${expr.name} is not declared; add  ${expr.name} = <value>", line)
-            raise _BailError
+            ctx.bail(f"${expr.name} is not declared; add  ${expr.name} = <value>", line)
         ctx.used.add(f"${expr.name}")
         return {"k": "var", "n": expr.name}
     if isinstance(expr, BinaryOp):
@@ -565,17 +545,14 @@ def _expr(
         st = ctx.program.statements.get(expr.name)
         if st is None:
             fields = f" (row fields here: {', '.join(scope)})" if scope else ""
-            ctx.err(f"{expr.name!r} is not defined{fields}", line)
-            raise _BailError
+            ctx.bail(f"{expr.name!r} is not defined{fields}", line)
         if expr.name in ctx.queries:
-            ctx.err(
+            ctx.bail(
                 f"{expr.name} is data; use Count({expr.name}) or Avg({expr.name}.field)",  # noqa: E501
                 line,
             )
-            raise _BailError
         if expr.name in ctx.resolving:
-            ctx.err(f"{expr.name!r} refers to itself", line)
-            raise _BailError
+            ctx.bail(f"{expr.name!r} refers to itself", line)
         ctx.used.add(expr.name)
         ctx.resolving.append(expr.name)
         try:
@@ -583,14 +560,12 @@ def _expr(
         finally:
             ctx.resolving.pop()
     if isinstance(expr, FieldAccess):
-        ctx.err(
+        ctx.bail(
             "use Latest(data.field), Avg(data.field) or similar to read a field", line
         )
-        raise _BailError
     if isinstance(expr, Call) and not expr.is_action:
         return _function(ctx, expr, scope, allow_any_field)
-    ctx.err("this can't be used as a value", line)
-    raise _BailError
+    ctx.bail("this can't be used as a value", line)
 
 
 def _function(
@@ -601,24 +576,18 @@ def _function(
         if call.name in COMPONENTS:
             ctx.err(f"{call.name} is a part, not a value", line)
         else:
-            hint = difflib.get_close_matches(call.name, list(FUNCTIONS), n=1)
             ctx.err(
-                f"unknown function {call.name!r}"
-                + (f"; did you mean {hint[0]}?" if hint else ""),
-                line,
+                f"unknown function {call.name!r}{_suggest(call.name, FUNCTIONS)}", line
             )
         raise _BailError
     if call.kwargs:
-        ctx.err(f"{call.name} takes no named settings", line)
-        raise _BailError
+        ctx.bail(f"{call.name} takes no named settings", line)
     if call.name == "Round":
         if not 1 <= len(call.args) <= 2:
-            ctx.err("write Round(value) or Round(value, digits)", line)
-            raise _BailError
+            ctx.bail("write Round(value) or Round(value, digits)", line)
         digits = _literal_value(call.args[1]) if len(call.args) == 2 else 0
         if not isinstance(digits, int) or not 0 <= digits <= 3:
-            ctx.err("Round digits must be 0 to 3", line)
-            raise _BailError
+            ctx.bail("Round digits must be 0 to 3", line)
         return {
             "k": "fn",
             "f": "round",
@@ -627,8 +596,7 @@ def _function(
         }
     if call.name == "Or":
         if len(call.args) < 2 or len(call.args) > 4:
-            ctx.err("write Or(value, fallback)", line)
-            raise _BailError
+            ctx.bail("write Or(value, fallback)", line)
         return {
             "k": "fn",
             "f": "or",
@@ -636,8 +604,7 @@ def _function(
         }
     if call.name in REDUCERS:
         if not 1 <= len(call.args) <= 2:
-            ctx.err(f"{call.name} takes data and an optional condition", line)
-            raise _BailError
+            ctx.bail(f"{call.name} takes data and an optional condition", line)
         target = call.args[0]
         field_name: str | None = None
         if isinstance(target, FieldAccess) and isinstance(target.base, Ref):
@@ -645,25 +612,22 @@ def _function(
         elif isinstance(target, Ref):
             qname = target.name
         else:
-            ctx.err(f"{call.name} needs data like  sleep  or  sleep.deep", line)
-            raise _BailError
+            ctx.bail(f"{call.name} needs data like  sleep  or  sleep.deep", line)
         if qname not in ctx.queries:
-            ctx.err(f"{qname!r} is not a Query", line)
-            raise _BailError
+            ctx.bail(f"{qname!r} is not a Query", line)
         ctx.used.add(qname)
         fields = SOURCES[ctx.queries[qname]["source"]].fields
         needs_field = call.name not in {"Count", "Percent"}
         if needs_field and not field_name:
-            ctx.err(f"{call.name} needs a field, e.g. {call.name}({qname}.value)", line)
-            raise _BailError
+            ctx.bail(
+                f"{call.name} needs a field, e.g. {call.name}({qname}.value)", line
+            )
         if field_name and fields and field_name not in fields:
-            ctx.err(f"{field_name!r} is not in {qname} ({', '.join(fields)})", line)
-            raise _BailError
+            ctx.bail(f"{field_name!r} is not in {qname} ({', '.join(fields)})", line)
         if call.name == "Percent" and len(call.args) != 2:
-            ctx.err(
+            ctx.bail(
                 "Percent needs a condition, e.g. Percent(food, protein >= $goal)", line
             )
-            raise _BailError
         node: dict[str, Any] = {"k": "fn", "f": call.name.lower(), "q": qname}
         if field_name:
             node["field"] = field_name
@@ -672,8 +636,7 @@ def _function(
                 ctx, call.args[1], fields, allow_any_field=fields is None
             )
         return node
-    ctx.err(f"{call.name} can't be used here", line)  # pragma: no cover
-    raise _BailError
+    ctx.bail(f"{call.name} can't be used here", line)  # pragma: no cover
 
 
 # ---------------------------------------------------------------- actions
@@ -682,40 +645,31 @@ def _function(
 def _action(ctx: _Ctx, expr: Expr) -> dict[str, Any]:
     line = expr.line
     if not isinstance(expr, Call) or not expr.is_action:
-        ctx.err('an action starts with @, e.g. @Navigate("health")', line)
-        raise _BailError
+        ctx.bail('an action starts with @, e.g. @Navigate("health")', line)
     spec = ACTIONS.get(expr.name)
     if spec is None:
-        hint = difflib.get_close_matches(expr.name, list(ACTIONS), n=1)
-        ctx.err(
-            f"unknown action @{expr.name}"
-            + (f"; did you mean @{hint[0]}?" if hint else ""),
-            line,
+        ctx.bail(
+            f"unknown action @{expr.name}{_suggest(expr.name, ACTIONS, '@')}", line
         )
-        raise _BailError
     if expr.name == "Pin" and ctx.kind != "card":
-        ctx.err("@Pin only works on cards", line)
-        raise _BailError
+        ctx.bail("@Pin only works on cards", line)
     given: dict[str, Expr] = dict(
         zip((p.name for p in spec.params), expr.args, strict=False)
     )
     if len(expr.args) > len(spec.params):
-        ctx.err(f"@{spec.name} takes at most {len(spec.params)} settings", line)
-        raise _BailError
+        ctx.bail(f"@{spec.name} takes at most {len(spec.params)} settings", line)
     for key, value in expr.kwargs:
         given[key] = value
     args: dict[str, Any] = {}
     for p in spec.params:
         if p.name not in given:
             if p.required:
-                ctx.err(f"@{spec.name} needs {p.name!r}", line)
-                raise _BailError
+                ctx.bail(f"@{spec.name} needs {p.name!r}", line)
             continue
         value_expr = given[p.name]
         if p.kind == "var":
             if not isinstance(value_expr, VarRef) or value_expr.name not in ctx.vars:
-                ctx.err(f"@{spec.name} {p.name} must be a declared $value", line)
-                raise _BailError
+                ctx.bail(f"@{spec.name} {p.name} must be a declared $value", line)
             ctx.used.add(f"${value_expr.name}")
             args[p.name] = value_expr.name
         elif p.kind == "value":
@@ -725,36 +679,31 @@ def _action(ctx: _Ctx, expr: Expr) -> dict[str, Any]:
                 not isinstance(value_expr, ObjectExpr)
                 or not 1 <= len(value_expr.items) <= 12
             ):
-                ctx.err(
+                ctx.bail(
                     f"@{spec.name} {p.name} must be an object like {{ml: $ml}}", line
                 )
-                raise _BailError
             args[p.name] = {}
             for key, item in value_expr.items:
                 if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", key):
-                    ctx.err(
+                    ctx.bail(
                         f"@{spec.name} column {key!r} must be a lowercase name", line
                     )
-                    raise _BailError
                 args[p.name][key] = _expr(ctx, item, scope=None)
         elif p.kind == "text" and spec.name == "AskBlacki":
-            value = _literal_value(
-                value_expr
-            )  # literal only: no data or values spliced in
+            # Literal only: no data or values spliced in.
+            value = _literal_value(value_expr)
             if not isinstance(value, str) or not 1 <= len(value) <= p.max_len:
-                ctx.err(
+                ctx.bail(
                     f"@AskBlacki text must be literal text up to {p.max_len} characters",  # noqa: E501
                     line,
                 )
-                raise _BailError
             args[p.name] = value
         elif p.kind == "text":
             value = _literal_value(value_expr)
             if not isinstance(value, str) or not re.fullmatch(
                 r"[a-z][a-z0-9_]{0,63}", value
             ):
-                ctx.err(f"@{spec.name} {p.name} must be a lowercase name", line)
-                raise _BailError
+                ctx.bail(f"@{spec.name} {p.name} must be a lowercase name", line)
             args[p.name] = value
         else:
             args[p.name] = _param(ctx, f"@{spec.name}", p, value_expr, 0, {})

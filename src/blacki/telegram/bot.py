@@ -53,15 +53,19 @@ from .transcription import (
     CloudflareWhisperTranscriber,
 )
 from .types import (
+    Audio,
     BotCommand,
     CallbackQuery,
     ChatType,
+    Document,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
     ParseMode,
+    PhotoSize,
     Update,
     User,
+    Video,
     WebAppInfo,
 )
 
@@ -90,16 +94,17 @@ _MAX_ALBUM_BYTES = 20 * 1024 * 1024
 _NATIVE_IMAGE_STORAGE_TIMEOUT_SECONDS = 5.0
 
 
-def _looks_like_image_attachment(file_name: str, mime_type: str | None) -> bool:
-    """Return whether an upload should get visual-inspection guidance."""
-    return (mime_type or "").strip().lower().startswith("image/") or Path(
-        file_name
-    ).suffix.lower() in _IMAGE_FILE_EXTENSIONS
-
-
 def _is_image_document(mime_type: str | None) -> bool:
     """Return whether Telegram sent a document with an image media type."""
     return (mime_type or "").strip().lower().startswith("image/")
+
+
+def _looks_like_image_attachment(file_name: str, mime_type: str | None) -> bool:
+    """Return whether an upload should get visual-inspection guidance."""
+    return (
+        _is_image_document(mime_type)
+        or Path(file_name).suffix.lower() in _IMAGE_FILE_EXTENSIONS
+    )
 
 
 def _model_command_argument(text: str) -> str | None:
@@ -135,22 +140,19 @@ def _format_health_sync_result(result: SyncResult) -> str:
     """Render a provider-sync result without exposing IDs or error payloads."""
     if result.status == "not_connected":
         text = "Google Health is not connected. Use /connect_health first."
-        return _append_google_health_sync_counts(text, result)
-    if result.status == "reauthorization_required":
+    elif result.status == "reauthorization_required":
         text = (
             "Google Health needs authorization again. Use /connect_health to reconnect."
         )
-        return _append_google_health_sync_counts(text, result)
-    if result.status == "rate_limited":
+    elif result.status == "rate_limited":
         text = "A Google Health refresh was requested recently. Please try again later."
-        return _append_google_health_sync_counts(text, result)
-    if result.status == "success":
+    elif result.status == "success":
         text = (
             f"Google Health refreshed {result.days_upserted} day(s) from "
             f"{result.records_fetched} record(s)."
         )
-        return _append_google_health_sync_counts(text, result)
-    text = "Google Health could not be refreshed right now. Please try again later."
+    else:
+        text = "Google Health could not be refreshed right now. Please try again later."
     return _append_google_health_sync_counts(text, result)
 
 
@@ -198,6 +200,13 @@ class TelegramSessionIdentity:
     conversation_key: str
     user_id: str
     session_id_prefix: str
+
+    @property
+    def locator(self) -> SessionLocator:
+        """Return the ADK session locator for this Telegram identity."""
+        return SessionLocator(
+            user_id=self.user_id, session_id_prefix=self.session_id_prefix
+        )
 
 
 class VoiceTranscriber(Protocol):
@@ -317,9 +326,15 @@ class TelegramBot:
         hooks.authorize = self.miniapp_user_authorized
         hooks.send_prompt = self.submit_miniapp_prompt
         if launch_url:
-            task = asyncio.create_task(self._set_miniapp_menu_button(launch_url))
-            self._background_tasks.add(task)
-            task.add_done_callback(self._background_tasks.discard)
+            self._spawn_background(self._set_miniapp_menu_button(launch_url))
+
+    def _spawn_background(
+        self, coro: Coroutine[Any, Any, None], *, name: str | None = None
+    ) -> None:
+        """Run a coroutine as a tracked task that stop() cancels."""
+        task = asyncio.create_task(coro, name=name)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
     async def _set_miniapp_menu_button(self, launch_url: str) -> None:
         try:
@@ -353,16 +368,8 @@ class TelegramBot:
         echoed into the chat so the user can see where it came from.
         """
         chat_id = telegram_user_id
-        chat_key = str(chat_id)
-        identity = self._build_session_identity(
-            chat_id=chat_key, message_thread_id=None
-        )
-        state = self._build_session_state(
-            chat_id=chat_key,
-            message_thread_id=None,
-            conversation_key=identity.conversation_key,
-            chat_type=ChatType.PRIVATE,
-            sender_user_id=telegram_user_id,
+        identity, state = self._session_context(
+            chat_id, None, chat_type=ChatType.PRIVATE, sender_user_id=telegram_user_id
         )
         state["temp:origin"] = "miniapp"
         await self.api.send_message(chat_id=chat_id, text=f"From the app: {text}")
@@ -392,9 +399,7 @@ class TelegramBot:
             except Exception:
                 logger.exception("Mini App prompt turn failed")
 
-        task = asyncio.create_task(run(), name="miniapp_prompt")
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        self._spawn_background(run(), name="miniapp_prompt")
 
     async def _send_miniapp_button(self, chat_id: int) -> None:
         if not self._miniapp_url:
@@ -440,8 +445,8 @@ class TelegramBot:
                 command="disconnect_gmail",
                 description="Disconnect Gmail and remove credentials",
             ),
+            BotCommand(command="app", description="Open Blacki's app"),
         ]
-        commands.append(BotCommand(command="app", description="Open Blacki's app"))
         if self.wiki_store is not None:
             commands.append(
                 BotCommand(
@@ -500,9 +505,7 @@ class TelegramBot:
 
                 for update in updates:
                     offset = update.update_id + 1
-                    task = asyncio.create_task(self._safe_handle_update(update))
-                    self._background_tasks.add(task)
-                    task.add_done_callback(self._background_tasks.discard)
+                    self._spawn_background(self._safe_handle_update(update))
                 continue
 
             except asyncio.CancelledError:
@@ -608,7 +611,7 @@ class TelegramBot:
                         raise
                 except Exception as exc:
                     # A failed album turn already reports its own user-facing
-                    # error via _send_photo_error inside _handle_album_turn.
+                    # error via _send_thread_text inside _handle_album_turn.
                     # This wait only unblocks processing of the next message
                     # in this conversation, so it must not raise on the
                     # album's behalf, but it is logged at warning level (not
@@ -718,10 +721,7 @@ class TelegramBot:
             message_thread_id=None,
         )
         has_history = await self.runtime.has_existing_session(
-            locator=SessionLocator(
-                user_id=session_identity.user_id,
-                session_id_prefix=session_identity.session_id_prefix,
-            )
+            locator=session_identity.locator
         )
         if not has_history:
             return False
@@ -845,9 +845,7 @@ class TelegramBot:
 
     def _on_album_flushed(self, album: _BufferedAlbum) -> None:
         """Schedule processing of a completed album as a background task."""
-        task = asyncio.create_task(self._process_flushed_album(album))
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        self._spawn_background(self._process_flushed_album(album))
 
     async def _process_flushed_album(self, album: _BufferedAlbum) -> None:
         """Enqueue flushed album as a conversation turn, respecting cancellation."""
@@ -864,10 +862,7 @@ class TelegramBot:
                 progress_thread_id=album.message_thread_id,
                 turn_kind="media",
             )
-        except asyncio.CancelledError:
-            self._album_buffer.mark_retryable(album)
-            raise
-        except Exception:
+        except (asyncio.CancelledError, Exception):
             self._album_buffer.mark_retryable(album)
             raise
         else:
@@ -904,10 +899,10 @@ class TelegramBot:
         messages = sorted(album.messages, key=lambda item: item.message_id)
 
         if len(messages) > _MAX_ALBUM_PHOTOS:
-            await self._send_photo_error(
-                chat_id=chat_id,
-                message_thread_id=message_thread_id,
-                text=(
+            await self._send_thread_text(
+                chat_id,
+                message_thread_id,
+                (
                     f"❌ The album contains too many photos "
                     f"({_MAX_ALBUM_PHOTOS} maximum)."
                 ),
@@ -916,51 +911,45 @@ class TelegramBot:
 
         # Check total reported size before download
         total_reported_size = 0
-        photo_items: list[tuple[str, str, int | None]] = []
+        photos: list[PhotoSize] = []
         caption: str | None = None
 
         for msg in messages:
             if msg.caption and msg.caption.strip() and caption is None:
                 caption = msg.caption.strip()
             if not msg.photo:
-                await self._send_photo_error(
-                    chat_id=chat_id,
-                    message_thread_id=message_thread_id,
-                    text="❌ Sorry, I failed to process the photo.",
+                await self._send_thread_text(
+                    chat_id,
+                    message_thread_id,
+                    "❌ Sorry, I failed to process the photo.",
                 )
                 return
             best_photo = max(msg.photo, key=lambda item: item.width * item.height)
             if best_photo.file_size is not None:
                 if best_photo.file_size > _MAX_NATIVE_IMAGE_BYTES:
-                    await self._send_photo_error(
-                        chat_id=chat_id,
-                        message_thread_id=message_thread_id,
-                        text="❌ The photo is too large to process (10 MB maximum).",
+                    await self._send_thread_text(
+                        chat_id,
+                        message_thread_id,
+                        "❌ The photo is too large to process (10 MB maximum).",
                     )
                     return
                 total_reported_size += best_photo.file_size
-            photo_items.append(
-                (best_photo.file_id, best_photo.file_unique_id, best_photo.file_size)
-            )
+            photos.append(best_photo)
 
         if total_reported_size > _MAX_ALBUM_BYTES:
-            await self._send_photo_error(
-                chat_id=chat_id,
-                message_thread_id=message_thread_id,
-                text="❌ The album is too large to process (20 MB maximum).",
+            await self._send_thread_text(
+                chat_id,
+                message_thread_id,
+                "❌ The album is too large to process (20 MB maximum).",
             )
             return
 
-        session_identity = self._build_session_identity(
-            chat_id=str(chat_id),
-            message_thread_id=message_thread_id,
-        )
-        state = self._build_session_state(
-            chat_id=str(chat_id),
-            message_thread_id=message_thread_id,
-            conversation_key=session_identity.conversation_key,
+        sender_user_id = self._album_sender_user_id(messages)
+        session_identity, state = self._session_context(
+            chat_id,
+            message_thread_id,
             chat_type=album.chat_type,
-            sender_user_id=self._album_sender_user_id(messages),
+            sender_user_id=sender_user_id,
         )
 
         try:
@@ -973,8 +962,8 @@ class TelegramBot:
             downloaded_images: list[bytes] = []
             total_downloaded_bytes = 0
 
-            for file_id, _, _ in photo_items:
-                image_bytes = await self._download_and_validate_photo(file_id)
+            for photo in photos:
+                image_bytes = await self._download_and_validate_photo(photo.file_id)
 
                 total_downloaded_bytes += len(image_bytes)
                 if total_downloaded_bytes > _MAX_ALBUM_BYTES:
@@ -982,7 +971,6 @@ class TelegramBot:
 
                 downloaded_images.append(image_bytes)
 
-            sender_user_id = self._album_sender_user_id(messages)
             storage_results = await asyncio.gather(
                 *(
                     self._shield_attachment_ingest(
@@ -990,16 +978,16 @@ class TelegramBot:
                         owner_id=(
                             str(sender_user_id) if sender_user_id is not None else None
                         ),
-                        display_name=f"photo-{file_unique_id}.jpg",
+                        display_name=f"photo-{photo.file_unique_id}.jpg",
                         media_kind="photo",
                         mime_type="image/jpeg",
-                        telegram_file_unique_id=file_unique_id,
+                        telegram_file_unique_id=photo.file_unique_id,
                         data=image_bytes,
                         materialize_in_sandbox=False,
                         timeout_seconds=_NATIVE_IMAGE_STORAGE_TIMEOUT_SECONDS,
                     )
-                    for (_, file_unique_id, _), image_bytes in zip(
-                        photo_items, downloaded_images, strict=True
+                    for photo, image_bytes in zip(
+                        photos, downloaded_images, strict=True
                     )
                 ),
                 return_exceptions=True,
@@ -1049,10 +1037,10 @@ class TelegramBot:
             )
         except Exception:
             logger.exception("Failed to handle Telegram photo album")
-            await self._send_photo_error(
-                chat_id=chat_id,
-                message_thread_id=message_thread_id,
-                text="❌ Sorry, I failed to process the photo.",
+            await self._send_thread_text(
+                chat_id,
+                message_thread_id,
+                "❌ Sorry, I failed to process the photo.",
             )
 
     @staticmethod
@@ -1078,19 +1066,15 @@ class TelegramBot:
                     await self._route_non_text_message(message)
                 return
 
-            chat_id = message.chat.id
-            message_thread_id = message.message_thread_id
-            user_message = message.text
-
-            if user_message.startswith("/"):
-                await self._handle_command(message, user_message)
+            if message.text.startswith("/"):
+                await self._handle_command(message, message.text)
                 return
 
             with wiki_turn(self._wiki_message_turn(message)):
                 await self._handle_message(
-                    chat_id=chat_id,
-                    message_thread_id=message_thread_id,
-                    user_message=user_message,
+                    chat_id=message.chat.id,
+                    message_thread_id=message.message_thread_id,
+                    user_message=message.text,
                     sender_user_id=message.from_user.id if message.from_user else None,
                 )
         finally:
@@ -1200,26 +1184,12 @@ class TelegramBot:
                     sender_user_id=sender_user_id,
                 )
                 return
-            file_id = message.document.file_id
-            file_unique_id = message.document.file_unique_id
-            file_name = message.document.file_name or "document"
-            file_size = message.document.file_size
-            mime_type = message.document.mime_type
-            media_kind = "document"
+            attachment: Document | Audio | Video = message.document
+            default_name, media_kind = "document", "document"
         elif message.audio:
-            file_id = message.audio.file_id
-            file_unique_id = message.audio.file_unique_id
-            file_name = message.audio.file_name or "audio.mp3"
-            file_size = message.audio.file_size
-            mime_type = message.audio.mime_type
-            media_kind = "audio"
+            attachment, default_name, media_kind = message.audio, "audio.mp3", "audio"
         elif message.video:
-            file_id = message.video.file_id
-            file_unique_id = message.video.file_unique_id
-            file_name = message.video.file_name or "video.mp4"
-            file_size = message.video.file_size
-            mime_type = message.video.mime_type
-            media_kind = "video"
+            attachment, default_name, media_kind = message.video, "video.mp4", "video"
         elif message.voice:
             await self._handle_voice_upload(
                 chat_id=chat_id,
@@ -1238,11 +1208,11 @@ class TelegramBot:
         await self._handle_file_upload(
             chat_id=chat_id,
             message_thread_id=message_thread_id,
-            file_id=file_id,
-            file_unique_id=file_unique_id,
-            file_name=file_name,
-            file_size=file_size,
-            mime_type=mime_type,
+            file_id=attachment.file_id,
+            file_unique_id=attachment.file_unique_id,
+            file_name=attachment.file_name or default_name,
+            file_size=attachment.file_size,
+            mime_type=attachment.mime_type,
             media_kind=media_kind,
             caption=message.caption,
             sender_user_id=sender_user_id,
@@ -1286,22 +1256,22 @@ class TelegramBot:
     ) -> None:
         """Transcribe a Telegram voice note and process it as a text turn."""
         if self._voice_transcriber is None:
-            await self.api.send_message(
-                chat_id=chat_id,
-                text=(
+            await self._send_thread_text(
+                chat_id,
+                message_thread_id,
+                (
                     "Voice transcription is not configured. Add "
                     "CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN to Blacki's "
                     "environment."
                 ),
-                message_thread_id=message_thread_id,
             )
             return
 
         if file_size is not None and file_size > MAX_CLOUDFLARE_WHISPER_AUDIO_BYTES:
-            await self.api.send_message(
-                chat_id=chat_id,
-                text="❌ Voice notes must be 8 MB or smaller to transcribe.",
-                message_thread_id=message_thread_id,
+            await self._send_thread_text(
+                chat_id,
+                message_thread_id,
+                "❌ Voice notes must be 8 MB or smaller to transcribe.",
             )
             return
 
@@ -1341,22 +1311,20 @@ class TelegramBot:
                 "Failed to transcribe Telegram voice note (%s)",
                 type(exc).__name__,
             )
-            await self.api.send_message(
-                chat_id=chat_id,
-                text=(
-                    "❌ Sorry, I couldn't transcribe that voice note. Please try again."
-                ),
-                message_thread_id=message_thread_id,
+            await self._send_thread_text(
+                chat_id,
+                message_thread_id,
+                "❌ Sorry, I couldn't transcribe that voice note. Please try again.",
             )
         except Exception as exc:
             logger.warning(
                 "Failed to handle Telegram voice note (%s)",
                 type(exc).__name__,
             )
-            await self.api.send_message(
-                chat_id=chat_id,
-                text="❌ Sorry, I failed to process the voice note.",
-                message_thread_id=message_thread_id,
+            await self._send_thread_text(
+                chat_id,
+                message_thread_id,
+                "❌ Sorry, I failed to process the voice note.",
             )
 
     async def _handle_photo_upload(
@@ -1398,21 +1366,16 @@ class TelegramBot:
     ) -> None:
         label = "image" if file_name is not None else "photo"
         if file_size is not None and file_size > _MAX_NATIVE_IMAGE_BYTES:
-            await self._send_photo_error(
-                chat_id=chat_id,
-                message_thread_id=message_thread_id,
-                text=f"❌ The {label} is too large to process (10 MB maximum).",
+            await self._send_thread_text(
+                chat_id,
+                message_thread_id,
+                f"❌ The {label} is too large to process (10 MB maximum).",
             )
             return
 
-        session_identity = self._build_session_identity(
-            chat_id=str(chat_id),
-            message_thread_id=message_thread_id,
-        )
-        state = self._build_session_state(
-            chat_id=str(chat_id),
-            message_thread_id=message_thread_id,
-            conversation_key=session_identity.conversation_key,
+        session_identity, state = self._session_context(
+            chat_id,
+            message_thread_id,
             chat_type=chat_type or self._chat_type_context.get(),
             sender_user_id=sender_user_id,
         )
@@ -1461,10 +1424,10 @@ class TelegramBot:
         except Exception:
             log_kind = "image document" if label == "image" else "photo"
             logger.exception("Failed to handle Telegram %s", log_kind)
-            await self._send_photo_error(
-                chat_id=chat_id,
-                message_thread_id=message_thread_id,
-                text=f"❌ Sorry, I failed to process the {label}.",
+            await self._send_thread_text(
+                chat_id,
+                message_thread_id,
+                f"❌ Sorry, I failed to process the {label}.",
             )
 
     async def _download_image_document(self, file_id: str) -> tuple[bytes, str]:
@@ -1481,14 +1444,10 @@ class TelegramBot:
             raise ValueError("Telegram image exceeds the 10 MB limit")
         return image_bytes, inspect_image_bytes(image_bytes).mime_type
 
-    async def _send_photo_error(
-        self,
-        *,
-        chat_id: int,
-        message_thread_id: int | None,
-        text: str,
+    async def _send_thread_text(
+        self, chat_id: int, message_thread_id: int | None, text: str
     ) -> None:
-        """Send a plain-text photo processing error."""
+        """Send a plain-text message to a chat or topic thread."""
         await self.api.send_message(
             chat_id=chat_id,
             text=text,
@@ -1539,15 +1498,8 @@ class TelegramBot:
             return await asyncio.wait_for(asyncio.shield(task), timeout=timeout_seconds)
         except TimeoutError:
             task.cancel()
-            return (
-                IngestResult(
-                    None,
-                    "temporary",
-                    "R2 storage timed out; this attachment is available only "
-                    "temporarily.",
-                ),
-                None,
-                None,
+            warning = (
+                "R2 storage timed out; this attachment is available only temporarily."
             )
         except asyncio.CancelledError:
             task.cancel()
@@ -1556,22 +1508,17 @@ class TelegramBot:
             if timeout_seconds is None:
                 raise
             logger.exception("Native image durable storage failed")
-            return (
-                IngestResult(
-                    None,
-                    "temporary",
-                    "R2 storage failed; this attachment is available only temporarily.",
-                ),
-                None,
-                None,
+            warning = (
+                "R2 storage failed; this attachment is available only temporarily."
             )
+        return IngestResult(None, "temporary", warning), None, None
 
     async def _send_storage_warning_best_effort(
         self, chat_id: int, message_thread_id: int | None, warning: str
     ) -> None:
         """Send a storage warning without blocking the native image turn."""
         try:
-            await self._send_storage_warning(chat_id, message_thread_id, warning)
+            await self._send_thread_text(chat_id, message_thread_id, f"⚠️ {warning}")
         except Exception as exc:
             logger.warning(
                 "Failed to send Telegram storage warning (%s)", type(exc).__name__
@@ -1631,16 +1578,6 @@ class TelegramBot:
         sandbox_path = f"/workspace/uploads/{safe_name}"
         await sandbox.files.write_file(sandbox_path, data)
         return ingest, sandbox_path, None
-
-    async def _send_storage_warning(
-        self, chat_id: int, message_thread_id: int | None, warning: str
-    ) -> None:
-        """Send a plain-text warning without leaking attachment metadata."""
-        await self.api.send_message(
-            chat_id=chat_id,
-            text=f"⚠️ {warning}",
-            message_thread_id=message_thread_id,
-        )
 
     async def _download_and_validate_photo(self, file_id: str) -> bytes:
         """Download a Telegram photo and validate its size and format."""
@@ -1704,11 +1641,9 @@ class TelegramBot:
 
     async def _connect_health(self, message: Message) -> None:
         """Send a short-lived Google authorization link to a private chat."""
-        if not await self._connector_command_ready(
-            message, "Google Health", configured=self.google_health_service is not None
-        ):
+        service = await self._ready_health_service(message)
+        if service is None:
             return
-        service = cast(GoogleHealthService, self.google_health_service)
         try:
             url = await service.begin_authorization(f"telegram-chat-{message.chat.id}")
             await self.api.send_message(
@@ -1753,11 +1688,9 @@ class TelegramBot:
 
     async def _send_health_summary(self, message: Message) -> None:
         """Send the latest normalized health summary without provider access."""
-        if not await self._connector_command_ready(
-            message, "Google Health", configured=self.google_health_service is not None
-        ):
+        service = await self._ready_health_service(message)
+        if service is None:
             return
-        service = cast(GoogleHealthService, self.google_health_service)
         try:
             summary = await service.summary(f"telegram-chat-{message.chat.id}")
             await self._send_protected_text(message, format_health_summary(summary))
@@ -1775,11 +1708,9 @@ class TelegramBot:
 
     async def _refresh_health(self, message: Message) -> None:
         """Fetch a bounded window of provider data and show the result."""
-        if not await self._connector_command_ready(
-            message, "Google Health", configured=self.google_health_service is not None
-        ):
+        service = await self._ready_health_service(message)
+        if service is None:
             return
-        service = cast(GoogleHealthService, self.google_health_service)
         try:
             result = await service.refresh_user(f"telegram-chat-{message.chat.id}")
             if result.status == "success":
@@ -1804,9 +1735,7 @@ class TelegramBot:
 
     async def _request_health_disconnect(self, message: Message) -> None:
         """Ask for a final Telegram click before disconnecting health sync."""
-        if not await self._connector_command_ready(
-            message, "Google Health", configured=self.google_health_service is not None
-        ):
+        if await self._ready_health_service(message) is None:
             return
         await self.api.send_message(
             chat_id=message.chat.id,
@@ -1836,6 +1765,16 @@ class TelegramBot:
             protect_content=True,
         )
 
+    async def _ready_health_service(
+        self, message: Message
+    ) -> GoogleHealthService | None:
+        """Return the health service when this chat may use its commands."""
+        if await self._connector_command_ready(
+            message, "Google Health", configured=self.google_health_service is not None
+        ):
+            return self.google_health_service
+        return None
+
     async def _connector_command_ready(
         self, message: Message, name: str, *, configured: bool
     ) -> bool:
@@ -1858,27 +1797,38 @@ class TelegramBot:
             protect_content=True,
         )
 
-    async def _handle_health_callback(self, query: CallbackQuery) -> None:
-        """Handle the explicit disconnect confirmation from a private chat."""
+    async def _confirm_disconnect_callback(
+        self, query: CallbackQuery, *, configured: bool, cancel_data: str
+    ) -> Message | None:
+        """Answer a disconnect button; return its message only to proceed."""
         if query.message is None:
             await self.api.answer_callback_query(query.id, text="Confirmation expired")
-            return
+            return None
         chat = query.message.chat
         if chat.type != ChatType.PRIVATE or query.from_user.id != chat.id:
             await self.api.answer_callback_query(query.id, text="Not authorized")
-            return
-        if self.google_health_service is None:
+            return None
+        if not configured:
             await self.api.answer_callback_query(query.id, text="Not configured")
-            return
-        if query.data == "health:cancel":
+            return None
+        if query.data == cancel_data:
             await self.api.answer_callback_query(query.id, text="Cancelled")
-            return
-
+            return None
         await self.api.answer_callback_query(query.id, text="Disconnecting…")
+        return query.message
+
+    async def _handle_health_callback(self, query: CallbackQuery) -> None:
+        """Handle the explicit disconnect confirmation from a private chat."""
+        message = await self._confirm_disconnect_callback(
+            query,
+            configured=self.google_health_service is not None,
+            cancel_data="health:cancel",
+        )
+        if message is None:
+            return
+        service = cast(GoogleHealthService, self.google_health_service)
         try:
-            deleted = await self.google_health_service.disconnect(
-                f"telegram-chat-{chat.id}"
-            )
+            deleted = await service.disconnect(f"telegram-chat-{message.chat.id}")
             text = (
                 "Google Health was disconnected. Pending meal sync was cancelled, "
                 "local calorie logs remain, and Blacki did not delete records already "
@@ -1886,11 +1836,11 @@ class TelegramBot:
                 if deleted
                 else "Google Health was already disconnected."
             )
-            await self._send_protected_text(query.message, text)
+            await self._send_protected_text(message, text)
         except Exception:
             logger.exception("Failed to disconnect Google Health")
             await self._send_protected_text(
-                query.message,
+                message,
                 "I couldn't finish disconnecting Google Health. Please try again.",
             )
 
@@ -1930,7 +1880,7 @@ class TelegramBot:
             GmailCredentialError,
         )
 
-        service = cast(Any, self.gmail_oauth_service)
+        service = cast("GmailOAuthService", self.gmail_oauth_service)
         try:
             auth_url = await service.begin_authorization(
                 f"telegram-chat-{message.chat.id}"
@@ -2006,45 +1956,28 @@ class TelegramBot:
 
     async def _handle_gmail_callback(self, query: CallbackQuery) -> None:
         """Handle Gmail disconnect confirmation from its owning private chat."""
-        if query.message is None:
-            await self.api.answer_callback_query(query.id, text="Confirmation expired")
+        message = await self._confirm_disconnect_callback(
+            query,
+            configured=self.gmail_oauth_service is not None,
+            cancel_data="gmail:cancel",
+        )
+        if message is None:
             return
-        chat = query.message.chat
-        if chat.type != ChatType.PRIVATE or query.from_user.id != chat.id:
-            await self.api.answer_callback_query(query.id, text="Not authorized")
-            return
-        if self.gmail_oauth_service is None:
-            await self.api.answer_callback_query(query.id, text="Not configured")
-            return
-        if query.data == "gmail:cancel":
-            await self.api.answer_callback_query(query.id, text="Cancelled")
-            return
-
-        await self.api.answer_callback_query(query.id, text="Disconnecting…")
+        service = cast("GmailOAuthService", self.gmail_oauth_service)
         try:
-            deleted = await self.gmail_oauth_service.disconnect(
-                f"telegram-chat-{chat.id}"
-            )
+            deleted = await service.disconnect(f"telegram-chat-{message.chat.id}")
             if deleted:
                 try:
                     from blacki.sandbox.manager import get_sandbox_manager
 
-                    session_identity = self._build_session_identity(
-                        chat_id=str(chat.id),
-                        message_thread_id=query.message.message_thread_id,
+                    session_identity, state = self._session_context(
+                        message.chat.id,
+                        message.message_thread_id,
+                        chat_type=ChatType.PRIVATE,
+                        sender_user_id=query.from_user.id,
                     )
                     session = await self.runtime.get_or_create_session(
-                        locator=SessionLocator(
-                            user_id=session_identity.user_id,
-                            session_id_prefix=session_identity.session_id_prefix,
-                        ),
-                        state=self._build_session_state(
-                            chat_id=str(chat.id),
-                            message_thread_id=query.message.message_thread_id,
-                            conversation_key=session_identity.conversation_key,
-                            chat_type=ChatType.PRIVATE,
-                            sender_user_id=query.from_user.id,
-                        ),
+                        locator=session_identity.locator, state=state
                     )
                     await get_sandbox_manager().clear_gmail_artifacts(session.state)
                 except Exception as exc:
@@ -2061,7 +1994,7 @@ class TelegramBot:
         except Exception:
             logger.exception("Failed to disconnect Gmail")
             text = "I couldn't finish disconnecting Gmail. Please try again."
-        await self._send_protected_text(query.message, text)
+        await self._send_protected_text(message, text)
 
     async def notify_gmail_connected(
         self,
@@ -2210,22 +2143,10 @@ class TelegramBot:
 
     async def _handle_reset(self, chat_id: int, message_thread_id: int | None) -> None:
         """Handle /reset command."""
-        session_identity = self._build_session_identity(
-            chat_id=str(chat_id),
-            message_thread_id=message_thread_id,
-        )
-
         try:
-            state = self._build_session_state(
-                chat_id=str(chat_id),
-                message_thread_id=message_thread_id,
-                conversation_key=session_identity.conversation_key,
-            )
+            session_identity, state = self._session_context(chat_id, message_thread_id)
             await self.runtime.create_next_session(
-                locator=SessionLocator(
-                    user_id=session_identity.user_id,
-                    session_id_prefix=session_identity.session_id_prefix,
-                ),
+                locator=session_identity.locator,
                 state=state,
             )
             text = "🔄 Session reset\\. Starting a fresh ADK conversation\\."
@@ -2265,21 +2186,16 @@ class TelegramBot:
         from blacki.user_files import user_files_enabled
 
         if not user_files_enabled() and not get_sandbox_manager().config.enabled:
-            await self.api.send_message(
-                chat_id=chat_id,
-                text="❌ Sandbox is not enabled, so the file cannot be processed.",
-                message_thread_id=message_thread_id,
+            await self._send_thread_text(
+                chat_id,
+                message_thread_id,
+                "❌ Sandbox is not enabled, so the file cannot be processed.",
             )
             return
 
-        session_identity = self._build_session_identity(
-            chat_id=str(chat_id),
-            message_thread_id=message_thread_id,
-        )
-        state = self._build_session_state(
-            chat_id=str(chat_id),
-            message_thread_id=message_thread_id,
-            conversation_key=session_identity.conversation_key,
+        session_identity, state = self._session_context(
+            chat_id,
+            message_thread_id,
             chat_type=chat_type or self._chat_type_context.get(),
             sender_user_id=sender_user_id,
         )
@@ -2314,18 +2230,18 @@ class TelegramBot:
                 data=file_bytes,
             )
             if ingest.warning:
-                await self._send_storage_warning(
-                    chat_id, message_thread_id, ingest.warning
+                await self._send_thread_text(
+                    chat_id, message_thread_id, f"⚠️ {ingest.warning}"
                 )
             if sandbox_path is None:
                 if ingest.stored_file is not None:
-                    await self.api.send_message(
-                        chat_id=chat_id,
-                        text=(
+                    await self._send_thread_text(
+                        chat_id,
+                        message_thread_id,
+                        (
                             "✅ The attachment was saved in durable storage, but the "
                             "sandbox is unavailable. Ask me to restore it later."
                         ),
-                        message_thread_id=message_thread_id,
                     )
                     return
                 raise RuntimeError(sandbox_error or "Sandbox is unavailable")
@@ -2381,10 +2297,7 @@ class TelegramBot:
         while True:
             try:
                 return await self.runtime.run_user_turn(
-                    locator=SessionLocator(
-                        user_id=session_identity.user_id,
-                        session_id_prefix=session_identity.session_id_prefix,
-                    ),
+                    locator=session_identity.locator,
                     message_text=message_text,
                     state=state,
                     user_parts=user_parts,
@@ -2416,10 +2329,7 @@ class TelegramBot:
                     raise
 
                 await self.runtime.rewind_empty_model_response(
-                    locator=SessionLocator(
-                        user_id=session_identity.user_id,
-                        session_id_prefix=session_identity.session_id_prefix,
-                    ),
+                    locator=session_identity.locator,
                     invocation_id=invocation_id,
                 )
                 retry_count += 1
@@ -2475,11 +2385,6 @@ class TelegramBot:
         chat_type: ChatType | None = None,
     ) -> None:
         """Handle a regular text message with typing + final response."""
-        session_identity = self._build_session_identity(
-            chat_id=str(chat_id),
-            message_thread_id=message_thread_id,
-        )
-
         logger.info("Received message from chat %s", chat_id)
 
         try:
@@ -2489,10 +2394,9 @@ class TelegramBot:
                 message_thread_id=message_thread_id,
             )
 
-            state = self._build_session_state(
-                chat_id=str(chat_id),
-                message_thread_id=message_thread_id,
-                conversation_key=session_identity.conversation_key,
+            session_identity, state = self._session_context(
+                chat_id,
+                message_thread_id,
                 chat_type=chat_type or self._chat_type_context.get(),
                 sender_user_id=sender_user_id,
             )
@@ -2695,6 +2599,27 @@ class TelegramBot:
             return f"chat-{chat_id}"
 
         return f"chat-{chat_id}-thread-{message_thread_id}"
+
+    def _session_context(
+        self,
+        chat_id: int,
+        message_thread_id: int | None,
+        *,
+        chat_type: ChatType | None = None,
+        sender_user_id: int | None = None,
+    ) -> tuple[TelegramSessionIdentity, dict[str, str]]:
+        """Build the ADK identity and session state for one Telegram chat."""
+        identity = self._build_session_identity(
+            chat_id=str(chat_id), message_thread_id=message_thread_id
+        )
+        state = self._build_session_state(
+            chat_id=str(chat_id),
+            message_thread_id=message_thread_id,
+            conversation_key=identity.conversation_key,
+            chat_type=chat_type,
+            sender_user_id=sender_user_id,
+        )
+        return identity, state
 
     def _build_session_state(
         self,

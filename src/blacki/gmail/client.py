@@ -104,7 +104,26 @@ class GmailAttachmentDownload:
     data: bytes
 
 
-class GmailCredentialManager:
+class _LazyHttpClient:
+    """Create an HTTP client on first use and close it only if created here."""
+
+    def __init__(self, http_client: httpx.AsyncClient | None) -> None:
+        self._http_client = http_client
+        self._owns_http_client = http_client is None
+
+    async def _client(self) -> httpx.AsyncClient:
+        if self._http_client is None:
+            self._http_client = httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS)
+        return self._http_client
+
+    async def close(self) -> None:
+        """Close an internally-created HTTP client."""
+        if self._owns_http_client and self._http_client is not None:
+            await self._http_client.aclose()
+            self._http_client = None
+
+
+class GmailCredentialManager(_LazyHttpClient):
     """Resolve and refresh one encrypted Gmail connection per Telegram user."""
 
     def __init__(
@@ -114,18 +133,12 @@ class GmailCredentialManager:
         *,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
+        super().__init__(http_client)
         self.config = config
         self.storage = storage
-        self._http_client = http_client
         self._access_tokens: dict[str, _CachedAccessToken] = {}
         self._refresh_locks: dict[str, asyncio.Lock] = {}
         self._refresh_locks_lock = asyncio.Lock()
-        self._owns_http_client = http_client is None
-
-    async def _client(self) -> httpx.AsyncClient:
-        if self._http_client is None:
-            self._http_client = httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS)
-        return self._http_client
 
     async def _lock_for_user(self, user_id: str) -> asyncio.Lock:
         async with self._refresh_locks_lock:
@@ -259,14 +272,8 @@ class GmailCredentialManager:
         user_id = _require_user_id(telegram_user_id)
         self._access_tokens.pop(user_id, None)
 
-    async def close(self) -> None:
-        """Close an internally-created HTTP client."""
-        if self._owns_http_client and self._http_client is not None:
-            await self._http_client.aclose()
-            self._http_client = None
 
-
-class GmailApiClient:
+class GmailApiClient(_LazyHttpClient):
     """Small Gmail REST client with safe response normalization and retry."""
 
     def __init__(
@@ -276,15 +283,9 @@ class GmailApiClient:
         http_client: httpx.AsyncClient | None = None,
         base_url: str = GMAIL_API_BASE_URL,
     ) -> None:
+        super().__init__(http_client)
         self.credentials = credentials
-        self._http_client = http_client
-        self._owns_http_client = http_client is None
         self.base_url = base_url.rstrip("/")
-
-    async def _client(self) -> httpx.AsyncClient:
-        if self._http_client is None:
-            self._http_client = httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS)
-        return self._http_client
 
     async def _request(
         self,
@@ -347,10 +348,7 @@ class GmailApiClient:
         }
         _add_page_token(params, page_token)
         payload = await self._request(
-            telegram_user_id,
-            "GET",
-            "messages",
-            params=params,
+            telegram_user_id, "GET", "messages", params=params
         )
         messages = _object_list(
             payload.get("messages"), "messages", "Gmail message list"
@@ -452,12 +450,7 @@ class GmailApiClient:
             "maxResults": str(_validate_count(max_results, MAX_RESULTS, "max_results")),
         }
         _add_page_token(params, page_token)
-        payload = await self._request(
-            telegram_user_id,
-            "GET",
-            "drafts",
-            params=params,
-        )
+        payload = await self._request(telegram_user_id, "GET", "drafts", params=params)
         drafts = _object_list(payload.get("drafts"), "drafts", "Gmail draft list")
         normalized = []
         for draft in drafts:
@@ -590,10 +583,7 @@ class GmailApiClient:
         if set(add).intersection(remove):
             raise GmailInputError("A Gmail label cannot be added and removed together")
         if resource == "messages":
-            await self.get_full_message(
-                telegram_user_id,
-                message_id=resource_id,
-            )
+            await self.get_full_message(telegram_user_id, message_id=resource_id)
         else:
             current_thread = await self._request(
                 telegram_user_id,
@@ -646,12 +636,6 @@ class GmailApiClient:
             response.status_code,
         )
         return False
-
-    async def close(self) -> None:
-        """Close an internally-created HTTP client."""
-        if self._owns_http_client and self._http_client is not None:
-            await self._http_client.aclose()
-            self._http_client = None
 
 
 class GmailService:
@@ -709,9 +693,6 @@ class GmailService:
         _validate_resource_id(message_id, "message_id")
         _validate_resource_id(part_id, "part_id")
         payload = await self.api.get_full_message(user_id, message_id=message_id)
-        _required_string(payload, "id")
-        _required_string(payload, "threadId")
-        _object(payload.get("payload"), "Gmail message payload")
         part = _find_message_part(payload, part_id)
         if part is None:
             raise GmailInputError("Gmail attachment part was not found")
@@ -729,9 +710,7 @@ class GmailService:
         attachment_id = _optional_string(body.get("attachmentId"))
         if attachment_id:
             attachment_payload = await self.api.get_attachment(
-                user_id,
-                message_id=message_id,
-                attachment_id=attachment_id,
+                user_id, message_id=message_id, attachment_id=attachment_id
             )
             encoded_data = attachment_payload.get("data")
         else:
@@ -806,9 +785,7 @@ class GmailService:
             reply_to_message_id=reply_to_message_id,
         )
         return await self.api.create_draft(
-            user_id,
-            raw_message=raw_message,
-            thread_id=thread_id,
+            user_id, raw_message=raw_message, thread_id=thread_id
         )
 
     async def send_draft(
@@ -1023,44 +1000,20 @@ def _draft_matches(
     ):
         return False
     try:
-        actual_to = _parse_recipients(
-            headers.get("to"),
-            field_name="to",
-            required=False,
-        )
-        actual_cc = _parse_recipients(
-            headers.get("cc"),
-            field_name="cc",
-            required=False,
-        )
-        actual_bcc = _parse_recipients(
-            headers.get("bcc"),
-            field_name="bcc",
-            required=False,
-        )
-        confirmed_to = _parse_recipients(
-            expected_to,
-            field_name="expected_to",
-            required=True,
-        )
-        confirmed_cc = _parse_recipients(
-            expected_cc,
-            field_name="expected_cc",
-            required=False,
-        )
-        confirmed_bcc = _parse_recipients(
-            expected_bcc,
-            field_name="expected_bcc",
-            required=False,
-        )
+        actual = [
+            _parse_recipients(headers.get(field), field_name=field, required=False)
+            for field in ("to", "cc", "bcc")
+        ]
+        confirmed = [
+            _parse_recipients(expected_to, field_name="expected_to", required=True),
+            _parse_recipients(expected_cc, field_name="expected_cc", required=False),
+            _parse_recipients(expected_bcc, field_name="expected_bcc", required=False),
+        ]
         _validate_subject(expected_subject)
     except GmailInputError:
         return False
     return (
-        actual_to == confirmed_to
-        and actual_cc == confirmed_cc
-        and actual_bcc == confirmed_bcc
-        and headers["subject"].strip() == expected_subject.strip()
+        actual == confirmed and headers["subject"].strip() == expected_subject.strip()
     )
 
 
@@ -1188,16 +1141,18 @@ def _header_map(message: Mapping[str, Any]) -> dict[str, str]:
     return {}
 
 
-def _decode_body(value: str) -> bytes:
-    if len(value) > ((MAX_MESSAGE_BODY_BYTES + 2) * 4 // 3 + 8):
-        raise GmailInputError("Gmail message body exceeds the size limit")
+def _decode_base64url(value: str, malformed_message: str) -> bytes:
     try:
         padded = value + "=" * (-len(value) % 4)
         return base64.b64decode(padded, altchars=b"-_", validate=True)
     except (ValueError, binascii.Error) as exc:
-        raise GmailMalformedResponseError(
-            "Gmail message body encoding is malformed"
-        ) from exc
+        raise GmailMalformedResponseError(malformed_message) from exc
+
+
+def _decode_body(value: str) -> bytes:
+    if len(value) > ((MAX_MESSAGE_BODY_BYTES + 2) * 4 // 3 + 8):
+        raise GmailInputError("Gmail message body exceeds the size limit")
+    return _decode_base64url(value, "Gmail message body encoding is malformed")
 
 
 def _decode_attachment_data(
@@ -1209,13 +1164,7 @@ def _decode_attachment_data(
         raise GmailMalformedResponseError("Gmail attachment data is empty")
     if len(value) > ((max_bytes + 2) * 4 // 3 + 8):
         raise GmailInputError("Gmail attachment exceeds the size limit")
-    try:
-        padded = value + "=" * (-len(value) % 4)
-        data = base64.b64decode(padded, altchars=b"-_", validate=True)
-    except (ValueError, binascii.Error) as exc:
-        raise GmailMalformedResponseError(
-            "Gmail attachment encoding is malformed"
-        ) from exc
+    data = _decode_base64url(value, "Gmail attachment encoding is malformed")
     if not data:
         raise GmailMalformedResponseError("Gmail attachment data is empty")
     if len(data) > max_bytes:

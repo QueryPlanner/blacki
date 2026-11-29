@@ -64,8 +64,7 @@ class ActionRequest(BaseModel):
 
 
 def _secure(response: Response) -> Response:
-    for key, value in _HEADERS.items():
-        response.headers[key] = value
+    response.headers.update(_HEADERS)
     return response
 
 
@@ -88,6 +87,10 @@ def _asset(name: str) -> Response:
     if media.startswith("text/") or media in {"application/javascript"}:
         media += "; charset=utf-8"
     return _secure(Response(body, media_type=media))
+
+
+async def _authorized(user_id: int) -> bool:
+    return hooks.authorize is not None and await hooks.authorize(user_id)
 
 
 def _is_strict_loopback(request: Request) -> bool:
@@ -114,7 +117,7 @@ def create_miniapp_app(config: MiniAppConfig, bot_token: str | None) -> FastAPI:
         if user_id is None:
             raise HTTPException(401, "sign in again")
         # Re-check access every request so a rotated access code revokes sessions.
-        if hooks.authorize is None or not await hooks.authorize(user_id):
+        if not await _authorized(user_id):
             raise HTTPException(403, "no access")
         return MiniAppUser(user_id)
 
@@ -142,7 +145,7 @@ def create_miniapp_app(config: MiniAppConfig, bot_token: str | None) -> FastAPI:
                 raise HTTPException(403, "the local test sign-in is off")
             user_id = int(config.dev_telegram_user_id or 0)
             # The dev identity gets no bypass: it must pass the same access check.
-            if hooks.authorize is None or not await hooks.authorize(user_id):
+            if not await _authorized(user_id):
                 raise HTTPException(403, "no access")
             logger.warning("Mini App local test sign-in used for a configured user")
             return _json({"token": sessions.issue(user_id), "dev": True})
@@ -156,7 +159,7 @@ def create_miniapp_app(config: MiniAppConfig, bot_token: str | None) -> FastAPI:
             )
         except InitDataError as exc:
             raise HTTPException(401, str(exc)) from exc
-        if hooks.authorize is None or not await hooks.authorize(user_id):
+        if not await _authorized(user_id):
             raise HTTPException(
                 403, "this Telegram account doesn't have access to Blacki"
             )
