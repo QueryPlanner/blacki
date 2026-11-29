@@ -1,6 +1,6 @@
-"""Buffering for Telegram media-group (photo album) messages.
+"""Buffering for Telegram photo and document groups.
 
-Telegram delivers a multi-photo album as several separate messages that
+Telegram delivers an album as several separate messages that
 share a ``media_group_id``, arriving in quick succession rather than as one
 message. This buffers those messages, waits for a short debounce window (or
 a max-wait cap, in case delivery stalls) for the rest of the album to
@@ -35,7 +35,7 @@ _MAX_COMPLETED_ALBUMS = 256
 
 @dataclass(slots=True)
 class _BufferedAlbum:
-    """In-memory buffer for a Telegram media group (photo album)."""
+    """In-memory buffer for a Telegram media group."""
 
     chat_id: int
     message_thread_id: int | None
@@ -47,6 +47,10 @@ class _BufferedAlbum:
     future: asyncio.Future[None] | None = None
     processed: bool = False
     created_seq: int = 0
+
+    @property
+    def is_document_group(self) -> bool:
+        return any(message.document is not None for message in self.messages)
 
 
 class AlbumBuffer:

@@ -7,13 +7,16 @@ import logging
 import struct
 import zlib
 from collections.abc import AsyncIterator, Sequence
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
+import aiosqlite
 import httpx
 import pytest
 from google.genai import types
+from opensandbox.services.filesystem import Filesystem
 
 from blacki.models.catalog import supported_model_ids
 from blacki.models.inference import InferenceProfile
@@ -25,6 +28,7 @@ from blacki.runtime.adk import (
     StreamChunk,
     TurnResponse,
 )
+from blacki.sandbox.manager import SandboxManager
 from blacki.telegram import TelegramConfig
 from blacki.telegram.album_buffer import _BufferedAlbum
 from blacki.telegram.api import TelegramApiClient, TelegramApiError
@@ -49,7 +53,14 @@ from blacki.telegram.transcription import (
     CloudflareWhisperTranscriber,
 )
 from blacki.telegram.types import BotCommand, ChatType, Message, ParseMode, Update
-from blacki.user_files.service import IngestResult, StoredUserFile
+from blacki.user_files.config import R2FileConfig
+from blacki.user_files.service import (
+    IngestResult,
+    ObjectStore,
+    StoredUserFile,
+    UserFileService,
+)
+from blacki.user_files.storage import SqliteUserFileStorage
 
 
 def _jpeg_bytes(label: bytes = b"") -> bytes:
@@ -4116,6 +4127,264 @@ async def test_file_rejects_declared_empty_and_actual_oversize_bytes(
         )
     assert "failed to process" in api.send_message.await_args.kwargs["text"]
     assert runtime_recorder.run_user_turn_calls == []
+
+
+@pytest.fixture
+def document_upload_bot(
+    telegram_config: TelegramConfig,
+    runtime_recorder: RecordingRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[TelegramBot, Any, Any, dict[str, bytes]]:
+    bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
+    api = create_autospec(TelegramApiClient, instance=True, spec_set=True)
+    api.get_file.side_effect = lambda file_id: {"file_path": file_id}
+    bot._api = api
+    written: dict[str, bytes] = {}
+    files = create_autospec(Filesystem, instance=True, spec_set=True)
+    files.write_file.side_effect = written.__setitem__
+    manager = create_autospec(SandboxManager, instance=True, spec_set=True)
+    manager.config.enabled = True
+    manager.get_or_create_sandbox.return_value = {
+        "sandbox": SimpleNamespace(files=files),
+    }
+    monkeypatch.setattr("blacki.sandbox.manager.get_sandbox_manager", lambda: manager)
+    monkeypatch.setenv("R2_FILES_ENABLED", "false")
+    return bot, api, files, written
+
+
+def _document_update(
+    seq: int,
+    name: str,
+    mime_type: str,
+    *,
+    group: str | None = None,
+    caption: str | None = None,
+    size: int | None = None,
+) -> Update:
+    return Update.model_validate(
+        {
+            "update_id": seq,
+            "message": {
+                "message_id": seq,
+                "message_thread_id": 7,
+                "chat": {"id": 123, "type": "private"},
+                "from": {"id": 123, "is_bot": False, "first_name": "Test"},
+                "date": 1764432000,
+                "media_group_id": group,
+                "caption": caption,
+                "document": {
+                    "file_id": str(seq),
+                    "file_unique_id": f"unique-{seq}",
+                    "file_name": name,
+                    "mime_type": mime_type,
+                    "file_size": size,
+                },
+            },
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_fails", [False, True])
+async def test_document_album_uploads_all_files_in_one_turn(
+    document_upload_bot: tuple[TelegramBot, Any, Any, dict[str, bytes]],
+    runtime_recorder: RecordingRuntime,
+    model_fails: bool,
+) -> None:
+    bot, api, _, written = document_upload_bot
+    payloads = {"1": b"first PDF", "2": b"second PDF", "3": b"transcript"}
+    api.download_file.side_effect = payloads.__getitem__
+    first = _document_update(1, "lesson.pdf", "application/pdf", group="lesson")
+    second = _document_update(2, "lesson.pdf", "application/pdf", group="lesson")
+    third = _document_update(
+        3, "transcript.txt", "text/plain", group="lesson", caption="Compare these files"
+    )
+    if model_fails:
+        runtime_recorder.run_user_turn_error = RuntimeError("model unavailable")
+
+    await asyncio.gather(
+        *(bot._safe_handle_update(item) for item in (second, first, third))
+    )
+
+    assert list(written.values()) == list(payloads.values())
+    assert len(runtime_recorder.run_user_turn_calls) == 1
+    call = runtime_recorder.run_user_turn_calls[0]
+    assert call["locator"].user_id == "telegram-chat-123-thread-7"
+    assert all(path in call["message_text"] for path in written)
+    assert "Compare these files" in call["message_text"]
+    reply = api.send_message.await_args.kwargs
+    assert reply["message_thread_id"] == 7
+    if model_fails:
+        assert (
+            "I received the files, but couldn't complete the request" in reply["text"]
+        )
+
+
+@pytest.mark.asyncio
+async def test_consecutive_document_uploads_survive_a_follow_up(
+    document_upload_bot: tuple[TelegramBot, Any, Any, dict[str, bytes]],
+    runtime_recorder: RecordingRuntime,
+) -> None:
+    bot, api, _, written = document_upload_bot
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def download(file_id: str) -> bytes:
+        if file_id == "1":
+            started.set()
+            await release.wait()
+        return file_id.encode()
+
+    api.download_file.side_effect = download
+    first = _document_update(1, "first.pdf", "application/pdf")
+    second = _document_update(2, "second.pdf", "application/pdf")
+    assert second.message is not None
+    follow_up = second.model_copy(
+        update={
+            "update_id": 3,
+            "message": second.message.model_copy(
+                update={"message_id": 3, "document": None, "text": "Compare them"}
+            ),
+        },
+    )
+
+    first_task = asyncio.create_task(bot._safe_handle_update(first))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    second_task = asyncio.create_task(bot._safe_handle_update(second))
+    await asyncio.sleep(0)
+    follow_up_task = asyncio.create_task(bot._safe_handle_update(follow_up))
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.gather(first_task, second_task, follow_up_task)
+
+    assert list(written.values()) == [b"1", b"2"]
+    calls = runtime_recorder.run_user_turn_calls
+    assert len(calls) == 3
+    assert "first.pdf" in calls[0]["message_text"]
+    assert "second.pdf" in calls[1]["message_text"]
+    assert calls[2]["message_text"] == "Compare them"
+
+
+@pytest.mark.asyncio
+async def test_document_album_reports_partial_storage_failures(
+    document_upload_bot: tuple[TelegramBot, Any, Any, dict[str, bytes]],
+    runtime_recorder: RecordingRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    bot, api, files, written = document_upload_bot
+    payloads = {"1": b"available", "2": b"saved only", "3": b"lost", "4": b""}
+    api.download_file.side_effect = payloads.__getitem__
+    names = ["available.pdf", "saved-only.pdf", "lost.pdf", "empty.txt"]
+
+    def write(path: str, data: bytes) -> None:
+        if data in {b"saved only", b"lost"}:
+            raise OSError("sandbox write failed")
+        written[path] = data
+
+    def upload_object(key: str, data: bytes, sha256: str, mime_type: str) -> None:
+        if data != b"saved only":
+            raise OSError("object upload failed")
+
+    files.write_file.side_effect = write
+    object_store = create_autospec(ObjectStore, instance=True, spec_set=True)
+    object_store.put_verified.side_effect = upload_object
+    config = R2FileConfig(
+        enabled=True,
+        endpoint_url="https://objects.example.com",
+        bucket_name="test",
+        access_key_id="test",
+        secret_access_key="test",  # noqa: S106
+        owner_hmac_secret="test",  # noqa: S106
+    )
+    async with aiosqlite.connect(tmp_path / "files.db") as connection:
+        connection.row_factory = aiosqlite.Row
+        catalog = SqliteUserFileStorage(connection, asyncio.Lock())
+        await catalog.initialize()
+        service = UserFileService(config, catalog, object_store)
+        monkeypatch.setenv("R2_FILES_ENABLED", "true")
+        monkeypatch.setattr("blacki.user_files.get_user_file_service", lambda: service)
+        await asyncio.gather(
+            *(
+                bot._safe_handle_update(
+                    _document_update(seq, name, "application/pdf", group="partial")
+                )
+                for seq, name in enumerate(names, start=1)
+            )
+        )
+        assert [
+            file.display_name for file in await service.list_files("123", "", 10)
+        ] == ["saved-only.pdf"]
+        assert await service.list_files("456", "", 10) == []
+
+    assert list(written.values()) == [b"available"]
+    [call] = runtime_recorder.run_user_turn_calls
+    assert next(iter(written)) in call["message_text"]
+    replies = [call.kwargs["text"] for call in api.send_message.await_args_list]
+    assert sum("R2 storage failed" in reply for reply in replies) == 1
+    assert any(
+        "saved-only.pdf was saved and can be restored." in reply for reply in replies
+    )
+    for name in ("lost.pdf", "empty.txt"):
+        assert any(f"{name} could not be processed." in reply for reply in replies)
+
+
+@pytest.mark.asyncio
+async def test_document_album_preserves_native_images_within_limits(
+    document_upload_bot: tuple[TelegramBot, Any, Any, dict[str, bytes]],
+    runtime_recorder: RecordingRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bot, api, _, written = document_upload_bot
+    image = _jpeg_bytes()
+    monkeypatch.setattr("blacki.telegram.bot._MAX_ALBUM_BYTES", len(image))
+    api.download_file.side_effect = {"1": b"PDF", "2": image, "3": image}.__getitem__
+    updates = [
+        _document_update(1, "lesson.pdf", "application/pdf", group="images"),
+        _document_update(2, "diagram.jpg", "image/jpeg", group="images"),
+        _document_update(3, "extra.jpg", "image/jpeg", group="images"),
+        _document_update(
+            4, "too-large.jpg", "image/jpeg", group="images", size=10 * 1024 * 1024 + 1
+        ),
+    ]
+    await asyncio.gather(*(bot._safe_handle_update(item) for item in updates))
+
+    assert list(written.values()) == [b"PDF"]
+    [call] = runtime_recorder.run_user_turn_calls
+    assert next(iter(written)) in call["message_text"]
+    [attachment] = [part.inline_data for part in call["user_parts"] if part.inline_data]
+    assert attachment.data == image
+    assert attachment.mime_type == "image/jpeg"
+    status = api.send_message.await_args_list[0].kwargs["text"]
+    assert "extra.jpg could not be processed" in status
+    assert "too-large.jpg could not be processed" in status
+    assert api.download_file.await_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [2, 11])
+async def test_unusable_document_album_never_runs_the_model(
+    document_upload_bot: tuple[TelegramBot, Any, Any, dict[str, bytes]],
+    runtime_recorder: RecordingRuntime,
+    count: int,
+) -> None:
+    bot, api, _, written = document_upload_bot
+    api.download_file.return_value = b""
+    updates = [
+        _document_update(seq, f"{seq}.txt", "text/plain", group="unusable")
+        for seq in range(1, count + 1)
+    ]
+    await asyncio.gather(*(bot._safe_handle_update(item) for item in updates))
+
+    assert runtime_recorder.run_user_turn_calls == []
+    assert not written
+    reply = api.send_message.await_args.kwargs["text"]
+    if count == 2:
+        assert "1.txt could not be processed" in reply
+        assert "2.txt could not be processed" in reply
+    else:
+        assert "10-file limit" in reply
+        api.download_file.assert_not_awaited()
 
 
 class TestTelegramBotPhotoAlbums:
