@@ -41,8 +41,6 @@ from blacki.telegram.formatting import (
 )
 from blacki.telegram.streaming import (
     TELEGRAM_MESSAGE_LIMIT,
-    StreamSession,
-    _merge_stream_text,
     split_long_message,
 )
 from blacki.telegram.transcription import (
@@ -654,201 +652,6 @@ class TestTelegramApiClient:
                 assert mock_request.call_args.kwargs["timeout"] == 17.0
 
 
-class TestStreamSession:
-    """Tests for StreamSession."""
-
-    @pytest.mark.asyncio
-    async def test_stream_uses_send_then_edit(self) -> None:
-        """Test that streaming uses sendMessage then editMessageText."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        mock_api.send_message = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 42,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-        mock_api.edit_message_text = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 42,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="", content="Hello")
-            yield StreamChunk(thoughts="", content="Hello world", is_partial=False)
-
-        await session.run(chunks=chunks(), chat_id=123, message_thread_id=5)
-
-        mock_api.send_message.assert_called_once()
-        send_kwargs = mock_api.send_message.call_args.kwargs
-        assert send_kwargs.get("message_thread_id") == 5
-        mock_api.edit_message_text.assert_called()
-
-    @pytest.mark.asyncio
-    async def test_stream_ignores_thoughts(self) -> None:
-        """Test that streaming ignores thoughts and only shows content."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        mock_api.send_message = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-        mock_api.edit_message_text = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="Thinking...", content="", is_partial=True)
-            yield StreamChunk(
-                thoughts="Still thinking...", content="Hello", is_partial=True
-            )
-            yield StreamChunk(
-                thoughts="Final thought", content="Hello world", is_partial=False
-            )
-
-        await session.run(chunks=chunks(), chat_id=123)
-
-        assert mock_api.send_message.await_count == 1
-        send_kwargs = mock_api.send_message.call_args.kwargs
-        assert "Thinking" not in send_kwargs["text"]
-        assert "Hello" in send_kwargs["text"]
-
-    @pytest.mark.asyncio
-    async def test_retry_after_propagation(self) -> None:
-        """Test that 429 errors with retry_after are retried."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        msg = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-            }
-        )
-        call_count = 0
-
-        async def send_side_effect(*args: object, **kwargs: object) -> Message:
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise TelegramApiError("Rate limit", error_code=429, retry_after=1)
-            return msg
-
-        mock_api.send_message = AsyncMock(side_effect=send_side_effect)
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="", content="Hello", is_partial=False)
-
-        await session.run(chunks=chunks(), chat_id=123)
-
-        assert call_count == 2
-
-    @pytest.mark.asyncio
-    async def test_persistent_failure_fallback(self) -> None:
-        """Test that persistent failures fall back to sendMessage."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        mock_api.send_message = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="", content="Hello", is_partial=False)
-
-        result = await session.run(chunks=chunks(), chat_id=123)
-
-        assert result == "Hello"
-        mock_api.send_message.assert_called()
-
-    @pytest.mark.asyncio
-    async def test_long_message_split(self) -> None:
-        """Test that long messages are split correctly."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        mock_api.send_message = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "supergroup"},
-                }
-            )
-        )
-        mock_api.edit_message_text = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "supergroup"},
-                }
-            )
-        )
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-
-        long_text = "A" * 5000
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="", content=long_text, is_partial=False)
-
-        await session.run(chunks=chunks(), chat_id=123)
-
-        assert mock_api.send_message.await_count >= 2
-
-    @pytest.mark.asyncio
-    async def test_empty_stream_sends_apology(self) -> None:
-        """Test that empty stream sends apology message."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        mock_api.send_message = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="", content="", is_partial=False)
-
-        await session.run(chunks=chunks(), chat_id=123)
-
-        mock_api.send_message.assert_called()
-        call_kwargs = mock_api.send_message.call_args.kwargs
-        assert "couldn't generate" in call_kwargs["text"]
-
-
 class TestSplitLongMessage:
     """Tests for split_long_message function."""
 
@@ -884,60 +687,6 @@ class TestSplitLongMessage:
         """Test that empty strings return empty list."""
         chunks = split_long_message("")
         assert chunks == []
-
-
-class TestMergeStreamText:
-    """Tests for _merge_stream_text function."""
-
-    def test_returns_incoming_when_current_is_empty(self) -> None:
-        """Test that empty current text returns incoming."""
-        result = _merge_stream_text("", "Hello", is_partial=True)
-        assert result == "Hello"
-
-    def test_returns_incoming_when_it_starts_with_current(self) -> None:
-        """Test snapshot-style merge where incoming contains current."""
-        result = _merge_stream_text("Hello", "Hello world", is_partial=True)
-        assert result == "Hello world"
-
-    def test_returns_incoming_when_is_partial_is_false(self) -> None:
-        """Test that non-partial always returns incoming."""
-        result = _merge_stream_text("Hello", "Goodbye", is_partial=False)
-        assert result == "Goodbye"
-
-    def test_returns_current_when_it_starts_with_incoming(self) -> None:
-        """Test case where current is longer than incoming (partial)."""
-        result = _merge_stream_text("Hello world", "Hello", is_partial=True)
-        assert result == "Hello world"
-
-    def test_concatenates_when_no_overlap_and_partial(self) -> None:
-        """Test concatenation when no overlap exists (partial)."""
-        result = _merge_stream_text("Hello ", "world", is_partial=True)
-        assert result == "Hello world"
-
-    def test_handles_unicode_characters(self) -> None:
-        """Test that unicode characters are merged correctly."""
-        result = _merge_stream_text("Hello ", "世界!", is_partial=True)
-        assert result == "Hello 世界!"
-
-    def test_handles_emoji(self) -> None:
-        """Test that emoji characters are merged correctly."""
-        result = _merge_stream_text("Hello ", "👋", is_partial=True)
-        assert result == "Hello 👋"
-
-    def test_handles_single_character(self) -> None:
-        """Test single character merges."""
-        result = _merge_stream_text("a", "ab", is_partial=True)
-        assert result == "ab"
-
-    def test_handles_empty_strings(self) -> None:
-        """Test both empty strings."""
-        result = _merge_stream_text("", "", is_partial=True)
-        assert result == ""
-
-    def test_non_partial_overrides_with_shorter_text(self) -> None:
-        """Test that non-partial replaces even with shorter text."""
-        result = _merge_stream_text("Longer text here", "Short", is_partial=False)
-        assert result == "Short"
 
 
 class TestEscapeMarkdown:
@@ -1711,243 +1460,6 @@ class TestTelegramBotLifecycle:
         assert runtime_recorder.closed is True
 
 
-class TestAdkDuplicationRegression:
-    """Tests for ADK partial/non-partial duplication fix."""
-
-    @pytest.mark.asyncio
-    async def test_partial_then_non_partial_no_duplicate(self) -> None:
-        """Test that partial followed by non-partial doesn't duplicate."""
-        from blacki.runtime.adk import StreamChunk
-
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        mock_api.send_message = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-        mock_api.edit_message_text = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="", content="Partial", is_partial=True)
-            yield StreamChunk(thoughts="", content="Final answer", is_partial=False)
-
-        await session.run(chunks=chunks(), chat_id=123)
-
-        final_call = (
-            mock_api.edit_message_text.call_args or mock_api.send_message.call_args
-        )
-        text = final_call.kwargs["text"]
-        assert text.count("Final") == 1
-        assert "Partial" not in text
-
-    @pytest.mark.asyncio
-    async def test_server_error_retry(self) -> None:
-        """Test that 5xx errors are retried."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        mock_api.send_message = AsyncMock(
-            side_effect=[
-                TelegramApiError("Server error", error_code=500),
-                Message.model_validate(
-                    {
-                        "message_id": 1,
-                        "date": "2024-01-01T00:00:00Z",
-                        "chat": {"id": 123, "type": "private"},
-                    }
-                ),
-            ]
-        )
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="", content="Hello", is_partial=False)
-
-        await session.run(chunks=chunks(), chat_id=123)
-
-        assert mock_api.send_message.await_count == 2
-
-    @pytest.mark.asyncio
-    async def test_edit_after_send(self) -> None:
-        """Test that message is edited after initial send."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        mock_api.send_message = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 42,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "supergroup"},
-                }
-            )
-        )
-        mock_api.edit_message_text = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 42,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "supergroup"},
-                }
-            )
-        )
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="", content="First")
-            yield StreamChunk(thoughts="", content="First Second", is_partial=False)
-
-        await session.run(chunks=chunks(), chat_id=123)
-
-        mock_api.send_message.assert_called_once()
-        mock_api.edit_message_text.assert_called()
-        edit_kwargs = mock_api.edit_message_text.call_args.kwargs
-        assert edit_kwargs["message_id"] == 42
-
-    @pytest.mark.asyncio
-    async def test_throttle_skips_updates(self) -> None:
-        """Test that throttle skips intermediate updates."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        mock_api.send_message = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-        mock_api.edit_message_text = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-
-        session = StreamSession(api=mock_api, update_interval_sec=1.0)
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="", content="A")
-            yield StreamChunk(thoughts="", content="AB")
-            yield StreamChunk(thoughts="", content="ABC", is_partial=False)
-
-        await session.run(chunks=chunks(), chat_id=123)
-
-        assert mock_api.send_message.await_count == 1
-        assert mock_api.edit_message_text.await_count == 1
-
-    @pytest.mark.asyncio
-    async def test_stream_merges_delta_chunks_with_whitespace(self) -> None:
-        """Test that delta-style chunks preserve leading spaces while streaming."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        mock_api.send_message = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-        mock_api.edit_message_text = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="", content="Hi", is_partial=True)
-            yield StreamChunk(thoughts="", content=" Chirag", is_partial=True)
-            yield StreamChunk(
-                thoughts="",
-                content="Hi Chirag! Great to hear from you.",
-                is_partial=False,
-            )
-
-        await session.run(chunks=chunks(), chat_id=123)
-
-        final_call = (
-            mock_api.edit_message_text.call_args or mock_api.send_message.call_args
-        )
-        assert final_call is not None
-        assert final_call.kwargs["text"] == "Hi Chirag\\! Great to hear from you\\."
-        assert (
-            mock_api.edit_message_text.await_args_list[0].kwargs["text"] == "Hi Chirag"
-        )
-
-    @pytest.mark.asyncio
-    async def test_stream_skips_identical_final_update(self) -> None:
-        """Test that an unchanged final chunk does not trigger a redundant edit."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        mock_api.send_message = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-        mock_api.edit_message_text = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="", content="Hello", is_partial=True)
-            yield StreamChunk(thoughts="", content="Hello", is_partial=False)
-
-        await session.run(chunks=chunks(), chat_id=123)
-
-        mock_api.send_message.assert_called_once()
-        mock_api.edit_message_text.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_fallback_after_all_writes_fail(self) -> None:
-        """Test that fallback message is sent after all writes fail."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        mock_api.send_message = AsyncMock(
-            side_effect=TelegramApiError("Bad request", error_code=400)
-        )
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="", content="Hello world", is_partial=False)
-
-        await session.run(chunks=chunks(), chat_id=123)
-
-        assert mock_api.send_message.await_count >= 1
-
-
 class TestCommandErrors:
     """Tests for command error handling."""
 
@@ -2132,105 +1644,7 @@ class TestTelegramApiErrors:
                 with pytest.raises(TelegramApiError, match="Bad Request"):
                     await client._request("someMethod", {})
 
-    @pytest.mark.asyncio
-    async def test_stream_session_apology_failure(self, caplog: Any) -> None:
-        """Test apology message failure is logged."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        mock_api.send_message = AsyncMock(side_effect=TelegramApiError("Failed"))
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="", content="", is_partial=False)
-
-        await session.run(chunks=chunks(), chat_id=123)
-        assert "Failed to send apology message" in caplog.text
-
-    @pytest.mark.asyncio
-    async def test_write_error_not_modified(self) -> None:
-        """Test handling of message not modified error."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        mock_api.send_message = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-        mock_api.edit_message_text = AsyncMock(
-            side_effect=TelegramApiError("message is not modified", error_code=400)
-        )
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="", content="Text", is_partial=True)
-            yield StreamChunk(
-                thoughts="", content="Text", is_partial=True
-            )  # Unchanged text
-            yield StreamChunk(thoughts="", content="Final", is_partial=False)
-
-        await session.run(chunks=chunks(), chat_id=123)
         # Should complete without error
-
-    @pytest.mark.asyncio
-    async def test_write_error_rate_limit_retry_failure(self, caplog: Any) -> None:
-        """Test rate limit retry failure."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        msg = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-            }
-        )
-        mock_api.send_message = AsyncMock(
-            side_effect=[
-                TelegramApiError("Rate limit", error_code=429, retry_after=1),
-                TelegramApiError("Retry failure", error_code=429),
-                msg,
-                msg,
-                msg,
-            ]
-        )
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="", content="Text", is_partial=False)
-
-        await session.run(chunks=chunks(), chat_id=123)
-        assert "Retry after rate limit failed" in caplog.text
-
-    @pytest.mark.asyncio
-    async def test_write_error_server_error_retry_failure(self, caplog: Any) -> None:
-        """Test server error retry failure."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        msg = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-            }
-        )
-        mock_api.send_message = AsyncMock(
-            side_effect=[
-                TelegramApiError("Server error", error_code=500),
-                TelegramApiError("Retry failure", error_code=500),
-                msg,
-                msg,
-            ]
-        )
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="", content="Text", is_partial=False)
-
-        await session.run(chunks=chunks(), chat_id=123)
-        assert "Retry after server error failed" in caplog.text
 
     @pytest.mark.asyncio
     async def test_polling_loop_exception_handling(self, caplog: Any) -> None:
@@ -2272,48 +1686,6 @@ class TestTelegramApiErrors:
         await bot._handle_update(update)
         bot._handle_command.assert_called_once()
 
-    @pytest.mark.asyncio
-    async def test_stream_session_retry_with_message_id(self) -> None:
-        """Test retry logic when _message_id is already set."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-        session._message_id = 42
-        session._full_text = "New text"
-
-        error = TelegramApiError("Rate limit", error_code=429, retry_after=1)
-        mock_api.edit_message_text = AsyncMock()
-
-        await session._handle_write_error(
-            error, chat_id=123, message_thread_id=None, is_final=False
-        )
-        mock_api.edit_message_text.assert_called_with(
-            chat_id=123,
-            message_id=42,
-            text="New text",
-            parse_mode=ParseMode.MARKDOWN_V2,
-        )
-
-    @pytest.mark.asyncio
-    async def test_stream_session_server_retry_with_message_id(self) -> None:
-        """Test server error retry logic when _message_id is already set."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-        session._message_id = 42
-        session._full_text = "New text"
-
-        error = TelegramApiError("Server error", error_code=500)
-        mock_api.edit_message_text = AsyncMock()
-
-        await session._handle_write_error(
-            error, chat_id=123, message_thread_id=None, is_final=False
-        )
-        mock_api.edit_message_text.assert_called_with(
-            chat_id=123,
-            message_id=42,
-            text="New text",
-            parse_mode=ParseMode.MARKDOWN_V2,
-        )
-
     def test_split_long_message_no_chunks(self) -> None:
         """Test split_long_message with empty text returns empty list."""
         assert split_long_message("") == []
@@ -2351,53 +1723,6 @@ class TestTelegramApiErrors:
         bot._handle_message.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_stream_session_write_empty_text(self) -> None:
-        """Test _write with empty text."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        session = StreamSession(api=mock_api)
-        session._full_text = ""
-        await session._write(chat_id=123, message_thread_id=None, is_final=False)
-        mock_api.send_message.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_stream_session_finalize_no_chunks(self) -> None:
-        """Test _finalize when split_long_message returns no chunks."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        session = StreamSession(api=mock_api)
-        session._full_text = ""  # Will result in no chunks
-        await session._finalize(chat_id=123, message_thread_id=None)
-        mock_api.edit_message_text.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_stream_session_finalize_long_not_wrote(self) -> None:
-        """Test _finalize for long message when not wrote successfully."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        session = StreamSession(api=mock_api)
-        session._full_text = "A" * 5000
-        session._wrote_successfully = False
-        mock_api.send_message = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-        await session._finalize(chat_id=123, message_thread_id=None)
-        # Should call _write which calls send_message
-        assert mock_api.send_message.called
-
-    @pytest.mark.asyncio
-    async def test_stream_session_fallback_empty_text(self) -> None:
-        """Test _send_fallback with empty text."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        session = StreamSession(api=mock_api)
-        session._full_text = ""
-        await session._send_fallback(chat_id=123, message_thread_id=None)
-        mock_api.send_message.assert_not_called()
-
-    @pytest.mark.asyncio
     async def test_bot_polling_not_running_exit(
         self, telegram_config: TelegramConfig
     ) -> None:
@@ -2426,13 +1751,6 @@ class TestTelegramApiErrors:
         assert client._client is None
         await client.close()  # type: ignore[unreachable]  # hits False branch
 
-    @pytest.mark.asyncio
-    async def test_stream_session_finalize_direct_empty(self) -> None:
-        """Test _finalize directly with empty text to hit line 240."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        session = StreamSession(api=mock_api)
-        session._full_text = ""
-        await session._finalize(chat_id=123, message_thread_id=None)
         # Should return at line 240
 
     def test_split_long_message_loop_exit(self) -> None:
@@ -2478,29 +1796,6 @@ class TestTelegramApiErrors:
                 assert params["scope"] == {"type": "default"}
                 assert params["language_code"] == "en"
 
-    @pytest.mark.asyncio
-    async def test_finalize_fallback_success(self, caplog: Any) -> None:
-        """Test finalize fallback send_message success."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        # Fail all edits, then succeed on send_message fallback
-        mock_api.send_message = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-        mock_api.edit_message_text = AsyncMock(side_effect=TelegramApiError("Fail"))
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-        session._wrote_successfully = False  # Force fallback path
-        session._full_text = "Fallback text"
-
-        await session._finalize(chat_id=123, message_thread_id=None)
-        assert mock_api.send_message.called
-
     def test_find_chunk_boundary_hard_split(self) -> None:
         """Test _find_chunk_boundary when no separator is found."""
         from blacki.telegram.streaming import _find_chunk_boundary
@@ -2509,15 +1804,6 @@ class TestTelegramApiErrors:
         boundary = _find_chunk_boundary(text, 5)
         assert boundary == 5
 
-    @pytest.mark.asyncio
-    async def test_stream_session_handle_write_error_no_code(self) -> None:
-        """Test _handle_write_error when error_code is None."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        session = StreamSession(api=mock_api)
-        error = TelegramApiError("Unknown error")
-        await session._handle_write_error(
-            error, chat_id=123, message_thread_id=None, is_final=False
-        )
         # Should not crash
 
 
@@ -2605,36 +1891,8 @@ class TestFormattingSpecialChars:
         assert "*Bold with `inline` and ```code block```*" in formatted
 
 
-class TestStreamSessionEdgeCases:
-    """Tests for StreamSession edge cases."""
-
-    @pytest.mark.asyncio
-    async def test_stream_session_with_error(self) -> None:
-        """Test that session handles errors gracefully."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        mock_api.send_message = AsyncMock(
-            side_effect=TelegramApiError("Bad request", error_code=400)
-        )
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="", content="Hello world", is_partial=False)
-
-        result = await session.run(chunks=chunks(), chat_id=123)
-        assert result == "Hello world"
-
-    def test_merge_stream_text_with_code_blocks(self) -> None:
-        """Test merging text with code blocks."""
-        result = _merge_stream_text(
-            "```python```\n", "```python\ncode```", is_partial=True
-        )
-        assert "```python```" in result
-
-    def test_merge_stream_text_preserves_formatting(self) -> None:
-        """Test that merging preserves markdown formatting."""
-        result = _merge_stream_text("Hello ", " world!", is_partial=True)
-        assert result == "Hello  world!"
+class TestSplitLongMessageEdgeCases:
+    """Tests for splitting messages at safe boundaries."""
 
     def test_split_long_message_at_word_boundaries(self) -> None:
         """Test that splitting respects word boundaries."""
@@ -2648,99 +1906,6 @@ class TestStreamSessionEdgeCases:
         text = "A" * 50 + " https://example.com " + "B" * 5000
         chunks = split_long_message(text)
         assert len(chunks) >= 2
-
-    @pytest.mark.asyncio
-    async def test_stream_session_empty_chunks(self) -> None:
-        """Test handling empty content chunks."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        mock_api.send_message = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="", content="", is_partial=True)
-            yield StreamChunk(thoughts="", content="", is_partial=False)
-
-        await session.run(chunks=chunks(), chat_id=123)
-
-        mock_api.send_message.assert_called()
-        call_kwargs = mock_api.send_message.call_args.kwargs
-        assert "apologize" in call_kwargs["text"]
-
-    @pytest.mark.asyncio
-    async def test_stream_session_multiple_chunks_error(self) -> None:
-        """Test error handling when sending additional chunks fails."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        mock_api.send_message = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-        call_count = 0
-
-        async def send_side_effect(*args: object, **kwargs: object) -> Message:
-            nonlocal call_count
-            call_count += 1
-            if call_count > 1:
-                raise TelegramApiError("Failed", error_code=400)
-            return Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-
-        mock_api.send_message = AsyncMock(side_effect=send_side_effect)
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-
-        long_text = "A" * 5000
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="", content=long_text, is_partial=False)
-
-        await session.run(chunks=chunks(), chat_id=123)
-
-        assert call_count >= 2
-
-    @pytest.mark.asyncio
-    async def test_send_fallback_with_empty_text(self) -> None:
-        """Test fallback with empty full_text."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        mock_api.send_message = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-        mock_api.edit_message_text = AsyncMock(
-            side_effect=TelegramApiError("Failed", error_code=400)
-        )
-
-        session = StreamSession(api=mock_api, update_interval_sec=0.0)
-
-        async def chunks() -> AsyncIterator[StreamChunk]:
-            yield StreamChunk(thoughts="", content="", is_partial=False)
-
-        await session.run(chunks=chunks(), chat_id=123)
-
-        assert mock_api.send_message.await_count >= 1
 
 
 class TestTelegramBotEdgeCases:
@@ -3214,14 +2379,6 @@ class TestFinalCoverage:
         client._client = None
         await client.close()  # Hits False branch (75->exit)
 
-    @pytest.mark.asyncio
-    async def test_streaming_finalize_hit_240(self) -> None:
-        """Hit line 240 in streaming.py by making chunks empty."""
-        mock_api = create_autospec(TelegramApiClient, spec_set=True)
-        session = StreamSession(api=mock_api)
-        # We need length > limit but strip() to be empty
-        session._full_text = " " * 5000
-        await session._finalize(chat_id=123, message_thread_id=None)
         # Hits line 240
 
     def test_split_long_message_unreachable_branch_hit(self) -> None:

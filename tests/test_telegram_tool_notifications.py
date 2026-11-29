@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 from conftest import MockBaseTool, MockState, MockToolContext
@@ -15,7 +15,7 @@ from google.genai.types import Content, FunctionCall, Part
 
 import blacki.telegram.progress_callbacks as callbacks_module
 from blacki.telegram import TelegramConfig
-from blacki.telegram.api import TelegramApiError
+from blacki.telegram.api import TelegramApiClient, TelegramApiError
 from blacki.telegram.progress_callbacks import (
     block_telegram_tool_retry,
     clear_telegram_tool_failure,
@@ -450,10 +450,16 @@ async def test_safe_send_status_message_unexpected_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_safe_edit_message_text_error_branches() -> None:
-    client = MagicMock()
+@pytest.mark.parametrize(
+    ("error_code", "message"),
+    [(400, "bad request"), (500, "message is not modified")],
+)
+async def test_safe_edit_message_text_error_branches(
+    error_code: int, message: str
+) -> None:
+    client = create_autospec(TelegramApiClient, instance=True, spec_set=True)
     client.edit_message_text = AsyncMock(
-        side_effect=TelegramApiError("bad request", error_code=400)
+        side_effect=TelegramApiError(message, error_code=error_code)
     )
 
     result = await callbacks_module._safe_edit_message_text(
