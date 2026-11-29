@@ -911,7 +911,10 @@ def _session_version(session_id: str) -> tuple[str, int | None]:
     match = _SESSION_VERSION_RE.match(session_id)
     if match is None:
         return session_id, None
-    return match.group("prefix"), int(match.group("version"))
+    try:
+        return match.group("prefix"), int(match.group("version"))
+    except ValueError:  # suffix longer than Python's int digit limit
+        return session_id, None
 
 
 def _session_sort_key(session: _SessionRow) -> tuple[int, float, str]:
@@ -1328,8 +1331,8 @@ def _paged(
     )
 
 
-def _trace_spans(scan: _JsonlScan) -> list[JsonObject]:
-    return [item for record in scan.records if (item := _trace_item(record))]
+def _trace_spans(scan: _JsonlScan) -> Iterator[JsonObject]:
+    return (item for record in scan.records if (item := _trace_item(record)))
 
 
 def scan_traces_sync(path: Path) -> _JsonlScan:
@@ -1406,7 +1409,7 @@ class DashboardStore:
             asyncio.to_thread(scan_traces_sync, self.log_dir / "blacki-traces.log"),
         )
         log_items = [_log_item(record) for record in log_scan.records]
-        trace_span_items = _trace_spans(trace_scan)
+        trace_span_items = list(_trace_spans(trace_scan))
         normalized_window, since, until, window_warnings = _window_bounds(window)
         if since is None:
             known_times = [

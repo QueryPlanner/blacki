@@ -1007,6 +1007,8 @@ def test_defensive_adapters_cover_scalars_windows_and_trace_shapes() -> None:
     assert _in_window(15, 10, 20) is True
     assert _session_version("plain") == ("plain", None)
     assert _session_version("chat-v2") == ("chat", 2)
+    oversized = "chat-v" + "9" * 5000
+    assert _session_version(oversized) == (oversized, None)
     assert _tool_status({"status": "failed"}) == "error"
     assert _tool_status({"error": "hidden"}) == "error"
     assert _tool_status({"response": {"error": "hidden"}}) == "error"
