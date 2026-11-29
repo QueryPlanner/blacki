@@ -309,11 +309,3 @@ def inference_profile_from_environment(
         return InferenceProfile()
 
     return InferenceProfile(reasoning=ReasoningConfig(effort=effort))
-
-
-def inference_profile_from_mapping(
-    value: Mapping[str, Any],
-) -> InferenceProfile | None:
-    """Parse a mapping while keeping a typed helper for storage callers."""
-
-    return parse_inference_profile(value)

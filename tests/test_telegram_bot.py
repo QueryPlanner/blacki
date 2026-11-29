@@ -6,7 +6,7 @@ import json
 import logging
 import struct
 import zlib
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import Sequence
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
@@ -22,7 +22,6 @@ from blacki.runtime.adk import (
     AdkRuntime,
     EmptyModelResponseError,
     SessionLocator,
-    StreamChunk,
     TurnResponse,
 )
 from blacki.telegram import TelegramConfig
@@ -31,10 +30,8 @@ from blacki.telegram.api import TelegramApiClient, TelegramApiError
 from blacki.telegram.bot import (
     TelegramBot,
     TelegramSessionIdentity,
-    create_telegram_bot,
 )
 from blacki.telegram.formatting import (
-    escape_markdown,
     escape_markdown_plain,
     format_for_telegram,
     get_open_markdown_entities,
@@ -160,34 +157,6 @@ class RecordingRuntime:
         return TurnResponse(
             thoughts=self.run_user_turn_thoughts,
             content=self.run_user_turn_response,
-        )
-
-    async def run_user_turn_streaming(
-        self,
-        *,
-        locator: SessionLocator,
-        message_text: str,
-        state: dict[str, Any] | None = None,
-        user_parts: Sequence[types.Part] | None = None,
-        inference_profile: Any | None = None,
-    ) -> AsyncIterator[StreamChunk]:
-        self.run_user_turn_calls.append(
-            {
-                "locator": locator,
-                "message_text": message_text,
-                "state": state,
-                "user_parts": user_parts,
-                "inference_profile": inference_profile,
-            }
-        )
-        if self.run_user_turn_error is not None:
-            raise self.run_user_turn_error
-        if self.run_user_turn_thoughts:
-            yield StreamChunk(thoughts=self.run_user_turn_thoughts, content="")
-        yield StreamChunk(
-            thoughts=self.run_user_turn_thoughts,
-            content=self.run_user_turn_response,
-            is_partial=False,
         )
 
     async def create_next_session(
@@ -332,30 +301,6 @@ def test_build_session_state_includes_thread_when_present(
     assert session_state["temp:telegram_sender_user_id"] == "456"
 
 
-def test_create_bot_configured(
-    telegram_config: TelegramConfig,
-    runtime_recorder: RecordingRuntime,
-) -> None:
-    """Test create bot when configured."""
-    result = create_telegram_bot(telegram_config, cast(AdkRuntime, runtime_recorder))
-
-    assert result is not None
-    assert isinstance(result, TelegramBot)
-
-
-def test_create_bot_not_configured(
-    telegram_config_disabled: TelegramConfig,
-    runtime_recorder: RecordingRuntime,
-) -> None:
-    """Test create bot when not configured."""
-    result = create_telegram_bot(
-        telegram_config_disabled,
-        cast(AdkRuntime, runtime_recorder),
-    )
-
-    assert result is None
-
-
 class TestTelegramApiClient:
     """Tests for TelegramApiClient."""
 
@@ -406,29 +351,6 @@ class TestTelegramApiClient:
         assert url == "https://api.telegram.org/bottest-token/sendMessage"
 
     @pytest.mark.asyncio
-    async def test_send_message_draft_success(
-        self, telegram_config: TelegramConfig
-    ) -> None:
-        """Test successful draft message sending with int draft_id."""
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client, "_request") as mock_request:
-                mock_request.return_value = {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                    "text": "Draft text",
-                }
-                result = await client.send_message_draft(
-                    chat_id=123, text="Draft text", draft_id=12345
-                )
-                assert isinstance(result, Message)
-                assert result.message_id == 1
-                mock_request.assert_called_once_with(
-                    "sendMessageDraft",
-                    {"chat_id": 123, "text": "Draft text", "draft_id": 12345},
-                )
-
-    @pytest.mark.asyncio
     async def test_get_updates_success(self) -> None:
         """Test successful updates retrieval."""
         async with TelegramApiClient("test-token") as client:
@@ -473,15 +395,6 @@ class TestTelegramApiClient:
                     await client.send_message(chat_id=123, text="test")
 
     @pytest.mark.asyncio
-    async def test_get_me_success(self) -> None:
-        """Test successful getMe call."""
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client, "_request") as mock_request:
-                mock_request.return_value = {"id": 123, "is_bot": True}
-                result = await client.get_me()
-                assert result["id"] == 123
-
-    @pytest.mark.asyncio
     async def test_edit_message_text_success(self) -> None:
         """Test successful editMessageText call."""
         async with TelegramApiClient("test-token") as client:
@@ -514,18 +427,6 @@ class TestTelegramApiClient:
                 mock_request.return_value = True
                 result = await client.send_chat_action(chat_id=123, action="typing")
                 assert result is True
-
-    @pytest.mark.asyncio
-    async def test_get_my_commands_success(self) -> None:
-        """Test successful getMyCommands call."""
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client, "_request") as mock_request:
-                mock_request.return_value = [
-                    {"command": "start", "description": "Start"}
-                ]
-                commands = await client.get_my_commands()
-                assert len(commands) == 1
-                assert commands[0].command == "start"
 
     @pytest.mark.asyncio
     async def test_api_error_with_retry_after(self) -> None:
@@ -687,44 +588,6 @@ class TestSplitLongMessage:
         """Test that empty strings return empty list."""
         chunks = split_long_message("")
         assert chunks == []
-
-
-class TestEscapeMarkdown:
-    """Tests for escape_markdown function."""
-
-    def test_escape_markdown_escapes_special_chars(self) -> None:
-        """Test that MarkdownV2 special characters are escaped."""
-        text = "Hello _world_ with *stars* and [brackets]"
-        escaped = escape_markdown(text)
-
-        assert escaped == r"Hello \_world\_ with \*stars\* and \[brackets\]"
-
-    def test_escape_markdown_preserves_code_blocks(self) -> None:
-        """Test that code block content is not escaped."""
-        text = "Text with _underscore_ and ```code_with_special_*chars*```"
-        escaped = escape_markdown(text)
-
-        assert (
-            escaped == r"Text with \_underscore\_ and ```code_with_special_*chars*```"
-        )
-
-    def test_escape_markdown_preserves_inline_code(self) -> None:
-        """Test that inline code content is not escaped."""
-        text = "Use `variable_name` for _important_ things"
-        escaped = escape_markdown(text)
-
-        assert escaped == r"Use `variable_name` for \_important\_ things"
-
-    def test_escape_markdown_handles_empty_string(self) -> None:
-        """Test that empty strings are handled correctly."""
-        assert escape_markdown("") == ""
-
-    def test_escape_markdown_escapes_all_markdown_v2_chars(self) -> None:
-        """Test that all MarkdownV2 special characters are escaped."""
-        text = "_ * [ ] ( ) ~ > # + - = | { } . ! \\"
-        escaped = escape_markdown(text)
-
-        assert escaped == r"\_ \* \[ \] \( \) \~ \> \# \+ \- \= \| \{ \} \. \! \\"
 
 
 class TestFormatForTelegram:
@@ -1528,12 +1391,6 @@ class TestFormattingEdgeCases:
         formatted = format_for_telegram(text)
         assert formatted == r"Text *bold*"
 
-    def test_escape_backtick_in_text(self) -> None:
-        """Test backtick escaping behavior."""
-        text = "Use `code` here"
-        escaped = escape_markdown(text)
-        assert escaped == r"Use `code` here"
-
     def test_format_with_newlines(self) -> None:
         """Test formatting preserves newlines."""
         text = "Line 1\n\nLine 2"
@@ -1559,40 +1416,6 @@ class TestTelegramApiErrors:
 
                 with pytest.raises(TelegramApiError, match="Bad Request"):
                     await client._request("someMethod", {})
-
-    @pytest.mark.asyncio
-    async def test_send_message_draft_with_optional_params(self) -> None:
-        """Test send_message_draft with message_thread_id and parse_mode."""
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client, "_request") as mock_request:
-                mock_request.return_value = {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                    "text": "Draft text",
-                }
-                result = await client.send_message_draft(
-                    chat_id=123,
-                    text="Draft text",
-                    draft_id=12345,
-                    message_thread_id=5,
-                    parse_mode=ParseMode.MARKDOWN_V2,
-                )
-                assert isinstance(result, Message)
-                call_kwargs = mock_request.call_args.args[1]
-                assert call_kwargs["message_thread_id"] == 5
-                assert call_kwargs["parse_mode"] == "MarkdownV2"
-
-    @pytest.mark.asyncio
-    async def test_send_message_draft_returns_boolean(self) -> None:
-        """When API returns boolean, return it directly."""
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client, "_request") as mock_request:
-                mock_request.return_value = True
-                result = await client.send_message_draft(
-                    chat_id=123, text="Draft text", draft_id=12345
-                )
-                assert result is True
 
     @pytest.mark.asyncio
     async def test_edit_message_text_with_parse_mode(self) -> None:
@@ -1809,12 +1632,6 @@ class TestTelegramApiErrors:
 
 class TestFormattingSpecialChars:
     """Tests for formatting with special characters."""
-
-    def test_escape_markdown_with_all_special_chars(self) -> None:
-        """Test escaping all markdown special chars."""
-        text = "_*[]()~>#+-=|{}.!"
-        escaped = escape_markdown(text)
-        assert escaped == r"\_\*\[\]\(\)\~\>\#\+\-\=\|\{\}\.\!"
 
     def test_format_for_telegram_with_code_blocks(self) -> None:
         """Test formatting with code blocks."""

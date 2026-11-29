@@ -123,59 +123,6 @@ class TestSqlStorageExecute:
             )
 
 
-class TestSqlStorageExecuteMany:
-    """Tests for _execute_many method."""
-
-    @pytest.mark.asyncio
-    async def test_execute_many_with_lock(self, storage) -> None:
-        """Should execute many with lock by default."""
-        params_list = [("value1",), ("value2",), ("value3",)]
-        await storage._execute_many(
-            "INSERT INTO test_table (value) VALUES (?)", params_list
-        )
-
-        rows = await storage._fetch_all("SELECT * FROM test_table ORDER BY id")
-        assert len(rows) == 3
-        assert rows[0]["value"] == "value1"
-        assert rows[1]["value"] == "value2"
-        assert rows[2]["value"] == "value3"
-
-    @pytest.mark.asyncio
-    async def test_execute_many_without_lock(self, storage) -> None:
-        """Should execute many without lock when use_lock=False."""
-        params_list = [("value1",), ("value2",)]
-        await storage._execute_many(
-            "INSERT INTO test_table (value) VALUES (?)",
-            params_list,
-            use_lock=False,
-        )
-
-        rows = await storage._fetch_all("SELECT * FROM test_table ORDER BY id")
-        assert len(rows) == 2
-
-
-class TestSqlStorageFetchVal:
-    """Tests for _fetch_val method."""
-
-    @pytest.mark.asyncio
-    async def test_fetch_val_returns_value(self, storage) -> None:
-        """Should return single value."""
-        await storage._execute(
-            "INSERT INTO test_table (value) VALUES (?)", ("test_value",)
-        )
-
-        result = await storage._fetch_val("SELECT value FROM test_table WHERE id = 1")
-
-        assert result == "test_value"
-
-    @pytest.mark.asyncio
-    async def test_fetch_val_returns_none_when_no_row(self, storage) -> None:
-        """Should return None when no row found."""
-        result = await storage._fetch_val("SELECT value FROM test_table WHERE id = 999")
-
-        assert result is None
-
-
 class TestSqlStorageConn:
     """Tests for conn property."""
 

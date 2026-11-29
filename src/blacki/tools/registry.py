@@ -90,23 +90,15 @@ def build_tools(
         tools.extend(_build_weather_tools())
         logger.info("Weather tools enabled")
 
-    if include_user_scoped_tools and config.kokoro_tts_base_url:
-        tools.extend(_build_tts_tools(base_url=config.kokoro_tts_base_url))
-
-    if include_user_scoped_tools and config.google_health_enabled:
-        tools.extend(_build_health_tools())
-
-    if include_user_scoped_tools and config.r2_files_enabled:
-        tools.extend(_build_user_file_tools())
-
-    if (
-        include_user_scoped_tools
-        and config.sandbox_enabled
-        and config.browser_takeover_enabled
-    ):
-        tools.extend(_build_browser_takeover_tools())
-
     if include_user_scoped_tools:
+        if config.kokoro_tts_base_url:
+            tools.extend(_build_tts_tools(base_url=config.kokoro_tts_base_url))
+        if config.google_health_enabled:
+            tools.extend(_build_health_tools())
+        if config.r2_files_enabled:
+            tools.extend(_build_user_file_tools())
+        if config.sandbox_enabled and config.browser_takeover_enabled:
+            tools.extend(_build_browser_takeover_tools())
         tools.extend(_build_miniapp_tools())
 
     return tools
@@ -195,14 +187,12 @@ def _build_workout_tools(include_legacy: bool = False) -> list[Any]:
             delete_workout,
         ]
         if include_legacy:
-            tools.extend(
-                [
-                    log_workout,
-                    get_last_workout,
-                    set_workout_split,
-                    get_todays_workout,
-                ]
-            )
+            tools += [
+                log_workout,
+                get_last_workout,
+                set_workout_split,
+                get_todays_workout,
+            ]
         return tools
     except ImportError as e:  # pragma: no cover
         logger.warning("Failed to load Workout tools: %s", e)
@@ -397,22 +387,23 @@ def build_tool_config_from_env() -> ToolConfig:
 
     browser_takeover_enabled = BrowserTakeoverConfig.from_environment() is not None
 
+    def text(name: str) -> str | None:
+        return os.getenv(name, "").strip() or None
+
+    def flag(name: str) -> bool:
+        return os.getenv(name, "false").strip().lower() in ("true", "1", "yes")
+
     return ToolConfig(
-        exa_api_key=os.getenv("EXA_API_KEY", "").strip() or None,
-        brave_search_api_key=os.getenv("BRAVE_SEARCH_API_KEY", "").strip() or None,
+        exa_api_key=text("EXA_API_KEY"),
+        brave_search_api_key=text("BRAVE_SEARCH_API_KEY"),
         sqlite_path=sqlite_path,
-        sandbox_enabled=os.getenv("SANDBOX_ENABLED", "false").strip().lower()
-        in ("true", "1", "yes"),
+        sandbox_enabled=flag("SANDBOX_ENABLED"),
         skills_dir=skills_dir,
-        legacy_workout_tools_enabled=os.getenv("LEGACY_WORKOUT_TOOLS_ENABLED", "false")
-        .strip()
-        .lower()
-        in ("true", "1", "yes"),
-        kokoro_tts_base_url=os.getenv("KOKORO_TTS_BASE_URL", "").strip() or None,
+        legacy_workout_tools_enabled=flag("LEGACY_WORKOUT_TOOLS_ENABLED"),
+        kokoro_tts_base_url=text("KOKORO_TTS_BASE_URL"),
         google_health_enabled=_google_health_configured(),
         gmail_config=gmail_config,
-        r2_files_enabled=os.getenv("R2_FILES_ENABLED", "false").strip().lower()
-        in ("true", "1", "yes"),
+        r2_files_enabled=flag("R2_FILES_ENABLED"),
         browser_takeover_enabled=browser_takeover_enabled,
     )
 

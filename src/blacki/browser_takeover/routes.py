@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+from collections.abc import Callable
 from typing import Any, TypeGuard
 from urllib.parse import urlsplit
 
@@ -302,12 +303,16 @@ def _service() -> BrowserTakeoverService | None:
     return get_browser_takeover_service()
 
 
-def _same_origin(request: Request, service: BrowserTakeoverService) -> bool:
+def _same_origin(request: Request | WebSocket, service: BrowserTakeoverService) -> bool:
     return request.headers.get("origin") == service.config.public_origin
 
 
 def _private_response(content: Any, *, status_code: int = 200) -> JSONResponse:
     return JSONResponse(content, status_code=status_code, headers=_SECURITY_HEADERS)
+
+
+def _invalid_response() -> JSONResponse:
+    return _private_response({"status": "invalid"}, status_code=404)
 
 
 def _is_int(value: Any) -> TypeGuard[int]:
@@ -326,6 +331,10 @@ def _bounded_number(value: Any, *, limit: float = 100_000.0) -> bool:
     return _is_number(value) and -limit <= value <= limit
 
 
+def _optional_int_between(value: Any, low: int, high: int) -> bool:
+    return value is None or (_is_int(value) and low <= value <= high)
+
+
 def _only_keys(payload: dict[str, Any], allowed: frozenset[str]) -> bool:
     return all(key in allowed for key in payload)
 
@@ -342,8 +351,7 @@ def _valid_config(payload: dict[str, Any]) -> bool:
         return False
     if "maxFps" not in payload and "pacing" not in payload:
         return False
-    max_fps = payload.get("maxFps")
-    if max_fps is not None and (not _is_int(max_fps) or not 0 <= max_fps <= 120):
+    if not _optional_int_between(payload.get("maxFps"), 0, 120):
         return False
     pacing = payload.get("pacing")
     return pacing is None or pacing == "ack"
@@ -360,8 +368,7 @@ def _valid_keyboard(payload: dict[str, Any]) -> bool:
     event_type = payload.get("eventType")
     if event_type not in _ALLOWED_KEYBOARD_EVENTS:
         return False
-    modifiers = payload.get("modifiers")
-    if modifiers is not None and (not _is_int(modifiers) or not 0 <= modifiers <= 15):
+    if not _optional_int_between(payload.get("modifiers"), 0, 15):
         return False
     if event_type == "char":
         text = payload.get("text")
@@ -396,16 +403,12 @@ def _valid_mouse(payload: dict[str, Any]) -> bool:
         return False
     if not _bounded_number(payload.get("x")) or not _bounded_number(payload.get("y")):
         return False
-    modifiers = payload.get("modifiers")
-    if modifiers is not None and (not _is_int(modifiers) or not 0 <= modifiers <= 15):
+    if not _optional_int_between(payload.get("modifiers"), 0, 15):
         return False
     button = payload.get("button")
     if button is not None and button not in _ALLOWED_MOUSE_BUTTONS:
         return False
-    click_count = payload.get("clickCount")
-    if click_count is not None and (
-        not _is_int(click_count) or not 0 <= click_count <= 3
-    ):
+    if not _optional_int_between(payload.get("clickCount"), 0, 3):
         return False
     if event_type == "mouseWheel":
         if "deltaX" not in payload and "deltaY" not in payload:
@@ -423,8 +426,7 @@ def _valid_touch_point(point: Any) -> bool:
         return False
     if not _bounded_number(point.get("x")) or not _bounded_number(point.get("y")):
         return False
-    touch_id = point.get("id")
-    return touch_id is None or (_is_int(touch_id) and 0 <= touch_id <= 2**31 - 1)
+    return _optional_int_between(point.get("id"), 0, 2**31 - 1)
 
 
 def _valid_touch(payload: dict[str, Any]) -> bool:
@@ -451,17 +453,21 @@ def _valid_client_message(message: str) -> bool:
     if not isinstance(payload, dict):
         return False
     message_type = payload.get("type")
-    if message_type == "ack":
-        return _valid_ack(payload)
-    if message_type == "config":
-        return _valid_config(payload)
-    if message_type == "input_keyboard":
-        return _valid_keyboard(payload)
-    if message_type == "input_mouse":
-        return _valid_mouse(payload)
-    if message_type == "input_touch":
-        return _valid_touch(payload)
-    return False
+    validator = (
+        _CLIENT_MESSAGE_VALIDATORS.get(message_type)
+        if isinstance(message_type, str)
+        else None
+    )
+    return validator is not None and validator(payload)
+
+
+_CLIENT_MESSAGE_VALIDATORS: dict[str, Callable[[dict[str, Any]], bool]] = {
+    "ack": _valid_ack,
+    "config": _valid_config,
+    "input_keyboard": _valid_keyboard,
+    "input_mouse": _valid_mouse,
+    "input_touch": _valid_touch,
+}
 
 
 def _normalized_web_origin(url: str) -> str | None:
@@ -481,6 +487,10 @@ def _normalized_web_origin(url: str) -> str | None:
     )
     suffix = "" if port is None or default_port else f":{port}"
     return f"{parsed.scheme.lower()}://{host}{suffix}"
+
+
+def _compact_json(value: dict[str, Any]) -> str:
+    return json.dumps(value, separators=(",", ":"))
 
 
 def _safe_server_message(message: str) -> str | None:
@@ -508,24 +518,18 @@ def _safe_server_message(message: str) -> str | None:
             }
             if safe_metadata:
                 safe["metadata"] = safe_metadata
-        return json.dumps(safe, separators=(",", ":"))
+        return _compact_json(safe)
     if message_type == "status":
         connected = payload.get("connected")
         if not isinstance(connected, bool):
             return None
-        return json.dumps(
-            {"type": "status", "connected": connected},
-            separators=(",", ":"),
-        )
+        return _compact_json({"type": "status", "connected": connected})
     if message_type == "url":
         url = payload.get("url")
         origin = _normalized_web_origin(url) if isinstance(url, str) else None
         if origin is None:
             return None
-        return json.dumps(
-            {"type": "navigation", "origin": origin},
-            separators=(",", ":"),
-        )
+        return _compact_json({"type": "navigation", "origin": origin})
     return None
 
 
@@ -543,11 +547,11 @@ def create_browser_takeover_router() -> APIRouter:
     async def redeem(request: Request) -> Response:
         service = _service()
         if service is None or not _same_origin(request, service):
-            return _private_response({"status": "invalid"}, status_code=404)
+            return _invalid_response()
         try:
             raw_body = await request.body()
             if len(raw_body) > 4096:
-                return _private_response({"status": "invalid"}, status_code=404)
+                return _invalid_response()
             body = json.loads(raw_body)
             token = body.get("token", "") if isinstance(body, dict) else ""
             if not isinstance(token, str):
@@ -556,7 +560,7 @@ def create_browser_takeover_router() -> APIRouter:
             token = ""
         browser_token = await service.redeem(token)
         if browser_token is None:
-            return _private_response({"status": "invalid"}, status_code=404)
+            return _invalid_response()
         response = _private_response({"status": "ready"})
         response.set_cookie(
             COOKIE_NAME,
@@ -578,7 +582,7 @@ def create_browser_takeover_router() -> APIRouter:
             or not _same_origin(request, service)
             or not await service.complete(token)
         ):
-            return _private_response({"status": "invalid"}, status_code=404)
+            return _invalid_response()
         response = _private_response({"status": "complete"})
         response.delete_cookie(COOKIE_NAME, path="/browser-takeover")
         return response
@@ -587,11 +591,7 @@ def create_browser_takeover_router() -> APIRouter:
     async def browser_stream(websocket: WebSocket) -> None:
         service = _service()
         token = websocket.cookies.get(COOKIE_NAME)
-        same_origin = (
-            service is not None
-            and websocket.headers.get("origin") == service.config.public_origin
-        )
-        if service is None or not same_origin:
+        if service is None or not _same_origin(websocket, service):
             await websocket.close(code=4401)
             return
         session = await service.authorize(token)
@@ -601,10 +601,7 @@ def create_browser_takeover_router() -> APIRouter:
 
         await websocket.accept()
         await websocket.send_json(
-            {
-                "type": "takeover_meta",
-                "expectedOrigin": session.expected_origin,
-            }
+            {"type": "takeover_meta", "expectedOrigin": session.expected_origin}
         )
         try:
             async with connect(

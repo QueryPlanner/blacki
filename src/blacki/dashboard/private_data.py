@@ -137,15 +137,30 @@ def _normalize_part(part: Mapping[str, Any], names: Mapping[str, str]) -> JsonOb
     return {"type": "other", "keys": sorted(str(key) for key in part)}
 
 
-def _tool_names(messages: Iterable[Any]) -> dict[str, str]:
-    """Map tool call IDs to tool names so results can be labeled."""
-    names: dict[str, str] = {}
+def _message_parts(messages: Iterable[Any], kind: str) -> Iterator[JsonObject]:
+    """Yield the parts of one GenAI type from a list of messages."""
     for message in messages:
         for part in _as_list(_as_dict(message).get("parts")):
             item = _as_dict(part)
-            if item.get("type") == "tool_call" and (call_id := _part_id(item)):
-                names[call_id] = str(item.get("name") or "")
-    return names
+            if item.get("type") == kind:
+                yield item
+
+
+def _parts_text(parts: Iterable[JsonObject]) -> str:
+    return "\n".join(
+        part["text"]
+        for part in parts
+        if part["type"] in {"text", "thought"} and part["text"]
+    )
+
+
+def _tool_names(messages: Iterable[Any]) -> dict[str, str]:
+    """Map tool call IDs to tool names so results can be labeled."""
+    return {
+        call_id: str(item.get("name") or "")
+        for item in _message_parts(messages, "tool_call")
+        if (call_id := _part_id(item))
+    }
 
 
 def _normalize_message(message: Any, names: Mapping[str, str]) -> JsonObject:
@@ -158,11 +173,7 @@ def _normalize_message(message: Any, names: Mapping[str, str]) -> JsonObject:
     role = item.get("role")
     return {
         "role": role if isinstance(role, str) else "",
-        "text": "\n".join(
-            part["text"]
-            for part in parts
-            if part["type"] in {"text", "thought"} and part["text"]
-        ),
+        "text": _parts_text(parts),
         "parts": parts,
     }
 
@@ -188,14 +199,7 @@ def _response(attributes: JsonObject) -> JsonObject | None:
         reason = _as_dict(output).get("finish_reason")
         if isinstance(reason, str) and reason:
             reasons.append(reason)
-    result: JsonObject = {
-        "text": "\n".join(
-            part["text"]
-            for part in parts
-            if part["type"] in {"text", "thought"} and part["text"]
-        ),
-        "parts": parts,
-    }
+    result: JsonObject = {"text": _parts_text(parts), "parts": parts}
     if reasons:
         result["finish_reason"] = ", ".join(reasons)
     usage = {
@@ -233,13 +237,10 @@ def _tool_results(records: Iterable[JsonObject]) -> dict[str, Any]:
     """Index tool results by call ID from the messages sent to later calls."""
     results: dict[str, Any] = {}
     for record in records:
-        for message in _as_list(_as_dict(record.get("attributes")).get(INPUT_MESSAGES)):
-            for part in _as_list(_as_dict(message).get("parts")):
-                item = _as_dict(part)
-                if item.get("type") == "tool_call_response" and (
-                    call_id := _part_id(item)
-                ):
-                    results[call_id] = item.get("response")
+        messages = _as_list(_as_dict(record.get("attributes")).get(INPUT_MESSAGES))
+        for item in _message_parts(messages, "tool_call_response"):
+            if call_id := _part_id(item):
+                results[call_id] = item.get("response")
     return results
 
 
@@ -250,26 +251,21 @@ def _tool_calls(
 ) -> list[JsonObject]:
     """Pair each tool call in a response with its execution span and result."""
     calls: list[JsonObject] = []
-    for output in _as_list(attributes.get(OUTPUT_MESSAGES)):
-        for part in _as_list(_as_dict(output).get("parts")):
-            item = _as_dict(part)
-            if item.get("type") != "tool_call":
-                continue
-            call_id = _part_id(item)
-            record = spans.get(call_id)
-            status = (
-                _as_dict(record.get("status")).get("status_code") if record else None
-            )
-            calls.append(
-                {
-                    "name": str(item.get("name") or ""),
-                    "call_id": call_id,
-                    "args": item.get("arguments") or {},
-                    "response": results.get(call_id),
-                    "status": status if isinstance(status, str) else None,
-                    "duration_ms": _duration_ms(record),
-                }
-            )
+    outputs = _as_list(attributes.get(OUTPUT_MESSAGES))
+    for item in _message_parts(outputs, "tool_call"):
+        call_id = _part_id(item)
+        record = spans.get(call_id)
+        status = _as_dict(record.get("status")).get("status_code") if record else None
+        calls.append(
+            {
+                "name": str(item.get("name") or ""),
+                "call_id": call_id,
+                "args": item.get("arguments") or {},
+                "response": results.get(call_id),
+                "status": status if isinstance(status, str) else None,
+                "duration_ms": _duration_ms(record),
+            }
+        )
     return calls
 
 

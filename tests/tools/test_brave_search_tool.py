@@ -12,7 +12,6 @@ from google.adk.tools import ToolContext
 from blacki.tools.brave_search import (
     _get_shared_brave_search_client,
     brave_search,
-    brave_search_api_key_available,
     reset_brave_search_client_cache,
 )
 
@@ -317,26 +316,3 @@ class TestBraveSearch:
 
         assert result["status"] == "success"
         assert result["results"] == []
-
-
-class TestBraveSearchApiKeyAvailable:
-    """Tests for brave_search_api_key_available function."""
-
-    def test_returns_true_when_key_set(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Should return True when API key is set."""
-        monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test_key")
-        assert brave_search_api_key_available() is True
-
-    def test_returns_false_when_key_not_set(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Should return False when API key is not set."""
-        monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
-        assert brave_search_api_key_available() is False
-
-    def test_returns_false_when_key_empty(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Should return False when API key is empty string."""
-        monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "   ")
-        assert brave_search_api_key_available() is False

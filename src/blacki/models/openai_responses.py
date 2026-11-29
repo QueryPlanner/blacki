@@ -159,40 +159,23 @@ class OpenAIResponsesLlm(BaseLlm):
                     async for response in responses:
                         yield response
             else:
-                yield await self._complete(
+                payload = await self._create(
                     client,
                     llm_request,
                     request,
                     model=model,
+                    stream=False,
                     downgrade_key=downgrade_key,
                 )
+                with _provider_errors():
+                    response = response_to_llm_response(
+                        payload.model_dump(exclude_none=True, mode="json"),
+                        model=model,
+                    )
+                await self._after_final_response(response, model=model)
+                yield response
         finally:
             await client.close()
-
-    async def _complete(
-        self,
-        client: AsyncOpenAI,
-        llm_request: LlmRequest,
-        request: ResponsesRequest,
-        *,
-        model: str,
-        downgrade_key: str,
-    ) -> LlmResponse:
-        payload = await self._create(
-            client,
-            llm_request,
-            request,
-            model=model,
-            stream=False,
-            downgrade_key=downgrade_key,
-        )
-        with _provider_errors():
-            response = response_to_llm_response(
-                payload.model_dump(exclude_none=True, mode="json"),
-                model=model,
-            )
-        await self._after_final_response(response, model=model)
-        return response
 
     async def _stream(
         self,
@@ -298,7 +281,8 @@ def _provider_errors() -> Iterator[None]:
     except openai.APIError as exc:
         raise _provider_error(exc) from None
     except OpenAIResponseError as exc:
-        raise _response_error(exc) from None
+        # A failed or malformed Responses payload: OpenAI's text is not copied.
+        raise ProviderError(code=exc.code) from None
 
 
 def _provider_error(exc: openai.APIError) -> ProviderError:
@@ -332,12 +316,6 @@ def _status_error_type(status: int) -> type[ProviderError]:
     if 500 <= status < 600:
         return ProviderServerError
     return ProviderError
-
-
-def _response_error(exc: OpenAIResponseError) -> ProviderError:
-    """Map a failed or malformed Responses payload. OpenAI's text is not copied."""
-
-    return ProviderError(code=exc.code)
 
 
 def _downgrade_key(llm_request: LlmRequest, model: str) -> str:

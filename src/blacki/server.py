@@ -38,9 +38,7 @@ env = initialize_environment(ServerEnv)
 AGENT_DIR = str(agent_root())
 env.agent_dir = AGENT_DIR
 
-configure_otel_resource(
-    agent_name=env.agent_name,
-)
+configure_otel_resource(agent_name=env.agent_name)
 
 setup_logging(log_level=env.log_level)
 _tracer_provider: TelemetryProviders | None = setup_tracing()
@@ -184,9 +182,7 @@ async def _start_telegram_bot() -> None:
                 "TELEGRAM_ACCESS_CODE": env.telegram_access_code,
             }
         )
-        telegram_app = create_app(
-            create_agent(include_user_scoped_tools=True),
-        )
+        telegram_app = create_app(create_agent(include_user_scoped_tools=True))
         adk_runtime = create_adk_runtime(env, agent_app=telegram_app)
         _telegram_bot = TelegramBot(
             telegram_config,
@@ -661,37 +657,26 @@ async def live() -> dict[str, str]:
     return {"status": "alive"}
 
 
+def _readiness(status_code: int, status: str, database: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"status": status, "checks": {"database": database}},
+    )
+
+
 async def _readiness_response() -> JSONResponse:
     """Check already-initialized dependencies required to serve tool requests."""
     if _container is None:
-        return JSONResponse(
-            status_code=503,
-            content={
-                "status": "starting",
-                "checks": {"database": "starting"},
-            },
-        )
+        return _readiness(503, "starting", "starting")
 
     try:
         async with _container.conn.execute("SELECT 1") as cursor:
             await cursor.fetchone()
     except Exception:
         logger.exception("Readiness database check failed")
-        return JSONResponse(
-            status_code=503,
-            content={
-                "status": "degraded",
-                "checks": {"database": "unhealthy"},
-            },
-        )
+        return _readiness(503, "degraded", "unhealthy")
 
-    return JSONResponse(
-        status_code=200,
-        content={
-            "status": "ready",
-            "checks": {"database": "healthy"},
-        },
-    )
+    return _readiness(200, "ready", "healthy")
 
 
 @app.get("/ready")
@@ -729,13 +714,7 @@ def main() -> None:
         HOST: Server host (default: 127.0.0.1, set to 0.0.0.0 for containers)
         PORT: Server port (default: 8080)
     """
-    uvicorn.run(
-        app,
-        host=env.host,
-        port=env.port,
-    )
-
-    return
+    uvicorn.run(app, host=env.host, port=env.port)
 
 
 if __name__ == "__main__":  # pragma: no cover - exercised through main()

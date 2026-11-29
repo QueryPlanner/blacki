@@ -41,10 +41,6 @@ from .private_data import DashboardPrivateStore, valid_capture_id
 
 logger = logging.getLogger(__name__)
 
-_MAX_LIMIT = MAX_PAGE_SIZE
-_MAX_OFFSET = MAX_DATABASE_ROWS
-_MAX_QUERY_TEXT = MAX_SEARCH_LENGTH
-_DEFAULT_LIMIT = DEFAULT_PAGE_SIZE
 _DEFAULT_WINDOW = "24h"
 _WINDOW_RE = re.compile(r"^(?:all|[1-9][0-9]{0,3}[hdw])$")
 _SERVE_HOST_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){2}ts\.net")
@@ -100,8 +96,7 @@ class DashboardStoreProtocol(Protocol):
 
 def _with_security_headers(response: _ResponseT) -> _ResponseT:
     """Attach the dashboard's cache and browser isolation policy."""
-    for name, value in _SECURITY_HEADERS.items():
-        response.headers[name] = value
+    response.headers.update(_SECURITY_HEADERS)
     return response
 
 
@@ -143,18 +138,18 @@ def _parse_int(
 
 
 def _parse_limit(raw: str) -> int:
-    return _parse_int(raw, default=_DEFAULT_LIMIT, minimum=1, maximum=_MAX_LIMIT)
+    return _parse_int(raw, default=DEFAULT_PAGE_SIZE, minimum=1, maximum=MAX_PAGE_SIZE)
 
 
 def _parse_offset(raw: str) -> int:
-    return _parse_int(raw, default=0, minimum=0, maximum=_MAX_OFFSET)
+    return _parse_int(raw, default=0, minimum=0, maximum=MAX_DATABASE_ROWS)
 
 
 def _parse_text(
     raw: str | None,
     *,
     required: bool = False,
-    max_length: int = _MAX_QUERY_TEXT,
+    max_length: int = MAX_SEARCH_LENGTH,
 ) -> str | None:
     """Normalize a text query and reject unbounded values."""
     value = raw.strip() if raw is not None else ""
@@ -350,7 +345,7 @@ def create_dashboard_router(
     @router.get("/api/users")
     async def dashboard_users(
         search: str | None = None,
-        limit: str = str(_DEFAULT_LIMIT),
+        limit: str = str(DEFAULT_PAGE_SIZE),
         offset: str = "0",
     ) -> JSONResponse:
         """List users with bounded pagination and optional text filtering."""
@@ -371,7 +366,7 @@ def create_dashboard_router(
     @router.get("/api/sessions")
     async def dashboard_sessions(
         user_id: str | None = None,
-        limit: str = str(_DEFAULT_LIMIT),
+        limit: str = str(DEFAULT_PAGE_SIZE),
         offset: str = "0",
     ) -> JSONResponse:
         """List sessions for one user with bounded pagination."""
@@ -431,7 +426,7 @@ def create_dashboard_router(
         except _InvalidDashboardQueryError:
             return _invalid_query()
         return await _store_response(
-            private_store, "get_context", user, session, _DEFAULT_LIMIT, start, key
+            private_store, "get_context", user, session, DEFAULT_PAGE_SIZE, start, key
         )
 
     @router.get("/api/wiki")
@@ -448,7 +443,7 @@ def create_dashboard_router(
         try:
             user = _parse_text(user_id, required=True)
             selected = (
-                _parse_int(page, default=0, minimum=0, maximum=_MAX_OFFSET)
+                _parse_int(page, default=0, minimum=0, maximum=MAX_DATABASE_ROWS)
                 if page
                 else None
             )
@@ -476,7 +471,7 @@ def create_dashboard_router(
         request: Request,
         level: str | None = None,
         search: str | None = None,
-        limit: str = str(_DEFAULT_LIMIT),
+        limit: str = str(DEFAULT_PAGE_SIZE),
     ) -> JSONResponse:
         """List persisted JSON application logs."""
         if (denial := _private_access(request)) is not None:
@@ -500,7 +495,7 @@ def create_dashboard_router(
         request: Request,
         status: str | None = None,
         search: str | None = None,
-        limit: str = str(_DEFAULT_LIMIT),
+        limit: str = str(DEFAULT_PAGE_SIZE),
     ) -> JSONResponse:
         """List persisted OpenTelemetry spans."""
         if (denial := _private_access(request)) is not None:

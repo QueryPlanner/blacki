@@ -8,7 +8,6 @@ static OpenAI model catalog is the only source of capabilities.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
 
 from .catalog import get_model
 
@@ -38,13 +37,6 @@ class ModelCapabilities:
     model_id: str
     name: str | None = None
     reasoning: ReasoningCapabilities | None = None
-
-
-class ModelCapabilitiesResolver(Protocol):
-    """Resolve capabilities for a model selected by a caller."""
-
-    async def resolve(self, model_id: str) -> ModelCapabilities | None:
-        """Return capabilities, or ``None`` when they are unavailable."""
 
 
 class CatalogCapabilitiesResolver:

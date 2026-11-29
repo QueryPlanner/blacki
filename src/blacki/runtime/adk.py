@@ -3,7 +3,7 @@
 import inspect
 import json
 import logging
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -68,15 +68,6 @@ class TurnResponse:
 
 
 @dataclass(slots=True, frozen=True)
-class StreamChunk:
-    """A streaming chunk from ADK with partial or complete thoughts/content."""
-
-    thoughts: str
-    content: str
-    is_partial: bool = True
-
-
-@dataclass(slots=True, frozen=True)
 class PendingConfirmation:
     """One unresolved ADK tool-confirmation interrupt."""
 
@@ -137,28 +128,31 @@ def _pending_confirmations(session: Session) -> list[PendingConfirmation]:
     pending: list[PendingConfirmation] = []
     for event in session.events:
         for function_call in event.get_function_calls():
+            confirmation = _confirmation_from_call(function_call)
             if (
-                function_call.name != _CONFIRMATION_FUNCTION
-                or not function_call.id
-                or function_call.id in answered_ids
+                confirmation is not None
+                and confirmation.interrupt_id not in answered_ids
             ):
-                continue
-            args = function_call.args or {}
-            original = args.get("originalFunctionCall")
-            if not isinstance(original, dict):
-                continue
-            tool_name = original.get("name")
-            tool_args = original.get("args", {})
-            if not isinstance(tool_name, str) or not isinstance(tool_args, dict):
-                continue
-            pending.append(
-                PendingConfirmation(
-                    interrupt_id=function_call.id,
-                    tool_name=tool_name,
-                    tool_args=tool_args,
-                )
-            )
+                pending.append(confirmation)
     return pending
+
+
+def _confirmation_from_call(
+    function_call: types.FunctionCall,
+) -> PendingConfirmation | None:
+    """Return the confirmation request a function call carries, if any."""
+    if function_call.name != _CONFIRMATION_FUNCTION or not function_call.id:
+        return None
+    original = (function_call.args or {}).get("originalFunctionCall")
+    if not isinstance(original, dict):
+        return None
+    tool_name = original.get("name")
+    tool_args = original.get("args", {})
+    if not isinstance(tool_name, str) or not isinstance(tool_args, dict):
+        return None
+    return PendingConfirmation(
+        interrupt_id=function_call.id, tool_name=tool_name, tool_args=tool_args
+    )
 
 
 def _format_confirmation(
@@ -260,9 +254,7 @@ def build_session_db_kwargs(env: ServerEnv) -> dict[str, Any]:
     a single connection and ignores pool settings.
     """
     session_uri = build_session_service_uri(env)
-    is_sqlite = session_uri is None or session_uri.startswith("sqlite")
-
-    if is_sqlite:
+    if session_uri is None or session_uri.startswith("sqlite"):
         return {"connect_args": {"timeout": 15}}
     return {}
 
@@ -338,11 +330,9 @@ class AdkRuntime:
             auto_create_session=False,
         )
 
-    def _turn_config(
-        self, *, streaming_mode: StreamingMode = StreamingMode.NONE
-    ) -> RunConfig:
+    def _turn_config(self) -> RunConfig:
         return RunConfig(
-            streaming_mode=streaming_mode,
+            streaming_mode=StreamingMode.NONE,
             custom_metadata=wiki_origin() if wiki_configured() else None,
             http_options=None,
         )
@@ -374,10 +364,7 @@ class AdkRuntime:
         """
         existing_session = await self._get_latest_session(locator=locator)
         if existing_session is not None:
-            if state:
-                for key, value in state.items():
-                    existing_session.state[key] = value
-
+            existing_session.state.update(state or {})
             return existing_session
 
         return await self._create_versioned_session(
@@ -554,33 +541,9 @@ class AdkRuntime:
                     )
 
                 for function_call in event_function_calls:
-                    if function_call.name != _CONFIRMATION_FUNCTION:
-                        continue
-                    args = function_call.args or {}
-                    original = args.get("originalFunctionCall")
-                    if (
-                        not function_call.id
-                        or not isinstance(original, dict)
-                        or not isinstance(original.get("name"), str)
-                        or not isinstance(original.get("args", {}), dict)
-                    ):
-                        continue
-                    pending_after_turn.append(
-                        PendingConfirmation(
-                            interrupt_id=function_call.id,
-                            tool_name=original["name"],
-                            tool_args=original.get("args", {}),
-                        )
-                    )
-
-                has_function_call = (
-                    event.content is not None
-                    and event.content.parts
-                    and any(
-                        getattr(p, "function_call", None) is not None
-                        for p in event.content.parts
-                    )
-                )
+                    confirmation = _confirmation_from_call(function_call)
+                    if confirmation is not None:
+                        pending_after_turn.append(confirmation)
 
                 if event.content and event.content.parts:
                     event_thoughts = _thought_text(event.content.parts)
@@ -591,7 +554,7 @@ class AdkRuntime:
                             partial_thoughts = event_thoughts
                         else:
                             thoughts_parts.append(event_thoughts)
-                    if event_content and not has_function_call:
+                    if event_content and not event_function_calls:
                         if event.partial:
                             partial_content = event_content
                         else:
@@ -625,80 +588,6 @@ class AdkRuntime:
             content=final_content,
         )
 
-    async def run_user_turn_streaming(
-        self,
-        *,
-        locator: SessionLocator,
-        message_text: str,
-        state: dict[str, Any] | None = None,
-        inference_profile: InferenceProfile | None = None,
-    ) -> AsyncIterator[StreamChunk]:
-        """Yield streaming chunks as ADK events arrive.
-
-        The final chunk has is_partial=False, indicating the stream is complete.
-        Its content is the reply without commentary and supersedes earlier
-        partial chunks. Partial chunks can include commentary text, because a
-        partial event carries no message phase. It is empty when no complete
-        event contributed reply text.
-
-        Note: This method is implemented and tested but not yet integrated into
-        the Telegram bot. It is available for future streaming support.
-        """
-        session = await self.get_or_create_session(locator=locator, state=state)
-        new_message = types.Content(
-            role="user",
-            parts=[types.Part.from_text(text=message_text)],
-        )
-
-        streaming_config = self._turn_config(streaming_mode=StreamingMode.SSE)
-        pending_error: RuntimeError | None = None
-        tool_calls_seen = False
-        reply_parts: list[str] = []
-
-        with inference_profile_context(inference_profile):
-            async for event in self.runner.run_async(
-                user_id=locator.user_id,
-                session_id=session.id,
-                new_message=new_message,
-                run_config=streaming_config,
-                state_delta=state,
-            ):
-                event_function_calls = event.get_function_calls()
-                tool_calls_seen = tool_calls_seen or bool(event_function_calls)
-                if pending_error is None:
-                    pending_error = self._build_event_error(
-                        event,
-                        inference_profile=inference_profile,
-                        tool_calls_seen=tool_calls_seen,
-                    )
-
-                if event.content and event.content.parts:
-                    event_thoughts = _thought_text(event.content.parts)
-                    event_content = _reply_text(event.content.parts)
-
-                    if event_thoughts or event_content:
-                        yield StreamChunk(
-                            thoughts=event_thoughts,
-                            content=event_content,
-                            is_partial=True,
-                        )
-                    # Partial events carry no message phase, so commentary in
-                    # them is streamed. A complete event is filtered above, and
-                    # its reply text is kept for the final chunk.
-                    if not event.partial and event_content and not event_function_calls:
-                        reply_parts.append(event_content)
-
-        if pending_error is not None:
-            raise pending_error
-
-        # The final chunk carries the complete reply without commentary. It
-        # supersedes any partial commentary the consumer already displayed.
-        yield StreamChunk(
-            thoughts="",
-            content=" ".join(reply_parts).strip(),
-            is_partial=False,
-        )
-
     async def close(self) -> None:
         """Close runner toolsets, then the underlying session service."""
         try:
@@ -719,10 +608,7 @@ class AdkRuntime:
         matching_sessions = [
             session
             for session in response.sessions
-            if _matches_session_prefix(
-                session_id=session.id,
-                session_id_prefix=locator.session_id_prefix,
-            )
+            if session.id.startswith(version_prefix)
             and session.id.removeprefix(version_prefix).isdigit()
         ]
         if not matching_sessions:
@@ -801,17 +687,12 @@ def create_adk_runtime(
     agent_app: App | None = None,
 ) -> AdkRuntime:
     """Create a shared ADK runtime using the current environment config."""
-    session_service_uri = build_session_service_uri(env)
-    session_db_kwargs = build_session_db_kwargs(env)
     session_service = create_session_service(
-        session_service_uri=session_service_uri,
-        session_db_kwargs=session_db_kwargs,
+        session_service_uri=build_session_service_uri(env),
+        session_db_kwargs=build_session_db_kwargs(env),
         agent_dir=env.agent_dir,
     )
-    return AdkRuntime(
-        session_service=session_service,
-        agent_app=agent_app,
-    )
+    return AdkRuntime(session_service=session_service, agent_app=agent_app)
 
 
 def _build_session_state(
@@ -826,10 +707,6 @@ def _build_session_state(
 
 def _build_versioned_session_id(*, session_id_prefix: str, version: int) -> str:
     return f"{session_id_prefix}{SESSION_VERSION_SEPARATOR}{version}"
-
-
-def _matches_session_prefix(*, session_id: str, session_id_prefix: str) -> bool:
-    return session_id.startswith(f"{session_id_prefix}{SESSION_VERSION_SEPARATOR}")
 
 
 def _extract_session_version(*, session_id: str, session_id_prefix: str) -> int:

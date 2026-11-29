@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
 from html import escape
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from blacki.declarative_db.validation import (
     sanitize_schema_metadata,
@@ -17,9 +16,6 @@ from blacki.declarative_db.validation import (
 from blacki.storage.base import SqlStorage
 from blacki.utils.timezone import now_utc
 
-if TYPE_CHECKING:
-    import aiosqlite
-
 logger = logging.getLogger(__name__)
 
 
@@ -28,11 +24,21 @@ def _prompt_data(value: object) -> str:
     return escape(sanitize_schema_metadata(value))
 
 
+def _where_clause(
+    filter_cols: list[str], parameters: dict[str, Any], kind: str
+) -> tuple[str, list[Any]]:
+    """Return a ``WHERE`` clause binding every filter column to a parameter."""
+    if not filter_cols:
+        return "", []
+    for column in filter_cols:
+        if column not in parameters:
+            raise ValueError(f"Missing required {kind}filter parameter '{column}'")
+    clause = " WHERE " + " AND ".join(f'"{column}" = ?' for column in filter_cols)
+    return clause, [parameters[column] for column in filter_cols]
+
+
 class SqliteDeclarativeDbStorage(SqlStorage):
     """Storage implementation for custom schemas and query templates."""
-
-    def __init__(self, conn: aiosqlite.Connection, lock: asyncio.Lock) -> None:
-        super().__init__(conn, lock)
 
     async def _create_tables(self) -> None:
         """Create the current declarative metadata tables.
@@ -131,28 +137,25 @@ class SqliteDeclarativeDbStorage(SqlStorage):
             validate_identifier(col_name)
             validate_column_type(col_type)
 
-            default_str = None
-            if default_val is not None:
-                if isinstance(default_val, bool):
-                    default_str = "1" if default_val else "0"
-                    part_def = f" DEFAULT {default_str}"
-                elif isinstance(default_val, (int, float)):
-                    default_str = str(default_val)
-                    part_def = f" DEFAULT {default_str}"
-                elif isinstance(default_val, str):
-                    escaped_default = default_val.replace("'", "''")
-                    part_def = f" DEFAULT '{escaped_default}'"
+            default_str: str | None
+            if default_val is None:
+                default_str = None
+                part_def = ""
+            elif isinstance(default_val, bool):
+                default_str = "1" if default_val else "0"
+                part_def = f" DEFAULT {default_str}"
+            elif isinstance(default_val, (int, float)):
+                default_str = str(default_val)
+                part_def = f" DEFAULT {default_str}"
+            else:
+                if isinstance(default_val, str):
                     default_str = default_val
                 elif isinstance(default_val, (list, dict)):
                     default_str = json.dumps(default_val)
-                    escaped_default = default_str.replace("'", "''")
-                    part_def = f" DEFAULT '{escaped_default}'"
                 else:
                     default_str = str(default_val)
-                    escaped_default = default_str.replace("'", "''")
-                    part_def = f" DEFAULT '{escaped_default}'"
-            else:
-                part_def = ""
+                escaped_default = default_str.replace("'", "''")
+                part_def = f" DEFAULT '{escaped_default}'"
 
             validated_cols.append(
                 {
@@ -267,10 +270,10 @@ class SqliteDeclarativeDbStorage(SqlStorage):
                     table_name,
                     len(validated_cols),
                 )
-            except Exception as e:
+            except Exception:
                 await self._conn.execute("ROLLBACK")
                 logger.exception("Failed to create custom table %s", table_name)
-                raise e
+                raise
 
     async def delete_custom_table(self, user_id: str, table_name: str) -> bool:
         """Physically drop a table and delete its metadata records."""
@@ -301,10 +304,10 @@ class SqliteDeclarativeDbStorage(SqlStorage):
                 await self._conn.execute("COMMIT")
                 logger.info("Successfully dropped table %s", table_name)
                 return True
-            except Exception as e:
+            except Exception:
                 await self._conn.execute("ROLLBACK")
                 logger.exception("Failed to drop custom table %s", table_name)
-                raise e
+                raise
 
     async def create_query_template(
         self,
@@ -327,12 +330,8 @@ class SqliteDeclarativeDbStorage(SqlStorage):
             raise ValueError("Query type must be SELECT, INSERT, UPDATE, or DELETE")
 
         # Validate identifiers inside lists
-        if select_columns:
-            for s in select_columns:
-                validate_identifier(s)
-        if filter_columns:
-            for f in filter_columns:
-                validate_identifier(f)
+        for column in [*(select_columns or []), *(filter_columns or [])]:
+            validate_identifier(column)
         if order_by_column:
             validate_identifier(order_by_column)
         if order_by_direction:
@@ -386,13 +385,12 @@ class SqliteDeclarativeDbStorage(SqlStorage):
                 (select_columns, "select_columns"),
                 (filter_columns, "filter_columns"),
             ]:
-                if col_list:
-                    for c in col_list:
-                        if c not in allowed_cols:
-                            raise ValueError(
-                                f"Column '{c}' in {label} does not "
-                                f"exist in table '{table_name}'"
-                            )
+                for c in col_list or []:
+                    if c not in allowed_cols:
+                        raise ValueError(
+                            f"Column '{c}' in {label} does not "
+                            f"exist in table '{table_name}'"
+                        )
 
             if order_by_column and order_by_column not in allowed_cols:
                 raise ValueError(
@@ -504,17 +502,9 @@ class SqliteDeclarativeDbStorage(SqlStorage):
             sql = f'SELECT {cols_str} FROM "{physical_name}"'  # noqa: S608
 
             # Form WHERE segment
-            if filter_cols:
-                where_segments = []
-                where_bindings = []
-                for c in filter_cols:
-                    if c in parameters:
-                        where_segments.append(f'"{c}" = ?')
-                        where_bindings.append(parameters[c])
-                    else:
-                        raise ValueError(f"Missing required filter parameter '{c}'")
-                sql += " WHERE " + " AND ".join(where_segments)
-                bindings = tuple(where_bindings)
+            where, where_bindings = _where_clause(filter_cols, parameters, "")
+            sql += where
+            bindings = tuple(where_bindings)
 
             # Form ORDER BY segment
             if template["order_by_column"]:
@@ -557,41 +547,18 @@ class SqliteDeclarativeDbStorage(SqlStorage):
             sql = f'UPDATE "{physical_name}" SET ' + ", ".join(set_segments)  # noqa: S608
 
             # Form WHERE segment
-            if filter_cols:
-                where_segments = []
-                where_bindings = []
-                for c in filter_cols:
-                    if c in parameters:
-                        where_segments.append(f'"{c}" = ?')
-                        where_bindings.append(parameters[c])
-                    else:
-                        raise ValueError(
-                            f"Missing required update filter parameter '{c}'"
-                        )
-                sql += " WHERE " + " AND ".join(where_segments)
-                bindings = tuple(set_bindings + where_bindings)
-            else:
-                bindings = tuple(set_bindings)
+            where, where_bindings = _where_clause(filter_cols, parameters, "update ")
+            sql += where
+            bindings = tuple(set_bindings + where_bindings)
 
             # Run write update
             async with self._lock, self._conn.execute(sql, bindings) as cursor:
                 return cursor.rowcount
 
         elif query_type == "DELETE":
-            sql = f'DELETE FROM "{physical_name}"'  # noqa: S608
-            if filter_cols:
-                where_segments = []
-                where_bindings = []
-                for c in filter_cols:
-                    if c in parameters:
-                        where_segments.append(f'"{c}" = ?')
-                        where_bindings.append(parameters[c])
-                    else:
-                        raise ValueError(
-                            f"Missing required delete filter parameter '{c}'"
-                        )
-                sql += " WHERE " + " AND ".join(where_segments)
-                bindings = tuple(where_bindings)
+            where, where_bindings = _where_clause(filter_cols, parameters, "delete ")
+            sql = f'DELETE FROM "{physical_name}"{where}'  # noqa: S608
+            bindings = tuple(where_bindings)
 
             # Run write delete
             async with self._lock, self._conn.execute(sql, bindings) as cursor:

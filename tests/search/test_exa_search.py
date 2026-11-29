@@ -16,7 +16,6 @@ from blacki.tools.search import (
     EXA_SEARCH_API_URL,
     _get_shared_exa_search_client,
     exa_search,
-    exa_search_api_key_available,
     reset_exa_search_client_cache,
 )
 
@@ -354,21 +353,3 @@ class TestExaSearch:
             result = await exa_search("query", 5, _tool_context())
 
         assert result["search_type"] == "auto"
-
-
-class TestExaSearchApiKeyAvailable:
-    """Verify feature detection without exposing the key."""
-
-    @pytest.mark.parametrize(
-        ("value", "expected"),
-        [("test-key", True), ("", False), ("   ", False)],
-    )
-    def test_detects_configured_key(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        value: str,
-        expected: bool,
-    ) -> None:
-        monkeypatch.setenv("EXA_API_KEY", value)
-
-        assert exa_search_api_key_available() is expected

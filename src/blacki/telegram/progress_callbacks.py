@@ -187,17 +187,23 @@ def _evict_oldest_live_status_sessions(
         del storage[key]
 
 
+def _store_bounded_timestamp(
+    storage: dict[str, float], chat_key: str, now: float, max_entries: int
+) -> None:
+    if len(storage) >= max_entries and chat_key not in storage:
+        _evict_oldest_rate_limit_entries(storage, max(1, max_entries // 8))
+    storage[chat_key] = now
+
+
 async def _record_notification_timestamp(chat_key: str, now: float) -> None:
     """Record a successful send while keeping the rate-limit map bounded."""
     async with _INTERMEDIATE_NOTIFY_LOCK:
-        map_is_full = (
-            len(_INTERMEDIATE_NOTIFY_LAST) >= _MAX_INTERMEDIATE_NOTIFY_RATE_ENTRIES
-            and chat_key not in _INTERMEDIATE_NOTIFY_LAST
+        _store_bounded_timestamp(
+            _INTERMEDIATE_NOTIFY_LAST,
+            chat_key,
+            now,
+            _MAX_INTERMEDIATE_NOTIFY_RATE_ENTRIES,
         )
-        if map_is_full:
-            evict_count = max(1, _MAX_INTERMEDIATE_NOTIFY_RATE_ENTRIES // 8)
-            _evict_oldest_rate_limit_entries(_INTERMEDIATE_NOTIFY_LAST, evict_count)
-        _INTERMEDIATE_NOTIFY_LAST[chat_key] = now
 
 
 async def _rate_limit_allows_notification(
@@ -213,11 +219,7 @@ async def _rate_limit_allows_notification(
         last_sent = storage.get(chat_key, 0.0)
         if now - last_sent < min_interval:
             return False
-        map_is_full = len(storage) >= max_entries and chat_key not in storage
-        if map_is_full:
-            evict_count = max(1, max_entries // 8)
-            _evict_oldest_rate_limit_entries(storage, evict_count)
-        storage[chat_key] = now
+        _store_bounded_timestamp(storage, chat_key, now, max_entries)
         return True
 
 
@@ -382,6 +384,15 @@ async def clear_telegram_progress_for_conversation(
             _LIVE_STATUS_SESSIONS.pop(key, None)
 
 
+def _live_status_key(
+    chat_id: int, context: CallbackContext | ToolContext
+) -> tuple[int, int | None, str | None]:
+    thread_id = _parse_optional_int(context.state.get("telegram_thread_id"))
+    raw_invocation_id = getattr(context, "invocation_id", None)
+    invocation_id = str(raw_invocation_id) if raw_invocation_id is not None else None
+    return chat_id, thread_id, invocation_id
+
+
 def _parse_optional_int(value: str | int | None) -> int | None:
     if value is None:
         return None
@@ -417,11 +428,8 @@ async def notify_telegram_before_tool(
     if not token:
         return None
 
-    thread_id = _parse_optional_int(tool_context.state.get("telegram_thread_id"))
-    raw_invocation_id = getattr(tool_context, "invocation_id", None)
-    invocation_id = str(raw_invocation_id) if raw_invocation_id is not None else None
-
-    session_key = (chat_id, thread_id, invocation_id)
+    session_key = _live_status_key(chat_id, tool_context)
+    thread_id = session_key[1]
     session = await _get_or_create_live_status_session(session_key)
 
     async with session.lock:
@@ -517,12 +525,9 @@ async def notify_telegram_after_model(
     if chat_id is None:
         return None
 
-    thread_id = _parse_optional_int(callback_context.state.get("telegram_thread_id"))
-    raw_invocation_id = getattr(callback_context, "invocation_id", None)
-    invocation_id = str(raw_invocation_id) if raw_invocation_id is not None else None
-
-    session_key = (chat_id, thread_id, invocation_id)
-    session = await _get_or_create_live_status_session(session_key)
+    session = await _get_or_create_live_status_session(
+        _live_status_key(chat_id, callback_context)
+    )
     async with session.lock:
         session.pending_preamble = text
 
@@ -544,12 +549,7 @@ async def notify_telegram_after_agent(
     if chat_id is None:
         return None
 
-    thread_id = _parse_optional_int(callback_context.state.get("telegram_thread_id"))
-    raw_invocation_id = getattr(callback_context, "invocation_id", None)
-    invocation_id = str(raw_invocation_id) if raw_invocation_id is not None else None
-    session_key = (chat_id, thread_id, invocation_id)
-
-    session: _LiveStatusSession | None = None
+    session_key = _live_status_key(chat_id, callback_context)
     async with _LIVE_STATUS_LOCK:
         session = _LIVE_STATUS_SESSIONS.pop(session_key, None)
 

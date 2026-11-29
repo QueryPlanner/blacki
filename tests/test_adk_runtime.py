@@ -31,7 +31,6 @@ from blacki.runtime.adk import (
     EmptyModelResponseError,
     PendingConfirmation,
     SessionLocator,
-    StreamChunk,
     TurnResponse,
     _confirmation_response,
     _confirmation_value,
@@ -1324,126 +1323,6 @@ async def test_close_still_closes_session_when_runner_close_fails() -> None:
     assert service.closed is True
 
 
-async def test_run_user_turn_streaming_basic() -> None:
-    """Basic test for simplified run_user_turn_streaming."""
-    runtime = AdkRuntime(InMemorySessionService())
-    locator = SessionLocator(
-        user_id="telegram-chat-123",
-        session_id_prefix="telegram-chat-123",
-    )
-
-    async def fake_run_async(**kwargs: object) -> AsyncIterator[Event]:
-        del kwargs
-        yield Event(
-            author="root_agent",
-            partial=True,
-            content=types.Content(
-                role="model",
-                parts=[types.Part(text="Thinking...", thought=True)],
-            ),
-        )
-        yield Event(
-            author="root_agent",
-            partial=False,
-            content=types.Content(
-                role="model",
-                parts=[
-                    types.Part(text="Thinking...", thought=True),
-                    types.Part(text="Final answer."),
-                ],
-            ),
-        )
-
-    chunks: list[StreamChunk] = []
-    with patch.object(runtime.runner, "run_async", fake_run_async):
-        async for chunk in runtime.run_user_turn_streaming(
-            locator=locator, message_text="Hello"
-        ):
-            chunks.append(chunk)
-
-    assert len(chunks) == 3
-    assert chunks[0].is_partial is True
-    assert chunks[0].thoughts == "Thinking..."
-    assert chunks[0].content == ""
-    assert chunks[1].is_partial is True
-    assert chunks[1].thoughts == "Thinking..."
-    assert chunks[1].content == "Final answer."
-    assert chunks[2].is_partial is False
-    assert chunks[2].thoughts == ""
-    assert chunks[2].content == "Final answer."
-
-
-async def test_run_user_turn_streaming_consumes_error_event_before_raising() -> None:
-    runtime = AdkRuntime(InMemorySessionService())
-    locator = SessionLocator(
-        user_id="telegram-chat-stream-error",
-        session_id_prefix="telegram-chat-stream-error",
-    )
-    runner_finished = False
-
-    async def fake_run_async(**kwargs: object) -> AsyncIterator[Event]:
-        del kwargs
-        yield Event(
-            author="root_agent",
-            invocation_id="stream-error-invocation",
-            error_code=MODEL_RETURNED_NO_CONTENT,
-            error_message="empty response",
-        )
-        yield Event(author="root_agent")
-        nonlocal runner_finished
-        runner_finished = True
-
-    with (
-        patch.object(runtime.runner, "run_async", fake_run_async),
-        pytest.raises(EmptyModelResponseError),
-    ):
-        async for _ in runtime.run_user_turn_streaming(
-            locator=locator,
-            message_text="Hello",
-        ):
-            pass
-
-    assert runner_finished is True
-
-
-async def test_run_user_turn_streaming_empty_content_and_partial_skips() -> None:
-    """Test that streaming skips events with no parts and partial without content."""
-    runtime = AdkRuntime(InMemorySessionService())
-    locator = SessionLocator(
-        user_id="telegram-chat-123",
-        session_id_prefix="telegram-chat-123",
-    )
-
-    async def fake_run_async(**kwargs: object) -> AsyncIterator[Event]:
-        del kwargs
-        # 1. No content
-        yield Event(author="root_agent", partial=True, content=None)
-        # 2. Content with empty parts
-        yield Event(
-            author="root_agent",
-            partial=True,
-            content=types.Content(role="model", parts=[]),
-        )
-        # 3. Content with parts but text is empty, and partial is True
-        yield Event(
-            author="root_agent",
-            partial=True,
-            content=types.Content(role="model", parts=[types.Part()]),
-        )
-
-    chunks: list[StreamChunk] = []
-    with patch.object(runtime.runner, "run_async", fake_run_async):
-        async for chunk in runtime.run_user_turn_streaming(
-            locator=locator, message_text="Hello"
-        ):
-            chunks.append(chunk)
-
-    assert len(chunks) == 1
-    assert chunks[0].is_partial is False
-    assert chunks[0].thoughts == ""
-    assert chunks[0].content == ""
-
-
 _OPENAI_MODEL = "gpt-6.1-terra"
 _COMMENTARY_ITEM = {
     "id": "msg_commentary",
@@ -1580,103 +1459,7 @@ async def test_run_user_turn_with_only_commentary_has_no_reply() -> None:
         )
 
 
-async def test_run_user_turn_streaming_final_chunk_supersedes_streamed_commentary() -> (
-    None
-):
-    """Partial commentary can be streamed, but the final chunk holds only the answer."""
-    runtime = AdkRuntime(InMemorySessionService())
-    locator = SessionLocator(
-        user_id="telegram-chat-stream-commentary",
-        session_id_prefix="telegram-chat-stream-commentary",
-    )
-
-    async def fake_run_async(**kwargs: object) -> AsyncIterator[Event]:
-        del kwargs
-        # Partial events carry no message phase, so this commentary is streamed.
-        yield Event(
-            author="root_agent",
-            partial=True,
-            content=types.Content(
-                role="model",
-                parts=[types.Part(text="Checking the calendar first.")],
-            ),
-        )
-        yield Event(
-            author="root_agent",
-            partial=False,
-            content=types.Content(
-                role="model",
-                parts=[
-                    _openai_text("Checking the calendar first.", _COMMENTARY_ITEM),
-                    _calendar_call(),
-                ],
-            ),
-        )
-        yield Event(
-            author="root_agent",
-            partial=False,
-            content=types.Content(
-                role="model",
-                parts=[_openai_text("You are free at noon.", _FINAL_ITEM)],
-            ),
-        )
-
-    chunks: list[StreamChunk] = []
-    with patch.object(runtime.runner, "run_async", fake_run_async):
-        async for chunk in runtime.run_user_turn_streaming(
-            locator=locator, message_text="When am I free?"
-        ):
-            chunks.append(chunk)
-
-    assert chunks[-1] == StreamChunk(
-        thoughts="", content="You are free at noon.", is_partial=False
-    )
-    streamed = [chunk.content for chunk in chunks[:-1] if chunk.content]
-    assert streamed == ["Checking the calendar first.", "You are free at noon."]
-
-
-async def test_run_user_turn_streaming_final_chunk_skips_tool_call_text() -> None:
-    """Text in a complete event that also calls a tool is not part of the reply."""
-    runtime = AdkRuntime(InMemorySessionService())
-    locator = SessionLocator(
-        user_id="telegram-chat-stream-tool-text",
-        session_id_prefix="telegram-chat-stream-tool-text",
-    )
-
-    async def fake_run_async(**kwargs: object) -> AsyncIterator[Event]:
-        del kwargs
-        yield Event(
-            author="root_agent",
-            partial=False,
-            content=types.Content(
-                role="model",
-                parts=[types.Part(text="Looking that up."), _calendar_call()],
-            ),
-        )
-        yield Event(
-            author="root_agent",
-            partial=False,
-            content=types.Content(
-                role="model",
-                parts=[_openai_text("You are free at noon.", _FINAL_ITEM)],
-            ),
-        )
-
-    chunks: list[StreamChunk] = []
-    with patch.object(runtime.runner, "run_async", fake_run_async):
-        async for chunk in runtime.run_user_turn_streaming(
-            locator=locator, message_text="When am I free?"
-        ):
-            chunks.append(chunk)
-
-    assert chunks[-1].is_partial is False
-    assert chunks[-1].content == "You are free at noon."
-
-
-@pytest.mark.parametrize("streaming_mode", [StreamingMode.NONE, StreamingMode.SSE])
-def test_turn_config_sends_no_session_affinity_header(
-    streaming_mode: StreamingMode,
-) -> None:
+def test_turn_config_sends_no_session_affinity_header() -> None:
     """The OpenAI adapter needs no session-affinity header on any turn."""
     model = OpenAIResponsesLlm(_OPENAI_MODEL, api_key="test-key")
     runtime = AdkRuntime(
@@ -1687,7 +1470,7 @@ def test_turn_config_sends_no_session_affinity_header(
         ),
     )
 
-    config = runtime._turn_config(streaming_mode=streaming_mode)
+    config = runtime._turn_config()
 
-    assert config.streaming_mode is streaming_mode
+    assert config.streaming_mode is StreamingMode.NONE
     assert config.http_options is None

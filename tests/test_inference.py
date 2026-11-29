@@ -29,7 +29,6 @@ from blacki.models.inference import (
     get_active_inference_profile,
     inference_profile_context,
     inference_profile_from_environment,
-    inference_profile_from_mapping,
     load_inference_profile,
     parse_inference_profile,
     update_inference_profile,
@@ -430,12 +429,6 @@ async def test_update_profile_rejects_malformed_stored_result() -> None:
             "123",
             {"model": "selected-model"},
         )
-
-
-def test_inference_profile_from_mapping_delegates_to_parser() -> None:
-    profile = inference_profile_from_mapping({"model": "selected-model"})
-
-    assert profile == InferenceProfile(model="selected-model")
 
 
 @pytest.mark.asyncio

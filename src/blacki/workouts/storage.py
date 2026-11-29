@@ -3,19 +3,13 @@
 from __future__ import annotations
 
 import json
-import logging
-from typing import TYPE_CHECKING, Any
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
 
 from pydantic import BaseModel, Field
 
 from blacki.storage.base import SqlStorage
-
-if TYPE_CHECKING:
-    import asyncio
-
-    import aiosqlite
-
-logger = logging.getLogger(__name__)
 
 SESSION_TYPES = frozenset(
     {
@@ -131,9 +125,6 @@ class TrainingMetric(BaseModel):
 
 class SqliteWorkoutStorage(SqlStorage):
     """Storage for workout tracking using SQLite via aiosqlite."""
-
-    def __init__(self, conn: aiosqlite.Connection, lock: asyncio.Lock) -> None:
-        super().__init__(conn, lock)
 
     async def _create_tables(self) -> None:
         await self._conn.execute("""
@@ -276,137 +267,60 @@ class SqliteWorkoutStorage(SqlStorage):
                     f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_sql}"  # noqa: S608
                 )
 
-    async def create_session(self, session: WorkoutSession) -> int:
-        """Create session row + all exercises atomically."""
+    @asynccontextmanager
+    async def _transaction(self) -> AsyncIterator[None]:
+        """Run the body in one explicit transaction under the shared lock."""
         async with self._lock:
             await self._conn.execute("BEGIN")
             try:
-                cursor = await self._conn.execute(
-                    """
-                    INSERT INTO workout_sessions
-                        (
-                            user_id, workout_date, split_name, notes, created_at,
-                            program_id, program_version, cycle_day, session_type,
-                            completion_status, metrics
-                        )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        session.user_id,
-                        session.workout_date,
-                        session.split_name,
-                        session.notes,
-                        session.created_at,
-                        session.program_id,
-                        session.program_version,
-                        session.cycle_day,
-                        session.session_type,
-                        session.completion_status,
-                        json.dumps(session.metrics),
-                    ),
-                )
-                sid = cursor.lastrowid
-                if sid is None:
-                    raise RuntimeError("Failed to get lastrowid after session insert")
-
-                for exercise in session.exercises:
-                    sets_json = json.dumps([s.model_dump() for s in exercise.sets])
-                    await self._conn.execute(
-                        """
-                        INSERT INTO workout_exercises
-                            (session_id, exercise_name, sets, exercise_order, notes)
-                        VALUES (?, ?, ?, ?, ?)
-                        """,
-                        (
-                            sid,
-                            exercise.exercise_name,
-                            sets_json,
-                            exercise.exercise_order,
-                            exercise.notes,
-                        ),
-                    )
+                yield
                 await self._conn.execute("COMMIT")
-                return sid
             except Exception:
                 await self._conn.execute("ROLLBACK")
                 raise
 
+    async def create_session(self, session: WorkoutSession) -> int:
+        """Create session row + all exercises atomically."""
+        async with self._transaction():
+            cursor = await self._conn.execute(
+                """
+                INSERT INTO workout_sessions
+                    (
+                        user_id, workout_date, split_name, notes, created_at,
+                        program_id, program_version, cycle_day, session_type,
+                        completion_status, metrics
+                    )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session.user_id,
+                    session.workout_date,
+                    session.split_name,
+                    session.notes,
+                    session.created_at,
+                    session.program_id,
+                    session.program_version,
+                    session.cycle_day,
+                    session.session_type,
+                    session.completion_status,
+                    json.dumps(session.metrics),
+                ),
+            )
+            sid = cursor.lastrowid
+            if sid is None:
+                raise RuntimeError("Failed to get lastrowid after session insert")
+
+            for exercise in session.exercises:
+                await self._conn.execute(
+                    _INSERT_EXERCISE_SQL, _exercise_params(sid, exercise)
+                )
+        return sid
+
     async def add_exercise(self, session_id: int, exercise: WorkoutExercise) -> int:
         """Add one exercise to an existing session."""
-        sets_json = json.dumps([s.model_dump() for s in exercise.sets])
-        eid = await self._execute(
-            """
-            INSERT INTO workout_exercises
-                (session_id, exercise_name, sets, exercise_order, notes)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (
-                session_id,
-                exercise.exercise_name,
-                sets_json,
-                exercise.exercise_order,
-                exercise.notes,
-            ),
+        return await self._execute(
+            _INSERT_EXERCISE_SQL, _exercise_params(session_id, exercise)
         )
-        return eid
-
-    async def update_exercise(
-        self,
-        exercise_id: int,
-        user_id: str,
-        sets: list[SetDetail] | None = None,
-        notes: str | None = None,
-    ) -> bool:
-        """Update sets/notes for an exercise. Needs user_id for authorization."""
-        owner_row = await self._fetch_one(
-            """
-            SELECT s.user_id FROM workout_sessions s
-            JOIN workout_exercises e ON s.id = e.session_id
-            WHERE e.id = ?
-            """,
-            (exercise_id,),
-        )
-        if owner_row is None or owner_row["user_id"] != user_id:
-            return False
-
-        updates: list[str] = []
-        values: list[Any] = []
-        if sets is not None:
-            updates.append("sets = ?")
-            values.append(json.dumps([s.model_dump() for s in sets]))
-        if notes is not None:
-            updates.append("notes = ?")
-            values.append(notes)
-
-        if not updates:
-            return False
-
-        updates_str = ", ".join(updates)
-        values.append(exercise_id)
-        query = f"UPDATE workout_exercises SET {updates_str} WHERE id = ?"  # noqa: S608
-
-        async with self._lock:
-            cursor = await self._conn.execute(query, values)
-            return cursor.rowcount > 0
-
-    async def delete_exercise(self, exercise_id: int, user_id: str) -> bool:
-        """Remove one exercise from a session."""
-        owner_row = await self._fetch_one(
-            """
-            SELECT s.user_id FROM workout_sessions s
-            JOIN workout_exercises e ON s.id = e.session_id
-            WHERE e.id = ?
-            """,
-            (exercise_id,),
-        )
-        if owner_row is None or owner_row["user_id"] != user_id:
-            return False
-
-        async with self._lock:
-            cursor = await self._conn.execute(
-                "DELETE FROM workout_exercises WHERE id = ?", (exercise_id,)
-            )
-            return cursor.rowcount > 0
 
     async def get_session(self, session_id: int, user_id: str) -> WorkoutSession | None:
         """Get full session with exercises."""
@@ -464,98 +378,92 @@ class SqliteWorkoutStorage(SqlStorage):
         )
         version = int(version_row["next_version"]) if version_row else 1
 
-        async with self._lock:
-            await self._conn.execute("BEGIN")
-            try:
+        async with self._transaction():
+            await self._conn.execute(
+                """
+                UPDATE training_programs
+                SET is_active = 0, updated_at = ?
+                WHERE user_id = ?
+                """,
+                (program.updated_at, program.user_id),
+            )
+            cursor = await self._conn.execute(
+                """
+                INSERT INTO training_programs
+                    (
+                        user_id, name, cycle_length_days, mesocycle_length_days,
+                        deload_week_interval, starts_on, version, is_active,
+                        notes, created_at, updated_at
+                    )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    program.user_id,
+                    program.name,
+                    program.cycle_length_days,
+                    program.mesocycle_length_days,
+                    program.deload_week_interval,
+                    program.starts_on,
+                    version,
+                    1,
+                    program.notes,
+                    program.created_at,
+                    program.updated_at,
+                ),
+            )
+            program_id = cursor.lastrowid
+            if program_id is None:
+                raise RuntimeError("Failed to get lastrowid after program insert")
+
+            for day in program.days:
                 await self._conn.execute(
                     """
-                    UPDATE training_programs
-                    SET is_active = 0, updated_at = ?
-                    WHERE user_id = ?
-                    """,
-                    (program.updated_at, program.user_id),
-                )
-                cursor = await self._conn.execute(
-                    """
-                    INSERT INTO training_programs
+                    INSERT INTO training_program_days
                         (
-                            user_id, name, cycle_length_days, mesocycle_length_days,
-                            deload_week_interval, starts_on, version, is_active,
-                            notes, created_at, updated_at
+                            program_id, cycle_day, focus, session_type,
+                            prescription, modality, target_zone,
+                            target_duration_min, exercises, rules, notes
                         )
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        program.user_id,
-                        program.name,
-                        program.cycle_length_days,
-                        program.mesocycle_length_days,
-                        program.deload_week_interval,
-                        program.starts_on,
-                        version,
-                        1,
-                        program.notes,
-                        program.created_at,
-                        program.updated_at,
-                    ),
-                )
-                program_id = cursor.lastrowid
-                if program_id is None:
-                    raise RuntimeError("Failed to get lastrowid after program insert")
-
-                for day in program.days:
-                    await self._conn.execute(
-                        """
-                        INSERT INTO training_program_days
-                            (
-                                program_id, cycle_day, focus, session_type,
-                                prescription, modality, target_zone,
-                                target_duration_min, exercises, rules, notes
-                            )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            program_id,
-                            day.cycle_day,
-                            day.focus,
-                            day.session_type,
-                            day.prescription,
-                            day.modality,
-                            day.target_zone,
-                            day.target_duration_min,
-                            json.dumps(day.exercises),
-                            json.dumps(day.rules),
-                            day.notes,
-                        ),
-                    )
-
-                await self._conn.execute(
-                    """
-                    INSERT INTO training_program_state
-                        (
-                            user_id, program_id, current_cycle_day,
-                            current_mesocycle_week, updated_at
-                        )
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(user_id) DO UPDATE SET
-                        program_id = excluded.program_id,
-                        current_cycle_day = excluded.current_cycle_day,
-                        current_mesocycle_week = excluded.current_mesocycle_week,
-                        updated_at = excluded.updated_at
-                    """,
-                    (
-                        program.user_id,
                         program_id,
-                        current_cycle_day,
-                        current_mesocycle_week,
-                        program.updated_at,
+                        day.cycle_day,
+                        day.focus,
+                        day.session_type,
+                        day.prescription,
+                        day.modality,
+                        day.target_zone,
+                        day.target_duration_min,
+                        json.dumps(day.exercises),
+                        json.dumps(day.rules),
+                        day.notes,
                     ),
                 )
-                await self._conn.execute("COMMIT")
-                return int(program_id)
-            except Exception:
-                await self._conn.execute("ROLLBACK")
-                raise
+
+            await self._conn.execute(
+                """
+                INSERT INTO training_program_state
+                    (
+                        user_id, program_id, current_cycle_day,
+                        current_mesocycle_week, updated_at
+                    )
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    program_id = excluded.program_id,
+                    current_cycle_day = excluded.current_cycle_day,
+                    current_mesocycle_week = excluded.current_mesocycle_week,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    program.user_id,
+                    program_id,
+                    current_cycle_day,
+                    current_mesocycle_week,
+                    program.updated_at,
+                ),
+            )
+        return int(program_id)
 
     async def get_active_training_program(self, user_id: str) -> TrainingProgram | None:
         """Return the active training program with days and state."""
@@ -761,10 +669,6 @@ class SqliteWorkoutStorage(SqlStorage):
             return cursor.rowcount > 0
 
     def _row_to_session(self, row: dict[str, Any]) -> WorkoutSession:
-        metrics_data = row.get("metrics") or "{}"
-        metrics = (
-            json.loads(metrics_data) if isinstance(metrics_data, str) else metrics_data
-        )
         return WorkoutSession(
             id=int(row["id"]),
             user_id=row["user_id"],
@@ -778,18 +682,15 @@ class SqliteWorkoutStorage(SqlStorage):
             cycle_day=row.get("cycle_day"),
             session_type=row.get("session_type") or "resistance",
             completion_status=row.get("completion_status") or "completed",
-            metrics=metrics,
+            metrics=_decode_json(row.get("metrics") or "{}"),
         )
 
     def _row_to_exercise(self, row: dict[str, Any]) -> WorkoutExercise:
-        sets_data = (
-            json.loads(row["sets"]) if isinstance(row["sets"], str) else row["sets"]
-        )
         return WorkoutExercise(
             id=int(row["id"]),
             session_id=int(row["session_id"]),
             exercise_name=row["exercise_name"],
-            sets=[SetDetail(**s) for s in sets_data],
+            sets=[SetDetail(**s) for s in _decode_json(row["sets"])],
             exercise_order=int(row["exercise_order"]),
             notes=row["notes"],
         )
@@ -813,14 +714,6 @@ class SqliteWorkoutStorage(SqlStorage):
         )
 
     def _row_to_training_program_day(self, row: dict[str, Any]) -> TrainingProgramDay:
-        exercises_data = row.get("exercises") or "[]"
-        rules_data = row.get("rules") or "{}"
-        exercises = (
-            json.loads(exercises_data)
-            if isinstance(exercises_data, str)
-            else exercises_data
-        )
-        rules = json.loads(rules_data) if isinstance(rules_data, str) else rules_data
         return TrainingProgramDay(
             id=int(row["id"]),
             program_id=int(row["program_id"]),
@@ -831,8 +724,8 @@ class SqliteWorkoutStorage(SqlStorage):
             modality=row["modality"],
             target_zone=row["target_zone"],
             target_duration_min=row["target_duration_min"],
-            exercises=exercises,
-            rules=rules,
+            exercises=_decode_json(row.get("exercises") or "[]"),
+            rules=_decode_json(row.get("rules") or "{}"),
             notes=row["notes"],
         )
 
@@ -855,6 +748,30 @@ class SqliteWorkoutStorage(SqlStorage):
             recorded_at=row["recorded_at"],
             notes=row["notes"],
         )
+
+
+_INSERT_EXERCISE_SQL = """
+    INSERT INTO workout_exercises
+        (session_id, exercise_name, sets, exercise_order, notes)
+    VALUES (?, ?, ?, ?, ?)
+"""
+
+
+def _exercise_params(
+    session_id: int, exercise: WorkoutExercise
+) -> tuple[int, str, str, int, str | None]:
+    return (
+        session_id,
+        exercise.exercise_name,
+        json.dumps([s.model_dump() for s in exercise.sets]),
+        exercise.exercise_order,
+        exercise.notes,
+    )
+
+
+def _decode_json(value: Any) -> Any:
+    """Decode a JSON column unless the driver already returned a value."""
+    return json.loads(value) if isinstance(value, str) else value
 
 
 def get_storage() -> SqliteWorkoutStorage:

@@ -1,4 +1,3 @@
-import logging
 from typing import Any
 
 from google.adk.tools import ToolContext
@@ -18,9 +17,10 @@ from blacki.workouts.storage import (
     get_storage,
 )
 
-logger = logging.getLogger(__name__)
-
 LOWER_BACK_SWAP_STATUSES = {"tight", "sore", "pain", "avoid_hinge", "strained"}
+
+
+_SESSION_TYPE_ERROR = f"session_type must be one of {sorted(SESSION_TYPES)}"
 
 
 def _parse_workout_exercises(
@@ -50,9 +50,8 @@ def _parse_workout_exercises(
         elif isinstance(sets_data, dict):
             sets_list = [sets_data]
         elif isinstance(sets_data, list):
-            for s in sets_data:
-                if not isinstance(s, dict):
-                    return [], "Each set item in sets list must be a dictionary"
+            if not all(isinstance(s, dict) for s in sets_data):
+                return [], "Each set item in sets list must be a dictionary"
             sets_list = sets_data
         else:
             return [], "'sets' must be a list of dictionaries or an integer"
@@ -148,10 +147,7 @@ def _parse_training_metrics(
 def _matching_program_day(
     program: TrainingProgram, cycle_day: int
 ) -> TrainingProgramDay | None:
-    for day in program.days:
-        if day.cycle_day == cycle_day:
-            return day
-    return None
+    return next((day for day in program.days if day.cycle_day == cycle_day), None)
 
 
 async def log_workout(
@@ -283,7 +279,7 @@ async def set_training_program(
         if session_type not in SESSION_TYPES:
             return {
                 "status": "error",
-                "message": f"session_type must be one of {sorted(SESSION_TYPES)}",
+                "message": _SESSION_TYPE_ERROR,
             }
 
         exercises = day_config.get("exercises") or []
@@ -480,7 +476,7 @@ async def log_training_for_user(
     if normalized_session_type not in SESSION_TYPES:
         return {
             "status": "error",
-            "message": f"session_type must be one of {sorted(SESSION_TYPES)}",
+            "message": _SESSION_TYPE_ERROR,
         }
     normalized_completion = completion_status.lower()
     if normalized_completion not in COMPLETION_STATUSES:
@@ -592,7 +588,7 @@ async def get_training_history(
     if normalized_session_type and normalized_session_type not in SESSION_TYPES:
         return {
             "status": "error",
-            "message": f"session_type must be one of {sorted(SESSION_TYPES)}",
+            "message": _SESSION_TYPE_ERROR,
         }
 
     storage = get_storage()

@@ -443,6 +443,10 @@ def _not_ready(status: str) -> dict[str, Any]:
     return {"status": status, "rows": []}
 
 
+def _error(message: str) -> dict[str, Any]:
+    return {"status": "error", "rows": [], "error": message}
+
+
 async def _health_daily(ctx: SourceContext, params: dict[str, Any]) -> dict[str, Any]:
     metric = params["metric"]
     start, end = _window(params["days"])
@@ -782,23 +786,15 @@ async def _tracker(ctx: SourceContext, params: dict[str, Any]) -> dict[str, Any]
         (ctx.user.chat_user_id, params["template"]),
     )
     if not template:
-        return {
-            "status": "error",
-            "rows": [],
-            "error": "No saved query template with that name",
-        }
+        return _error("No saved query template with that name")
     if str(template[0]["query_type"]).upper() != "SELECT":
-        return {
-            "status": "error",
-            "rows": [],
-            "error": "Tracker sources must be SELECT templates",
-        }
+        return _error("Tracker sources must be SELECT templates")
     try:
         result = await storage.execute_query_template(
             ctx.user.chat_user_id, params["template"], {}
         )
     except ValueError as exc:
-        return {"status": "error", "rows": [], "error": str(exc)}
+        return _error(str(exc))
     rows = result if isinstance(result, list) else []
     return _ok(rows[: params["limit"]])
 
@@ -874,4 +870,4 @@ async def resolve(
         return await RESOLVERS[source](ctx, params)
     except Exception:
         logger.exception("Mini App source %s failed", source)
-        return {"status": "error", "rows": [], "error": "This data could not be loaded"}
+        return _error("This data could not be loaded")

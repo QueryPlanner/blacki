@@ -176,11 +176,6 @@ async def exa_search(
     }
 
 
-def exa_search_api_key_available() -> bool:
-    """Return whether EXA_API_KEY is configured in the environment."""
-    return bool(os.environ.get("EXA_API_KEY", "").strip())
-
-
 def create_web_search_tool(*, exa_enabled: bool, brave_enabled: bool) -> FunctionTool:
     """Expose one declaration and keep provider selection inside the tool."""
 

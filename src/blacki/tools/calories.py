@@ -343,18 +343,9 @@ async def set_calorie_goal(
 
 async def get_meal_sync_status(tool_context: ToolContext) -> dict[str, Any]:
     """Read the current Google Health meal-export status for this private chat."""
-    user_id = tool_context.user_id
-    if not user_id:  # pragma: no cover
-        return {"status": "error", "message": "Missing user_id in tool_context"}
-    if not _is_private_tool_context(tool_context):
-        return {
-            "status": "error",
-            "message": "Google Health meal export is available only in private chats",
-        }
-
-    health_user_id = health_user_id_for_telegram_user(user_id)
-    if health_user_id is None:
-        return {"status": "error", "message": "Invalid private Telegram identity"}
+    health_user_id = _meal_export_identity(tool_context)
+    if isinstance(health_user_id, dict):
+        return health_user_id
 
     try:
         health = get_container().google_health_storage
@@ -379,18 +370,9 @@ async def get_meal_sync_status(tool_context: ToolContext) -> dict[str, Any]:
 
 async def retry_meal_sync(tool_context: ToolContext) -> dict[str, Any]:
     """Retry failed Google Health meal exports for this private chat."""
-    user_id = tool_context.user_id
-    if not user_id:  # pragma: no cover
-        return {"status": "error", "message": "Missing user_id in tool_context"}
-    if not _is_private_tool_context(tool_context):
-        return {
-            "status": "error",
-            "message": "Google Health meal export is available only in private chats",
-        }
-
-    health_user_id = health_user_id_for_telegram_user(user_id)
-    if health_user_id is None:
-        return {"status": "error", "message": "Invalid private Telegram identity"}
+    health_user_id = _meal_export_identity(tool_context)
+    if isinstance(health_user_id, dict):
+        return health_user_id
 
     try:
         container = get_container()
@@ -449,6 +431,23 @@ def _try_get_meal_service() -> Any | None:
         return None
 
 
+def _meal_export_identity(tool_context: ToolContext) -> str | dict[str, Any]:
+    """Return the private chat's Health identity, or a tool error result."""
+    user_id = tool_context.user_id
+    if not user_id:  # pragma: no cover
+        return {"status": "error", "message": "Missing user_id in tool_context"}
+    if not _is_private_tool_context(tool_context):
+        return {
+            "status": "error",
+            "message": "Google Health meal export is available only in private chats",
+        }
+
+    health_user_id = health_user_id_for_telegram_user(user_id)
+    if health_user_id is None:
+        return {"status": "error", "message": "Invalid private Telegram identity"}
+    return health_user_id
+
+
 def _is_private_tool_context(tool_context: ToolContext) -> bool:
     state = getattr(tool_context, "state", None)
     if state is None:
@@ -458,8 +457,6 @@ def _is_private_tool_context(tool_context: ToolContext) -> bool:
 
 
 def _meal_saved_message(message: str, sync_status: str) -> str:
-    if sync_status == "pending":
-        return f"{message} Saved in Blacki."
     if sync_status == "authorization_required":
         return f"{message} Saved in Blacki; reconnect Google Health to sync it."
     if sync_status == "failed":
