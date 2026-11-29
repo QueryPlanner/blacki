@@ -53,6 +53,18 @@ def _raise_for_error_response(response: httpx.Response) -> None:
     )
 
 
+def _parse_response(response: httpx.Response) -> Any:
+    _raise_for_error_response(response)
+    parsed = TelegramResponse.model_validate(response.json())
+    if not parsed.ok:
+        raise TelegramApiError(
+            message=parsed.description or "Unknown Telegram API error",
+            error_code=parsed.error_code,
+            retry_after=parsed.parameters.retry_after if parsed.parameters else None,
+        )
+    return parsed.result
+
+
 class TelegramApiClient:
     """Direct HTTP client for Telegram Bot API.
 
@@ -127,23 +139,7 @@ class TelegramApiClient:
 
         request_timeout = self.timeout if timeout is None else timeout
         response = await client.post(url, json=params, timeout=request_timeout)
-        _raise_for_error_response(response)
-
-        data = response.json()
-        telegram_response = TelegramResponse.model_validate(data)
-
-        if not telegram_response.ok:
-            retry_after = None
-            if telegram_response.parameters:
-                retry_after = telegram_response.parameters.retry_after
-
-            raise TelegramApiError(
-                message=telegram_response.description or "Unknown Telegram API error",
-                error_code=telegram_response.error_code,
-                retry_after=retry_after,
-            )
-
-        return telegram_response.result or {}
+        return _parse_response(response) or {}
 
     def _build_file_url(self, file_path: str) -> str:
         """Build the API URL for downloading a file."""
@@ -180,50 +176,15 @@ class TelegramApiClient:
         message_thread_id: int | None = None,
         parse_mode: ParseMode | None = None,
     ) -> Message:
-        """Send a photo to a chat.
-
-        Args:
-            chat_id: Target chat.
-            photo_bytes: The photo contents.
-            filename: Name of the file.
-            caption: Photo caption.
-            message_thread_id: Target thread.
-            parse_mode: Parse mode.
-
-        Returns:
-            The sent Message object.
-        """
-        client = await self._ensure_client()
-        url = self._build_url("sendPhoto")
-
-        data: dict[str, Any] = {"chat_id": chat_id}
-        if caption:
-            data["caption"] = caption
-        if message_thread_id is not None:
-            data["message_thread_id"] = message_thread_id
-        if parse_mode is not None:
-            data["parse_mode"] = parse_mode.value
-
-        files = {"photo": (filename, photo_bytes)}
-
-        response = await client.post(url, data=data, files=files, timeout=self.timeout)
-        _raise_for_error_response(response)
-
-        response_data = response.json()
-        telegram_response = TelegramResponse.model_validate(response_data)
-
-        if not telegram_response.ok:
-            retry_after = None
-            if telegram_response.parameters:
-                retry_after = telegram_response.parameters.retry_after
-
-            raise TelegramApiError(
-                message=telegram_response.description or "Unknown Telegram API error",
-                error_code=telegram_response.error_code,
-                retry_after=retry_after,
-            )
-
-        return Message.model_validate(telegram_response.result)
+        """Send a photo to a chat."""
+        return await self._send_file(
+            "sendPhoto",
+            {"photo": (filename, photo_bytes)},
+            chat_id,
+            caption=caption,
+            message_thread_id=message_thread_id,
+            parse_mode=parse_mode,
+        )
 
     async def send_document(
         self,
@@ -235,50 +196,15 @@ class TelegramApiClient:
         message_thread_id: int | None = None,
         parse_mode: ParseMode | None = None,
     ) -> Message:
-        """Send a document to a chat.
-
-        Args:
-            chat_id: Target chat.
-            document_bytes: The file contents.
-            filename: Name of the file.
-            caption: Document caption.
-            message_thread_id: Target thread.
-            parse_mode: Parse mode.
-
-        Returns:
-            The sent Message object.
-        """
-        client = await self._ensure_client()
-        url = self._build_url("sendDocument")
-
-        data: dict[str, Any] = {"chat_id": chat_id}
-        if caption:
-            data["caption"] = caption
-        if message_thread_id is not None:
-            data["message_thread_id"] = message_thread_id
-        if parse_mode is not None:
-            data["parse_mode"] = parse_mode.value
-
-        files = {"document": (filename, document_bytes)}
-
-        response = await client.post(url, data=data, files=files, timeout=self.timeout)
-        _raise_for_error_response(response)
-
-        response_data = response.json()
-        telegram_response = TelegramResponse.model_validate(response_data)
-
-        if not telegram_response.ok:
-            retry_after = None
-            if telegram_response.parameters:
-                retry_after = telegram_response.parameters.retry_after
-
-            raise TelegramApiError(
-                message=telegram_response.description or "Unknown Telegram API error",
-                error_code=telegram_response.error_code,
-                retry_after=retry_after,
-            )
-
-        return Message.model_validate(telegram_response.result)
+        """Send a document to a chat."""
+        return await self._send_file(
+            "sendDocument",
+            {"document": (filename, document_bytes)},
+            chat_id,
+            caption=caption,
+            message_thread_id=message_thread_id,
+            parse_mode=parse_mode,
+        )
 
     async def send_audio(
         self,
@@ -290,22 +216,26 @@ class TelegramApiClient:
         message_thread_id: int | None = None,
         parse_mode: ParseMode | None = None,
     ) -> Message:
-        """Send an MP3 audio file to a chat's native music player.
+        """Send an MP3 audio file to a chat's native music player."""
+        return await self._send_file(
+            "sendAudio",
+            {"audio": (filename, audio_bytes, "audio/mpeg")},
+            chat_id,
+            caption=caption,
+            message_thread_id=message_thread_id,
+            parse_mode=parse_mode,
+        )
 
-        Args:
-            chat_id: Target chat.
-            audio_bytes: The MP3 contents.
-            filename: Name of the MP3 file.
-            caption: Audio caption.
-            message_thread_id: Target thread.
-            parse_mode: Parse mode.
-
-        Returns:
-            The sent Message object.
-        """
-        client = await self._ensure_client()
-        url = self._build_url("sendAudio")
-
+    async def _send_file(
+        self,
+        method: str,
+        files: dict[str, tuple[str, bytes] | tuple[str, bytes, str]],
+        chat_id: int | str,
+        *,
+        caption: str | None,
+        message_thread_id: int | None,
+        parse_mode: ParseMode | None,
+    ) -> Message:
         data: dict[str, Any] = {"chat_id": chat_id}
         if caption:
             data["caption"] = caption
@@ -314,23 +244,11 @@ class TelegramApiClient:
         if parse_mode is not None:
             data["parse_mode"] = parse_mode.value
 
-        files = {"audio": (filename, audio_bytes, "audio/mpeg")}
-        response = await client.post(url, data=data, files=files, timeout=self.timeout)
-        _raise_for_error_response(response)
-
-        response_data = response.json()
-        telegram_response = TelegramResponse.model_validate(response_data)
-        if not telegram_response.ok:
-            retry_after = None
-            if telegram_response.parameters:
-                retry_after = telegram_response.parameters.retry_after
-            raise TelegramApiError(
-                message=telegram_response.description or "Unknown Telegram API error",
-                error_code=telegram_response.error_code,
-                retry_after=retry_after,
-            )
-
-        return Message.model_validate(telegram_response.result)
+        client = await self._ensure_client()
+        response = await client.post(
+            self._build_url(method), data=data, files=files, timeout=self.timeout
+        )
+        return Message.model_validate(_parse_response(response))
 
     async def get_me(self) -> dict[str, Any]:
         """Get information about the bot.

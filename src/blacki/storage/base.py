@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -89,17 +90,13 @@ class SqlStorage(ABC):
         Raises:
             RuntimeError: If lastrowid is None after insert.
         """
-        if use_lock:
-            async with self._lock:  # noqa: SIM117
-                async with self._conn.execute(query, params) as cursor:
-                    if cursor.lastrowid is None:
-                        raise RuntimeError("Failed to get lastrowid after insert")
-                    return cursor.lastrowid
-        else:
-            async with self._conn.execute(query, params) as cursor:
-                if cursor.lastrowid is None:
-                    raise RuntimeError("Failed to get lastrowid after insert")
-                return cursor.lastrowid
+        async with (
+            self._lock if use_lock else nullcontext(),
+            self._conn.execute(query, params) as cursor,
+        ):
+            if cursor.lastrowid is None:
+                raise RuntimeError("Failed to get lastrowid after insert")
+            return cursor.lastrowid
 
     async def _execute_many(
         self,
@@ -108,17 +105,8 @@ class SqlStorage(ABC):
         *,
         use_lock: bool = True,
     ) -> None:
-        """Execute a write query multiple times with different params.
-
-        Args:
-            query: SQL query with ? placeholders.
-            params_list: List of parameter tuples.
-            use_lock: Whether to acquire the write lock.
-        """
-        if use_lock:
-            async with self._lock:
-                await self._conn.executemany(query, params_list)
-        else:
+        """Execute a write query multiple times with different params."""
+        async with self._lock if use_lock else nullcontext():
             await self._conn.executemany(query, params_list)
 
     async def _fetch_one(
