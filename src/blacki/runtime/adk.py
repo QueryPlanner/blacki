@@ -3,7 +3,7 @@
 import inspect
 import json
 import logging
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -65,15 +65,6 @@ class TurnResponse:
 
     thoughts: str
     content: str
-
-
-@dataclass(slots=True, frozen=True)
-class StreamChunk:
-    """A streaming chunk from ADK with partial or complete thoughts/content."""
-
-    thoughts: str
-    content: str
-    is_partial: bool = True
 
 
 @dataclass(slots=True, frozen=True)
@@ -338,11 +329,9 @@ class AdkRuntime:
             auto_create_session=False,
         )
 
-    def _turn_config(
-        self, *, streaming_mode: StreamingMode = StreamingMode.NONE
-    ) -> RunConfig:
+    def _turn_config(self) -> RunConfig:
         return RunConfig(
-            streaming_mode=streaming_mode,
+            streaming_mode=StreamingMode.NONE,
             custom_metadata=wiki_origin() if wiki_configured() else None,
             http_options=None,
         )
@@ -623,80 +612,6 @@ class AdkRuntime:
         return TurnResponse(
             thoughts=final_thoughts,
             content=final_content,
-        )
-
-    async def run_user_turn_streaming(
-        self,
-        *,
-        locator: SessionLocator,
-        message_text: str,
-        state: dict[str, Any] | None = None,
-        inference_profile: InferenceProfile | None = None,
-    ) -> AsyncIterator[StreamChunk]:
-        """Yield streaming chunks as ADK events arrive.
-
-        The final chunk has is_partial=False, indicating the stream is complete.
-        Its content is the reply without commentary and supersedes earlier
-        partial chunks. Partial chunks can include commentary text, because a
-        partial event carries no message phase. It is empty when no complete
-        event contributed reply text.
-
-        Note: This method is implemented and tested but not yet integrated into
-        the Telegram bot. It is available for future streaming support.
-        """
-        session = await self.get_or_create_session(locator=locator, state=state)
-        new_message = types.Content(
-            role="user",
-            parts=[types.Part.from_text(text=message_text)],
-        )
-
-        streaming_config = self._turn_config(streaming_mode=StreamingMode.SSE)
-        pending_error: RuntimeError | None = None
-        tool_calls_seen = False
-        reply_parts: list[str] = []
-
-        with inference_profile_context(inference_profile):
-            async for event in self.runner.run_async(
-                user_id=locator.user_id,
-                session_id=session.id,
-                new_message=new_message,
-                run_config=streaming_config,
-                state_delta=state,
-            ):
-                event_function_calls = event.get_function_calls()
-                tool_calls_seen = tool_calls_seen or bool(event_function_calls)
-                if pending_error is None:
-                    pending_error = self._build_event_error(
-                        event,
-                        inference_profile=inference_profile,
-                        tool_calls_seen=tool_calls_seen,
-                    )
-
-                if event.content and event.content.parts:
-                    event_thoughts = _thought_text(event.content.parts)
-                    event_content = _reply_text(event.content.parts)
-
-                    if event_thoughts or event_content:
-                        yield StreamChunk(
-                            thoughts=event_thoughts,
-                            content=event_content,
-                            is_partial=True,
-                        )
-                    # Partial events carry no message phase, so commentary in
-                    # them is streamed. A complete event is filtered above, and
-                    # its reply text is kept for the final chunk.
-                    if not event.partial and event_content and not event_function_calls:
-                        reply_parts.append(event_content)
-
-        if pending_error is not None:
-            raise pending_error
-
-        # The final chunk carries the complete reply without commentary. It
-        # supersedes any partial commentary the consumer already displayed.
-        yield StreamChunk(
-            thoughts="",
-            content=" ".join(reply_parts).strip(),
-            is_partial=False,
         )
 
     async def close(self) -> None:

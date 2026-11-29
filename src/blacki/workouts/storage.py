@@ -350,64 +350,6 @@ class SqliteWorkoutStorage(SqlStorage):
         )
         return eid
 
-    async def update_exercise(
-        self,
-        exercise_id: int,
-        user_id: str,
-        sets: list[SetDetail] | None = None,
-        notes: str | None = None,
-    ) -> bool:
-        """Update sets/notes for an exercise. Needs user_id for authorization."""
-        owner_row = await self._fetch_one(
-            """
-            SELECT s.user_id FROM workout_sessions s
-            JOIN workout_exercises e ON s.id = e.session_id
-            WHERE e.id = ?
-            """,
-            (exercise_id,),
-        )
-        if owner_row is None or owner_row["user_id"] != user_id:
-            return False
-
-        updates: list[str] = []
-        values: list[Any] = []
-        if sets is not None:
-            updates.append("sets = ?")
-            values.append(json.dumps([s.model_dump() for s in sets]))
-        if notes is not None:
-            updates.append("notes = ?")
-            values.append(notes)
-
-        if not updates:
-            return False
-
-        updates_str = ", ".join(updates)
-        values.append(exercise_id)
-        query = f"UPDATE workout_exercises SET {updates_str} WHERE id = ?"  # noqa: S608
-
-        async with self._lock:
-            cursor = await self._conn.execute(query, values)
-            return cursor.rowcount > 0
-
-    async def delete_exercise(self, exercise_id: int, user_id: str) -> bool:
-        """Remove one exercise from a session."""
-        owner_row = await self._fetch_one(
-            """
-            SELECT s.user_id FROM workout_sessions s
-            JOIN workout_exercises e ON s.id = e.session_id
-            WHERE e.id = ?
-            """,
-            (exercise_id,),
-        )
-        if owner_row is None or owner_row["user_id"] != user_id:
-            return False
-
-        async with self._lock:
-            cursor = await self._conn.execute(
-                "DELETE FROM workout_exercises WHERE id = ?", (exercise_id,)
-            )
-            return cursor.rowcount > 0
-
     async def get_session(self, session_id: int, user_id: str) -> WorkoutSession | None:
         """Get full session with exercises."""
         row = await self._fetch_one(

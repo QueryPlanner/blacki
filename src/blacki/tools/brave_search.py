@@ -160,8 +160,3 @@ async def brave_search(
             "query": query,
             "results": [],
         }
-
-
-def brave_search_api_key_available() -> bool:
-    """Check if BRAVE_SEARCH_API_KEY is set in environment."""
-    return bool(os.environ.get("BRAVE_SEARCH_API_KEY", "").strip())

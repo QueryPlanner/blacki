@@ -353,14 +353,6 @@ class GoogleHealthService:
         """Return normalized records and deterministic trend inputs."""
         return await summarize_stored_health(self.storage, telegram_user_id, days=days)
 
-    async def summary_for_tool(
-        self, telegram_user_id: str, *, days: int
-    ) -> dict[str, Any]:
-        """Validate a model-requested window before returning a summary."""
-        if days < 1 or days > 14:
-            return {"status": "error", "error": "days must be between 1 and 14"}
-        return await self.summary(telegram_user_id, days=days)
-
     def _decrypt_existing_token(
         self, connection: HealthConnection | None
     ) -> str | None:

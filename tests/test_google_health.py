@@ -1249,13 +1249,7 @@ async def test_health_service_oauth_and_summary(
     status = await service.connection_status("telegram-chat-42-thread-5")
     assert status["status"] == "connected"
     assert "health-id" not in status
-    assert await service.summary_for_tool("telegram-chat-42", days=15) == {
-        "status": "error",
-        "error": "days must be between 1 and 14",
-    }
-    assert (await service.summary_for_tool("telegram-chat-42", days=7))["status"] == (
-        "success"
-    )
+    assert (await service.summary("telegram-chat-42", days=7))["status"] == "success"
     assert await service.connection_status("telegram-chat-99") == {
         "status": "not_connected"
     }

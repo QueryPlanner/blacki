@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from blacki.storage.sqlite import close_connection, create_connection
+from blacki.storage.sqlite import create_connection
 
 
 class TestCreateConnection:
@@ -52,30 +52,3 @@ class TestCreateConnection:
             assert row[0] == 1
 
         await conn.close()
-
-
-class TestCloseConnection:
-    """Tests for close_connection function."""
-
-    @pytest.mark.asyncio
-    async def test_close_connection_closes_connection(self, tmp_path: Path) -> None:
-        """Should close the SQLite connection."""
-        db_path = tmp_path / "test.db"
-        conn = await create_connection(db_path)
-
-        await close_connection(conn)
-
-        with pytest.raises(ValueError, match="no active connection"):
-            await conn.execute("SELECT 1")
-
-    @pytest.mark.asyncio
-    async def test_close_connection_with_memory_db(self) -> None:
-        """Should close an in-memory connection."""
-        import aiosqlite
-
-        conn = await aiosqlite.connect(":memory:", isolation_level=None)
-
-        await close_connection(conn)
-
-        with pytest.raises(ValueError, match="no active connection"):
-            await conn.execute("SELECT 1")

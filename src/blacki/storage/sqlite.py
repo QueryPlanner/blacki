@@ -42,13 +42,3 @@ async def create_connection(
 
     logger.info("SQLite connection opened: %s (WAL mode, autocommit)", path)
     return conn
-
-
-async def close_connection(conn: aiosqlite.Connection) -> None:
-    """Close a SQLite connection.
-
-    Args:
-        conn: The connection to close.
-    """
-    await conn.close()
-    logger.info("SQLite connection closed")

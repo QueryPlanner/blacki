@@ -2718,22 +2718,3 @@ class TelegramBot:
         if sender_user_id is not None:
             session_state["temp:telegram_sender_user_id"] = str(sender_user_id)
         return session_state
-
-
-def create_telegram_bot(
-    config: TelegramConfig,
-    runtime: AdkRuntime,
-    google_health_service: GoogleHealthService | None = None,
-    gmail_oauth_service: GmailOAuthService | None = None,
-) -> TelegramBot | None:
-    """Create a Telegram bot instance if configured."""
-    if not config.is_configured():
-        logger.info("Telegram bot not configured, skipping initialization")
-        return None
-
-    return TelegramBot(
-        config,
-        runtime,
-        google_health_service,
-        gmail_oauth_service=gmail_oauth_service,
-    )

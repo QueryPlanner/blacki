@@ -14,45 +14,6 @@ BULLET_PATTERN = re.compile(r"^(\s*)[*\-+]\s+", re.MULTILINE)
 TABLE_SEPARATOR_CELL_PATTERN = re.compile(r"^:?-+:?$")
 
 
-def escape_markdown(text: str) -> str:
-    """Escape special Markdown characters for Telegram MarkdownV2.
-
-    Does NOT escape inside code blocks or inline code - those are preserved.
-    """
-    result: list[str] = []
-    in_code_block = False
-    in_inline_code = False
-    i = 0
-
-    while i < len(text):
-        char = text[i]
-
-        if i + 2 <= len(text) and text[i : i + 3] == "```":
-            in_code_block = not in_code_block
-            result.append("```")
-            i += 3
-            continue
-
-        if char == "`" and not in_code_block:
-            in_inline_code = not in_inline_code
-            result.append(char)
-            i += 1
-            continue
-
-        if not in_code_block and not in_inline_code:
-            if char in MARKDOWN_SPECIAL_CHARS:
-                result.append("\\")
-                result.append(char)
-            else:
-                result.append(char)
-        else:
-            result.append(char)
-
-        i += 1
-
-    return "".join(result)
-
-
 def format_for_telegram(text: str) -> str:
     """Format text for Telegram MarkdownV2, converting markdown to native format.
 

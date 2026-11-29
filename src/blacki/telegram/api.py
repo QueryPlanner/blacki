@@ -250,14 +250,6 @@ class TelegramApiClient:
         )
         return Message.model_validate(_parse_response(response))
 
-    async def get_me(self) -> dict[str, Any]:
-        """Get information about the bot.
-
-        Returns:
-            Bot information including id, username, etc.
-        """
-        return await self._request("getMe")  # type: ignore[no-any-return]
-
     async def get_updates(
         self,
         *,
@@ -344,52 +336,6 @@ class TelegramApiClient:
             )
 
         result = await self._request("sendMessage", params)
-        return Message.model_validate(result)
-
-    async def send_message_draft(
-        self,
-        chat_id: int | str,
-        text: str,
-        draft_id: int,
-        *,
-        message_thread_id: int | None = None,
-        parse_mode: ParseMode | None = None,
-    ) -> Message | bool:
-        """Send or update a streaming draft message.
-
-        This method (added in Bot API 9.5, March 2026) enables real-time
-        message streaming previews in private chats. Each call with the same
-        draft_id updates the existing draft message.
-
-        WARNING: Draft messages are temporary and may not persist reliably as
-        final messages. For stable, persisted final messages, use sendMessage
-        + editMessageText instead.
-
-        Note: sendMessageDraft is only available for private chats.
-
-        Args:
-            chat_id: Unique identifier for the target chat or username.
-            text: Current text content of the draft.
-            draft_id: Unique non-zero 64-bit integer identifier for this draft.
-            message_thread_id: Unique identifier for the target message thread.
-            parse_mode: Mode for parsing entities in the message text.
-
-        Returns:
-            The draft Message object, or True if the response was a boolean.
-        """
-        params: dict[str, Any] = {
-            "chat_id": chat_id,
-            "text": text,
-            "draft_id": draft_id,
-        }
-        if message_thread_id is not None:
-            params["message_thread_id"] = message_thread_id
-        if parse_mode is not None:
-            params["parse_mode"] = parse_mode.value
-
-        result = await self._request("sendMessageDraft", params)
-        if isinstance(result, bool):
-            return result
         return Message.model_validate(result)
 
     async def edit_message_text(
@@ -549,12 +495,3 @@ class TelegramApiClient:
 
         await self._request("setMyCommands", params)
         return True
-
-    async def get_my_commands(self) -> list[BotCommand]:
-        """Get the current list of bot commands.
-
-        Returns:
-            List of BotCommand objects.
-        """
-        result = await self._request("getMyCommands")
-        return [BotCommand.model_validate(c) for c in result]

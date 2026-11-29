@@ -98,17 +98,6 @@ class SqlStorage(ABC):
                 raise RuntimeError("Failed to get lastrowid after insert")
             return cursor.lastrowid
 
-    async def _execute_many(
-        self,
-        query: str,
-        params_list: list[tuple[Any, ...]],
-        *,
-        use_lock: bool = True,
-    ) -> None:
-        """Execute a write query multiple times with different params."""
-        async with self._lock if use_lock else nullcontext():
-            await self._conn.executemany(query, params_list)
-
     async def _fetch_one(
         self,
         query: str,
@@ -144,24 +133,6 @@ class SqlStorage(ABC):
         async with self._conn.execute(query, params) as cursor:
             rows = await cursor.fetchall()
             return [dict(r) for r in rows]
-
-    async def _fetch_val(
-        self,
-        query: str,
-        params: tuple[Any, ...] = (),
-    ) -> Any:
-        """Execute a query and return a single value.
-
-        Args:
-            query: SQL query with ? placeholders.
-            params: Query parameters.
-
-        Returns:
-            The first column of the first row, or None.
-        """
-        async with self._conn.execute(query, params) as cursor:
-            row = await cursor.fetchone()
-            return row[0] if row else None
 
     @property
     def conn(self) -> aiosqlite.Connection:
