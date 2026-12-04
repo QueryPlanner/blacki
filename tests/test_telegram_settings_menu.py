@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 import aiosqlite
 import pytest
 
-from blacki.models.catalog import supported_model_ids
 from blacki.models.inference import (
     INFERENCE_PROFILE_PREFERENCE_KEY,
     LEGACY_MODEL_PREFERENCE_KEY,
@@ -18,6 +17,7 @@ from blacki.models.inference import (
     ReasoningEffort,
     update_inference_profile,
 )
+from blacki.models.openai_responses import OpenAIResponsesLlm
 from blacki.telegram.api import TelegramApiClient
 from blacki.telegram.settings_menu import SettingsMenu
 from blacki.telegram.types import (
@@ -44,7 +44,12 @@ def load_profile() -> AsyncMock:
 
 @pytest.fixture
 def menu(mock_api: MagicMock, load_profile: AsyncMock) -> SettingsMenu:
-    return SettingsMenu(api_provider=lambda: mock_api, load_profile=load_profile)
+    model = OpenAIResponsesLlm("gpt-6-luna", api_key="test-key")
+    return SettingsMenu(
+        api_provider=lambda: mock_api,
+        load_profile=load_profile,
+        openai_model=lambda: model,
+    )
 
 
 @pytest.mark.asyncio
@@ -311,7 +316,11 @@ async def test_reasoning_callback_migrates_legacy_model(
     async def load_profile(chat_id: int | str) -> InferenceProfile:
         return await load_inference_profile(storage, str(chat_id))
 
-    menu = SettingsMenu(api_provider=lambda: mock_api, load_profile=load_profile)
+    menu = SettingsMenu(
+        api_provider=lambda: mock_api,
+        load_profile=load_profile,
+        openai_model=lambda: None,
+    )
 
     try:
         with (
@@ -348,7 +357,11 @@ async def test_stale_reasoning_callback_preserves_new_model(
     async def load_profile(chat_id: int | str) -> InferenceProfile:
         return await load_inference_profile(storage, str(chat_id))
 
-    menu = SettingsMenu(api_provider=lambda: mock_api, load_profile=load_profile)
+    menu = SettingsMenu(
+        api_provider=lambda: mock_api,
+        load_profile=load_profile,
+        openai_model=lambda: None,
+    )
 
     async def select_new_model_during_capability_lookup(
         model_id: str,
@@ -378,6 +391,7 @@ async def test_stale_reasoning_callback_preserves_new_model(
         assert await storage.get("123", INFERENCE_PROFILE_PREFERENCE_KEY) == {
             "model": "new-model",
             "reasoning": None,
+            "verified_openai_model": None,
         }
         assert (
             "Could not save settings"
@@ -878,32 +892,11 @@ async def test_set_model_saves_plain_catalog_id(
         await menu.set_model(chat_id=123, message_thread_id=7, model_id=model_id)
 
     update.assert_awaited_once_with(
-        mock_storage, "123", {"model": saved_id, "reasoning": None}
+        mock_storage, "123", {"model": saved_id, "reasoning": None}, base_profile=None
     )
     kwargs = mock_api.send_message.await_args.kwargs
     assert kwargs["text"].startswith(f"Model saved for the next turn: {display_name}\n")
     assert kwargs["message_thread_id"] == 7
-
-
-@pytest.mark.asyncio
-async def test_set_model_lists_supported_ids_for_unknown_model(
-    menu: SettingsMenu, mock_api: MagicMock, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-
-    with patch(
-        "blacki.telegram.settings_menu.update_inference_profile", new=AsyncMock()
-    ) as update:
-        await menu.set_model(
-            chat_id=123, message_thread_id=None, model_id="some/other-model"
-        )
-
-    update.assert_not_awaited()
-    text = mock_api.send_message.await_args.kwargs["text"]
-    assert "Unknown model: some/other-model" in text
-    for model_id in supported_model_ids():
-        assert model_id in text
-    assert "Use /model <model-id> or /model default." in text
 
 
 @pytest.mark.asyncio
@@ -945,7 +938,7 @@ async def test_set_model_default_clears_selection_without_api_key(
         await menu.set_model(chat_id=123, message_thread_id=None, model_id="default")
 
     update.assert_awaited_once_with(
-        mock_storage, "123", {"model": None, "reasoning": None}
+        mock_storage, "123", {"model": None, "reasoning": None}, base_profile=None
     )
 
 

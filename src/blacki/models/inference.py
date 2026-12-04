@@ -89,6 +89,12 @@ class InferenceProfile(BaseModel):
 
     model: str | None = None
     reasoning: ReasoningConfig | None = None
+    verified_openai_model: str | None = None
+
+    @property
+    def has_verified_openai_model(self) -> bool:
+        """Return whether this exact selection passed the OpenAI check."""
+        return self.model is not None and self.model == self.verified_openai_model
 
 
 _ACTIVE_PROFILE: ContextVar[InferenceProfile | None] = ContextVar(
@@ -226,7 +232,7 @@ async def load_inference_profile(
 def _merge_environment_reasoning(profile: InferenceProfile) -> InferenceProfile:
     """Apply the process fallback only when the chat has no explicit effort."""
 
-    if profile.reasoning is not None:
+    if profile.reasoning is not None or profile.has_verified_openai_model:
         return profile
     fallback = inference_profile_from_environment()
     if fallback.reasoning is None:
@@ -248,12 +254,14 @@ async def update_inference_profile(
     preferences without overwriting a newer concurrent model selection.
     """
 
-    unknown_fields = set(updates) - {"model", "reasoning"}
+    unknown_fields = set(updates) - InferenceProfile.model_fields.keys()
     if unknown_fields:
         fields = ", ".join(sorted(unknown_fields))
         raise ValueError(f"Unsupported inference profile fields: {fields}")
 
     normalized_updates = dict(updates)
+    if "model" in normalized_updates:
+        normalized_updates.setdefault("verified_openai_model", None)
     if "reasoning" in normalized_updates:
         raw_reasoning = normalized_updates["reasoning"]
         if raw_reasoning is None:

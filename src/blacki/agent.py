@@ -73,8 +73,8 @@ class TelegramModelOverridePlugin(BasePlugin):
     """Apply each Telegram chat's model and reasoning choice to every model call.
 
     ``root_is_openai`` says whether the root agent uses the OpenAI adapter. Only
-    then can a saved catalog model be used. Any other saved selection falls back
-    to the root model, so a stale selection cannot fail a turn.
+    then can a catalog model or a verified OpenAI model be used. Other saved
+    selections fall back to the root model.
     """
 
     def __init__(
@@ -95,26 +95,29 @@ class TelegramModelOverridePlugin(BasePlugin):
 
         profile = self._select_model(profile)
         effective_model = profile.model or llm_request.model or ""
-        entry = get_model(effective_model) if self._root_is_openai else None
-        if entry is None:
-            profile = _native_profile(profile, effective_model)
+        if self._root_is_openai:
+            entry = get_model(effective_model)
+            if entry is None:
+                profile = profile.model_copy(update={"reasoning": None})
+            else:
+                profile = _catalog_profile(profile, entry)
+            _label_openai_session(callback_context, llm_request)
         else:
-            profile = _catalog_profile(profile, entry)
+            profile = _native_profile(profile, effective_model)
+            _remove_openai_data(llm_request)
 
         apply_inference_profile(llm_request, profile)
-        if entry is None:
-            _remove_openai_data(llm_request)
-        else:
-            _label_openai_session(callback_context, llm_request)
 
     def _select_model(self, profile: InferenceProfile) -> InferenceProfile:
-        """Use a saved model only when it is a catalog model and root is OpenAI."""
+        """Use catalog and verified selections with the OpenAI adapter."""
         requested = profile.model
         if requested is None:
             return profile
         if requested.strip().lower() in _DEFAULT_SELECTIONS:
             return profile.model_copy(update={"model": None})
         entry = get_model(requested) if self._root_is_openai else None
+        if self._root_is_openai and profile.has_verified_openai_model:
+            return profile
         if entry is None:
             logger.warning(
                 "Ignoring saved model selection that the root model cannot serve; "

@@ -163,9 +163,14 @@ def build_responses_request(
 
     model_id = normalize_model_id(model)
     http = _http_options(config.http_options)
-    reasoning = _reasoning_settings(http.reasoning)
+    reasoning = (
+        _reasoning_settings(http.reasoning)
+        if http.reasoning is not None or get_model(model_id) is not None
+        else None
+    )
     tools = _tool_declarations(config.tools)
-    temperature, top_p = _sampling_params(config, model_id, reasoning.get("effort"))
+    effort = reasoning.get("effort") if reasoning is not None else None
+    temperature, top_p = _sampling_params(config, model_id, effort)
     _warn_ignored_generation(config)
 
     return ResponsesRequest(

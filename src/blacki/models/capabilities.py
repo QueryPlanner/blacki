@@ -42,8 +42,8 @@ class ModelCapabilities:
 class CatalogCapabilitiesResolver:
     """Resolve reasoning efforts from the static OpenAI model catalog.
 
-    The catalog is the source of truth for supported OpenAI models, so this
-    resolver makes no network calls and holds no state.
+    Off-catalog models use provider defaults. This resolver makes no network
+    calls and holds no state.
     """
 
     async def resolve(self, model_id: str) -> ModelCapabilities | None:

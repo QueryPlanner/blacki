@@ -1,26 +1,34 @@
 """Inline-keyboard settings UI for choosing model and reasoning effort."""
 
+from __future__ import annotations
+
 import contextlib
 import logging
 import os
+import re
 from collections.abc import Awaitable, Callable, Sequence
+from typing import TYPE_CHECKING
 
 from blacki.models.capabilities import (
     CatalogCapabilitiesResolver,
     ModelCapabilities,
 )
-from blacki.models.catalog import get_model, normalize_model_id, supported_model_ids
+from blacki.models.catalog import get_model, normalize_model_id
 from blacki.models.inference import (
     InferenceProfile,
     ReasoningConfig,
     ReasoningEffort,
     update_inference_profile,
 )
-from blacki.utils.preferences import get_preferences_storage
+from blacki.utils.exceptions import ProviderError
+from blacki.utils.preferences import PreferenceConflictError, get_preferences_storage
 
 from .api import TelegramApiClient
 from .formatting import format_for_telegram
 from .types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, ParseMode
+
+if TYPE_CHECKING:
+    from blacki.models.openai_responses import OpenAIResponsesLlm
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +36,7 @@ _MODEL_USAGE = "Use /model <model-id> or /model default."
 _OPENAI_NOT_CONFIGURED = (
     "OpenAI is not configured. Set OPENAI_API_KEY before selecting an OpenAI model."
 )
+_OPENAI_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}")
 
 _SETTINGS_MODEL_PREFIX = "s:m:"
 _SETTINGS_REASONING_PREFIX = "s:r:"
@@ -49,12 +58,6 @@ _REASONING_LABELS = {
 ProfileLoader = Callable[[int | str], Awaitable[InferenceProfile]]
 
 
-def _unknown_model_text(model_id: str) -> str:
-    """Explain an unsupported /model value and list the catalog ids."""
-    supported = ", ".join(supported_model_ids())
-    return f"Unknown model: {model_id}\nSupported models: {supported}\n{_MODEL_USAGE}"
-
-
 class SettingsMenu:
     """Inline-keyboard settings UI for choosing model and reasoning effort.
 
@@ -68,9 +71,11 @@ class SettingsMenu:
         self,
         api_provider: Callable[[], TelegramApiClient],
         load_profile: ProfileLoader,
+        openai_model: Callable[[], OpenAIResponsesLlm | None],
     ) -> None:
         self._api_provider = api_provider
         self._load_profile = load_profile
+        self._openai_model = openai_model
         self._capabilities_resolver: CatalogCapabilitiesResolver | None = None
 
     @property
@@ -130,13 +135,18 @@ class SettingsMenu:
     async def set_model(
         self, chat_id: int, message_thread_id: int | None, model_id: str
     ) -> None:
-        """Save a catalog model id for subsequent turns in this chat."""
-        selected: str | None = None
-        if model_id != "default":
-            entry = get_model(model_id)
-            if entry is None:
+        """Save an OpenAI model for subsequent turns in this chat."""
+        selected = (
+            None if model_id.lower() == "default" else normalize_model_id(model_id)
+        )
+        updates: dict[str, str | None] = {"model": selected, "reasoning": None}
+        base_profile: InferenceProfile | None = None
+        if selected is not None:
+            if not _OPENAI_MODEL_ID.fullmatch(selected):
                 await self._send_model_result(
-                    chat_id, message_thread_id, _unknown_model_text(model_id)
+                    chat_id,
+                    message_thread_id,
+                    f"Enter an OpenAI model ID. {_MODEL_USAGE}",
                 )
                 return
             if not os.getenv("OPENAI_API_KEY", "").strip():
@@ -144,13 +154,44 @@ class SettingsMenu:
                     chat_id, message_thread_id, _OPENAI_NOT_CONFIGURED
                 )
                 return
-            selected = entry.id
+            adapter = self._openai_model()
+            if adapter is None:
+                await self._send_model_result(
+                    chat_id,
+                    message_thread_id,
+                    "This bot uses a different provider. Configure an OpenAI "
+                    "deployment model to select OpenAI models in chat.",
+                )
+                return
+            if get_model(selected) is None:
+                base_profile = await self._load_profile(chat_id)
+                try:
+                    await adapter.verify_chat_model(selected)
+                except ProviderError as exc:
+                    if exc.status in {400, 403, 404, 422}:
+                        text = (
+                            f"OpenAI could not use {selected} for chat. Check the "
+                            "model ID, API access, and Responses API support."
+                        )
+                    else:
+                        text = (
+                            f"Blacki could not verify {selected} with OpenAI. "
+                            "Check the API key or try again."
+                        )
+                    await self._send_model_result(chat_id, message_thread_id, text)
+                    return
+                updates["verified_openai_model"] = selected
 
         try:
             await update_inference_profile(
                 get_preferences_storage(),
                 str(chat_id),
-                {"model": selected, "reasoning": None},
+                updates,
+                base_profile=base_profile,
+            )
+        except PreferenceConflictError:
+            text = (
+                "The chat model changed during the check. Send /model again to retry."
             )
         except Exception:
             logger.exception("Failed to save Telegram model selection")
