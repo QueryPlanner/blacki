@@ -201,7 +201,7 @@ Open the bot in Telegram and send:
 | --- | --- |
 | `/start` | Show the welcome message |
 | `/help` | Show the supported command summary |
-| `/model <model-id>` | Use a supported OpenAI model ID for later turns in this chat |
+| `/model <model-id>` | Select an OpenAI Responses model for later turns in this chat |
 | `/model default` | Restore the configured deployment model |
 | `/model` or `/models` | Show the active model, command usage, and thinking settings |
 | `/thinking` | Open the supported reasoning-effort choices for the active model |
@@ -218,19 +218,17 @@ If Kokoro speech is configured, ask the bot to “send that as audio” and conf
 Telegram receives an MP3 in its native audio player. Kokoro failures return a
 text error and do not create a local audio file.
 
-Send `/model <model-id>` with one of the supported OpenAI IDs: `gpt-6-luna`,
-`gpt-6.1-terra`, `gpt-6.1-sol`, or `gpt-6-astra`. The legacy form
-`/model openrouter/openai/<model-id>` is also accepted and saved as `<model-id>`.
-Any other ID is rejected, and the reply lists the supported IDs. `/model` and
-`/models` show the active model, command usage, and the thinking and reset
-controls.
+Send `/model <model-id>` to select a model. For example, send
+`/model gpt-6.2-astra` if your OpenAI API key has access to it. The deployment
+must use an OpenAI model and have `OPENAI_API_KEY` configured. The legacy form
+`/model openrouter/openai/<model-id>` also works. `/model` and `/models` show
+the active model, command usage, and thinking and reset controls.
 
-The list is fixed in Blacki's model catalog. Blacki does not query OpenAI for
-available models, so adding a model requires a Blacki update. Selecting an OpenAI
-model requires `OPENAI_API_KEY` on the Blacki host. Without it, the reply says
-OpenAI is not configured. A chat that saved a legacy OpenAI selection keeps that
-model when its ID is in the catalog. Any other saved selection uses the
-deployment default.
+For an ID outside the built-in catalog, Blacki sends a short Responses API
+request with fixed text and one function declaration. The check sends no chat
+history and may incur a small token charge. Blacki saves the ID only if OpenAI
+accepts the check. These models use OpenAI's default thinking settings, and
+the usage ledger records tokens without a cost estimate when prices are unknown.
 
 `/model default` clears the chat override. The default remains `ROOT_AGENT_MODEL`,
 which the deployment workflow takes from the GitHub Actions secret of the same
@@ -239,7 +237,7 @@ Neither command writes a new deployment default.
 
 Blacki stores one profile for the Telegram chat, shared across its topics.
 After selecting a model, choose a thinking effort supported by that model.
-The thinking option `Default` uses
+For catalog models, the thinking option `Default` uses
 `ROOT_AGENT_REASONING_EFFORT` when configured and otherwise leaves the
 provider's reasoning setting unchanged. `Off` is shown only when the model
 advertises that it can disable reasoning. Changes apply to the next turn and

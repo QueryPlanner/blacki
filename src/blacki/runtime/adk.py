@@ -20,6 +20,7 @@ from google.genai import types
 from ..models.catalog import get_model
 from ..models.inference import InferenceProfile, inference_profile_context
 from ..models.openai_items import is_commentary
+from ..models.openai_responses import OpenAIResponsesLlm
 from ..utils.config import ServerEnv
 from ..wiki import wiki_configured
 from ..wiki.tools import wiki_origin
@@ -329,6 +330,12 @@ class AdkRuntime:
             session_service=self.session_service,
             auto_create_session=False,
         )
+
+    @property
+    def openai_model(self) -> OpenAIResponsesLlm | None:
+        """Return the Responses adapter backing this runtime, when configured."""
+        model = getattr(self.app.root_agent, "model", None)
+        return model if isinstance(model, OpenAIResponsesLlm) else None
 
     def _turn_config(self) -> RunConfig:
         return RunConfig(

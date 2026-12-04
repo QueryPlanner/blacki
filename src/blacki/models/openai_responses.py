@@ -23,6 +23,7 @@ import openai
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
+from google.genai.types import FinishReason
 from openai import AsyncOpenAI
 from pydantic import PrivateAttr
 
@@ -176,6 +177,34 @@ class OpenAIResponsesLlm(BaseLlm):
                 yield response
         finally:
             await client.close()
+
+    async def verify_chat_model(self, model_id: str) -> None:
+        """Check basic text and tool support using a stateless Responses call."""
+        request = ResponsesRequest(
+            model=model_id,
+            input=[{"role": "user", "content": "Reply OK."}],
+            tools=[
+                {
+                    "type": "function",
+                    "name": "check_model",
+                    "parameters": {"type": "object", "properties": {}},
+                    "strict": False,
+                }
+            ],
+            tool_choice="auto",
+            max_output_tokens=16,
+        )
+        async with self._create_client(timeout_seconds=10.0, max_retries=0) as client:
+            with _provider_errors():
+                payload = await client.responses.create(
+                    **request.create_kwargs(stream=False)
+                )
+                response = response_to_llm_response(
+                    payload.model_dump(exclude_none=True, mode="json"), model=model_id
+                )
+        await self._after_final_response(response, model=model_id)
+        if response.finish_reason not in {FinishReason.STOP, FinishReason.MAX_TOKENS}:
+            raise ProviderError()
 
     async def _stream(
         self,

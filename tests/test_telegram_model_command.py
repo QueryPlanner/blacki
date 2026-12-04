@@ -16,7 +16,6 @@ from google.adk.sessions import InMemorySessionService
 from openai import AsyncOpenAI
 
 from blacki.agent import TelegramModelOverridePlugin
-from blacki.models.catalog import supported_model_ids
 from blacki.models.inference import (
     INFERENCE_PROFILE_PREFERENCE_KEY,
     LEGACY_MODEL_PREFERENCE_KEY,
@@ -31,6 +30,8 @@ from blacki.telegram.types import CallbackQuery, Chat, Message, Update, User
 from blacki.utils.preferences import SqlitePreferencesStorage
 
 DEPLOYMENT_MODEL = "gpt-6.1-terra"
+NEW_MODEL = "gpt-6.2-astra"
+FINE_TUNED_MODEL = "ft:gpt-4.1-mini:example::Cb7Wx9PD"
 API_KEY = "test-key"
 
 
@@ -73,17 +74,61 @@ def _plain(text: str) -> str:
 
 
 @pytest.fixture
+def probe_gate() -> tuple[asyncio.Event, asyncio.Event]:
+    started, release = asyncio.Event(), asyncio.Event()
+    release.set()
+    return started, release
+
+
+@pytest.fixture
 async def command_harness(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe_gate: tuple[asyncio.Event, asyncio.Event],
 ) -> AsyncIterator[tuple[TelegramBot, SqlitePreferencesStorage, list[dict]]]:
     monkeypatch.setenv("OPENAI_API_KEY", API_KEY)
     monkeypatch.setenv("ROOT_AGENT_MODEL", DEPLOYMENT_MODEL)
     monkeypatch.delenv("ROOT_AGENT_REASONING_EFFORT", raising=False)
     records: list[dict] = []
 
-    def handle(request: httpx.Request) -> httpx.Response:
+    async def handle(request: httpx.Request) -> httpx.Response:
         records.append(json.loads(request.content))
-        return httpx.Response(200, json=_reply(records[-1]["model"]))
+        body = records[-1]
+        model = body["model"]
+        if body.get("max_output_tokens") == 16:
+            started, release = probe_gate
+            started.set()
+            await release.wait()
+        if model == "missing-model":
+            return httpx.Response(
+                404, json={"error": {"code": "model_not_found", "message": "secret"}}
+            )
+        if model == "text-embedding-3-small":
+            return httpx.Response(400, json={"error": {"message": "secret"}})
+        if model == "unreachable-model":
+            raise httpx.ConnectError("secret", request=request)
+        if model == "failed-model":
+            return httpx.Response(
+                200,
+                json={
+                    **_reply(model),
+                    "status": "failed",
+                    "error": {"code": "server_error", "message": "secret"},
+                },
+            )
+        if model == "queued-model":
+            return httpx.Response(200, json={**_reply(model), "status": "queued"})
+        if model == NEW_MODEL and body.get("max_output_tokens") == 16:
+            return httpx.Response(
+                200,
+                json={
+                    **_reply(model),
+                    "status": "incomplete",
+                    "output": [],
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                },
+            )
+        return httpx.Response(200, json=_reply(model))
 
     def client_factory(timeout: float, max_retries: int) -> AsyncOpenAI:
         return AsyncOpenAI(
@@ -95,7 +140,10 @@ async def command_harness(
         )
 
     model = OpenAIResponsesLlm(
-        DEPLOYMENT_MODEL, api_key=API_KEY, client_factory=client_factory
+        DEPLOYMENT_MODEL,
+        api_key=API_KEY,
+        client_factory=client_factory,
+        ledger_path=tmp_path / "usage.db",
     )
     runtime = AdkRuntime(
         InMemorySessionService(),
@@ -126,7 +174,9 @@ async def command_harness(
         await storage.close()
 
 
-async def send(bot: TelegramBot, text: str, *, chat_id: int = 123) -> None:
+async def send(
+    bot: TelegramBot, text: str, *, chat_id: int = 123, thread: int = 7
+) -> None:
     await bot._handle_update(
         Update(
             update_id=1,
@@ -134,7 +184,7 @@ async def send(bot: TelegramBot, text: str, *, chat_id: int = 123) -> None:
                 message_id=42,
                 date="2026-10-23T00:00:00Z",
                 chat=Chat(id=chat_id, type="private"),
-                message_thread_id=7,
+                message_thread_id=thread,
                 text=text,
             ),
         )
@@ -147,10 +197,12 @@ async def send(bot: TelegramBot, text: str, *, chat_id: int = 123) -> None:
         ("/model gpt-6-luna", "gpt-6-luna"),
         ("/model openrouter/openai/gpt-6-luna", "gpt-6-luna"),
         ("/model@blacki_bot\t  GPT-6.1-Sol  ", "gpt-6.1-sol"),
+        (f"/model {NEW_MODEL}", NEW_MODEL),
+        (f"/model {FINE_TUNED_MODEL}", FINE_TUNED_MODEL),
     ],
 )
 async def test_selection_reaches_provider_with_existing_history(
-    command_harness, command: str, api_model: str
+    command_harness, command: str, api_model: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bot, storage, records = command_harness
     await send(bot, "Remember the word apricot")
@@ -164,12 +216,32 @@ async def test_selection_reaches_provider_with_existing_history(
     )
 
     await send(bot, command)
+    checked_model = api_model in {NEW_MODEL, FINE_TUNED_MODEL}
+    if checked_model:
+        monkeypatch.setenv("ROOT_AGENT_REASONING_EFFORT", "high")
     saved = await load_inference_profile(storage, "123")
     assert saved.model == api_model
     assert saved.reasoning is None
     assert (await load_inference_profile(storage, "456")).model is None
     assert "next turn" in bot.api.send_message.await_args.kwargs["text"]
     assert bot.api.send_message.await_args.kwargs["message_thread_id"] == 7
+
+    if checked_model:
+        probe = records.pop()
+        assert probe["model"] == api_model
+        assert probe["store"] is False
+        assert probe["max_output_tokens"] == 16
+        assert probe["tools"][0]["type"] == "function"
+        assert "apricot" not in str(probe["input"])
+        assert "reasoning" not in probe
+        await send(bot, "/thinking")
+        thinking = bot.api.send_message.await_args.kwargs
+        assert "Only the provider default is available" in thinking["text"]
+        assert [
+            button.callback_data
+            for row in thinking["reply_markup"].inline_keyboard
+            for button in row
+        ] == ["s:r:inherit", "s:b"]
 
     await send(bot, "What word did I ask you to remember?")
 
@@ -182,6 +254,8 @@ async def test_selection_reaches_provider_with_existing_history(
         for item in records[-1]["input"]
     )
     assert (await bot.runtime.get_or_create_session(locator=locator)).id == original.id
+    if checked_model:
+        assert "reasoning" not in records[-1]
 
 
 @pytest.mark.parametrize("command", ["/model", "/models", "/model  "])
@@ -205,7 +279,6 @@ async def test_panel_has_usage_and_no_preset_models(
 @pytest.mark.parametrize(
     "model_id",
     [
-        "model-name",
         "acme/",
         "/model",
         "acme/model extra",
@@ -219,7 +292,7 @@ async def test_panel_has_usage_and_no_preset_models(
         "openrouter/anthropic/claude-x",
     ],
 )
-async def test_invalid_model_lists_supported_ids_and_saves_nothing(
+async def test_invalid_model_id_skips_openai_and_saves_nothing(
     command_harness, model_id
 ) -> None:
     bot, storage, records = command_harness
@@ -227,24 +300,94 @@ async def test_invalid_model_lists_supported_ids_and_saves_nothing(
     assert await storage.get("123", INFERENCE_PROFILE_PREFERENCE_KEY) is None
     text = bot.api.send_message.await_args.kwargs["text"]
     assert "Use /model <model-id> or /model default." in text
-    for supported in supported_model_ids():
-        assert supported in text
+    assert "Enter an OpenAI model ID" in text
     assert records == []
 
 
+@pytest.mark.parametrize(
+    ("model_id", "reply"),
+    [
+        ("missing-model", "could not use"),
+        ("text-embedding-3-small", "could not use"),
+        ("unreachable-model", "could not verify"),
+        ("failed-model", "could not verify"),
+        ("queued-model", "could not verify"),
+    ],
+)
+async def test_failed_model_check_preserves_previous_selection(
+    command_harness, model_id: str, reply: str
+) -> None:
+    bot, storage, records = command_harness
+    await send(bot, "/model gpt-6-luna")
+    before = await storage.get("123", INFERENCE_PROFILE_PREFERENCE_KEY)
+
+    await send(bot, f"/model {model_id}")
+
+    assert [request["model"] for request in records] == [model_id]
+    assert await storage.get("123", INFERENCE_PROFILE_PREFERENCE_KEY) == before
+    text = bot.api.send_message.await_args.kwargs["text"]
+    assert reply in text
+    assert "secret" not in text
+
+
+async def test_slow_verification_preserves_a_model_saved_in_another_topic(
+    command_harness, probe_gate: tuple[asyncio.Event, asyncio.Event]
+) -> None:
+    bot, storage, records = command_harness
+    started, release = probe_gate
+    release.clear()
+    pending = asyncio.create_task(send(bot, f"/model {NEW_MODEL}"))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await send(bot, "/model gpt-6-luna", thread=8)
+    finally:
+        release.set()
+        await asyncio.wait_for(pending, timeout=5)
+
+    assert [request["model"] for request in records] == [NEW_MODEL]
+    assert (await load_inference_profile(storage, "123")).model == "gpt-6-luna"
+    assert (
+        "model changed during the check"
+        in bot.api.send_message.await_args.kwargs["text"]
+    )
+
+
+async def test_gemini_deployment_rejects_openai_selection(command_harness) -> None:
+    bot, storage, records = command_harness
+    bot.runtime = AdkRuntime(
+        InMemorySessionService(),
+        agent_app=App(
+            name="native_model_command_test",
+            root_agent=LlmAgent(name="root_agent", model="gemini-2.5-flash"),
+        ),
+    )
+
+    await send(bot, f"/model {NEW_MODEL}")
+
+    assert (
+        "Configure an OpenAI deployment model"
+        in bot.api.send_message.await_args.kwargs["text"]
+    )
+    assert (await load_inference_profile(storage, "123")).model is None
+    assert records == []
+
+
+@pytest.mark.parametrize("model_id", ["gpt-6-astra", NEW_MODEL])
 async def test_default_uses_deployment_model_and_suppresses_legacy_override(
-    command_harness, monkeypatch: pytest.MonkeyPatch
+    command_harness, monkeypatch: pytest.MonkeyPatch, model_id: str
 ) -> None:
     bot, storage, records = command_harness
     await storage.set(
         "123", LEGACY_MODEL_PREFERENCE_KEY, "openrouter/openai/gpt-6-luna"
     )
-    await send(bot, "/model gpt-6-astra")
+    await send(bot, f"/model {model_id}")
+    assert (await load_inference_profile(storage, "123")).model == model_id
     monkeypatch.setenv("ROOT_AGENT_REASONING_EFFORT", "low")
     await send(bot, "/model default")
     assert await storage.get("123", INFERENCE_PROFILE_PREFERENCE_KEY) == {
         "model": None,
         "reasoning": None,
+        "verified_openai_model": None,
     }
     profile = await load_inference_profile(storage, "123")
     assert profile.model is None

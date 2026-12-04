@@ -1,4 +1,4 @@
-"""Static catalog of the OpenAI models Blacki can select.
+"""Reasoning controls and prices for OpenAI models Blacki knows about.
 
 Each entry records the reasoning efforts the Responses API accepts for the
 model, the effort used when none is chosen, whether sampling parameters are
@@ -97,15 +97,16 @@ _ENTRIES_BY_ID: Final[dict[str, ModelEntry]] = {entry.id: entry for entry in CAT
 
 
 def normalize_model_id(value: str) -> str:
-    """Return the catalog spelling of a model reference.
+    """Strip the legacy prefix and normalize case for catalog IDs.
 
-    Strips surrounding whitespace, lowercases, and removes one leading
-    ``openrouter/openai/`` prefix. The result is not checked against the
-    catalog; use ``get_model`` for that.
+    Keep the spelling of other IDs, including case-sensitive fine-tuned IDs.
     """
 
-    normalized = value.strip().lower()
-    return normalized.removeprefix(_OPENROUTER_OPENAI_PREFIX)
+    model_id = value.strip()
+    if model_id.lower().startswith(_OPENROUTER_OPENAI_PREFIX):
+        model_id = model_id[len(_OPENROUTER_OPENAI_PREFIX) :]
+    canonical = model_id.lower()
+    return canonical if canonical in _ENTRIES_BY_ID else model_id
 
 
 def get_model(model_id: str) -> ModelEntry | None:

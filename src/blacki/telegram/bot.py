@@ -261,6 +261,7 @@ class TelegramBot:
         self._settings_menu = SettingsMenu(
             api_provider=lambda: self.api,
             load_profile=self._load_chat_profile,
+            openai_model=lambda: self.runtime.openai_model,
         )
 
     @property

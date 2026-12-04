@@ -345,6 +345,7 @@ async def test_update_profile_validates_and_serializes_reasoning() -> None:
     assert storage.values[("123", "telegram_inference_profile")] == {
         "model": "selected-model",
         "reasoning": {"effort": "max"},
+        "verified_openai_model": None,
     }
 
     with pytest.raises(ValueError, match="Unsupported inference profile fields"):
@@ -368,6 +369,7 @@ async def test_update_profile_accepts_model_only_update() -> None:
     assert profile == InferenceProfile(model="selected-model")
     assert storage.values[("123", "telegram_inference_profile")] == {
         "model": "selected-model",
+        "verified_openai_model": None,
     }
 
 
