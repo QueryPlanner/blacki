@@ -1,7 +1,4 @@
-"""Low-level HTTP client for Telegram Bot API using httpx.
-
-Implements direct HTTP calls to the official Telegram Bot API (version 9.5+).
-"""
+"""Low-level HTTP client for Telegram Bot API (version 9.5+) using httpx."""
 
 import logging
 from typing import Any
@@ -31,20 +28,15 @@ class TelegramApiError(Exception):
         self.retry_after = retry_after
 
 
+def _omit_none(params: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in params.items() if value is not None}
+
+
 def _raise_for_error_response(response: httpx.Response) -> None:
-    """Raise TelegramApiError if the HTTP response signals a failure.
-
-    Args:
-        response: The raw HTTP response from a Telegram Bot API call.
-
-    Raises:
-        TelegramApiError: If the response status code indicates an error.
-    """
     if response.status_code < 400:
         return
     try:
-        error_data = response.json()
-        error_msg = error_data.get("description", response.text)
+        error_msg = response.json().get("description", response.text)
     except Exception:
         error_msg = response.text
     raise TelegramApiError(
@@ -66,53 +58,35 @@ def _parse_response(response: httpx.Response) -> Any:
 
 
 class TelegramApiClient:
-    """Direct HTTP client for Telegram Bot API.
+    """Direct HTTP client for Telegram Bot API."""
 
-    This client implements the core Telegram Bot API methods using httpx
-    for HTTP requests. It provides a clean, dependency-free interface to
-    the Telegram Bot API without requiring third-party libraries.
-    """
-
-    def __init__(
-        self,
-        token: str,
-        *,
-        timeout: float = TELEGRAM_API_TIMEOUT,
-    ) -> None:
-        """Initialize the Telegram API client.
-
-        Args:
-            token: The bot token from @BotFather.
-            timeout: HTTP request timeout in seconds.
-        """
+    def __init__(self, token: str, *, timeout: float = TELEGRAM_API_TIMEOUT) -> None:
         self.token = token
         self.timeout = timeout
         self._client: httpx.AsyncClient | None = None
 
     async def __aenter__(self) -> "TelegramApiClient":
-        """Async context manager entry."""
         await self._ensure_client()
         return self
 
     async def __aexit__(self, *args: Any) -> None:
-        """Async context manager exit."""
         await self.close()
 
     async def _ensure_client(self) -> httpx.AsyncClient:
-        """Ensure an HTTP client exists and return it."""
         if self._client is None:
             self._client = httpx.AsyncClient(timeout=self.timeout)
         return self._client
 
     async def close(self) -> None:
-        """Close the HTTP client."""
         if self._client is not None:
             await self._client.aclose()
             self._client = None
 
     def _build_url(self, method: str) -> str:
-        """Build the API URL for a given method."""
         return TELEGRAM_API_BASE.format(token=self.token, method=method)
+
+    def _build_file_url(self, file_path: str) -> str:
+        return f"https://api.telegram.org/file/bot{self.token}/{file_path}"
 
     async def _request(
         self,
@@ -121,48 +95,25 @@ class TelegramApiClient:
         *,
         timeout: float | None = None,
     ) -> Any:
-        """Make an API request and return the result.
-
-        Args:
-            method: The Telegram API method name.
-            params: Optional parameters for the request.
-
-        Returns:
-            The parsed JSON response.
-
-        Raises:
-            TelegramApiError: If the API returns an error.
-            httpx.HTTPError: If the HTTP request fails.
-        """
         client = await self._ensure_client()
-        url = self._build_url(method)
-
-        request_timeout = self.timeout if timeout is None else timeout
-        response = await client.post(url, json=params, timeout=request_timeout)
+        response = await client.post(
+            self._build_url(method),
+            json=params,
+            timeout=self.timeout if timeout is None else timeout,
+        )
         return _parse_response(response) or {}
 
-    def _build_file_url(self, file_path: str) -> str:
-        """Build the API URL for downloading a file."""
-        return f"https://api.telegram.org/file/bot{self.token}/{file_path}"
-
     async def get_file(self, file_id: str) -> dict[str, Any]:
-        """Get file info by file_id.
-
-        Returns:
-            A dictionary representing the File object.
-        """
+        """Get file info by file_id."""
         result = await self._request("getFile", {"file_id": file_id})
         return result if isinstance(result, dict) else {}
 
     async def download_file(self, file_path: str) -> bytes:
-        """Download a file by file_path.
-
-        Returns:
-            The raw bytes of the file.
-        """
+        """Download a file by file_path."""
         client = await self._ensure_client()
-        url = self._build_file_url(file_path)
-        response = await client.get(url, timeout=self.timeout)
+        response = await client.get(
+            self._build_file_url(file_path), timeout=self.timeout
+        )
         response.raise_for_status()
         return response.content
 
@@ -236,14 +187,14 @@ class TelegramApiClient:
         message_thread_id: int | None,
         parse_mode: ParseMode | None,
     ) -> Message:
-        data: dict[str, Any] = {"chat_id": chat_id}
-        if caption:
-            data["caption"] = caption
-        if message_thread_id is not None:
-            data["message_thread_id"] = message_thread_id
-        if parse_mode is not None:
-            data["parse_mode"] = parse_mode.value
-
+        data = _omit_none(
+            {
+                "chat_id": chat_id,
+                "caption": caption or None,
+                "message_thread_id": message_thread_id,
+                "parse_mode": parse_mode.value if parse_mode is not None else None,
+            }
+        )
         client = await self._ensure_client()
         response = await client.post(
             self._build_url(method), data=data, files=files, timeout=self.timeout
@@ -258,39 +209,21 @@ class TelegramApiClient:
         timeout: int = 0,
         allowed_updates: list[str] | None = None,
     ) -> list[Update]:
-        """Receive incoming updates using long polling.
-
-        Args:
-            offset: Identifier of the first update to be returned.
-            limit: Limits the number of updates to be retrieved (1-100).
-            timeout: Timeout in seconds for long polling.
-            allowed_updates: List of update types to receive.
-
-        Returns:
-            A list of Update objects.
-        """
-        params: dict[str, Any] = {}
-        if offset is not None:
-            params["offset"] = offset
-        if limit is not None:
-            params["limit"] = limit
-        if timeout > 0:
-            params["timeout"] = timeout
-        if allowed_updates is not None:
-            params["allowed_updates"] = allowed_updates
-
-        request_timeout = self.timeout
-        if timeout > 0:
-            request_timeout = max(
-                self.timeout,
-                float(timeout) + LONG_POLL_TIMEOUT_BUFFER_SEC,
-            )
-
-        result = await self._request(
-            "getUpdates",
-            params,
-            timeout=request_timeout,
+        """Receive incoming updates using long polling."""
+        params = _omit_none(
+            {
+                "offset": offset,
+                "limit": limit,
+                "timeout": timeout if timeout > 0 else None,
+                "allowed_updates": allowed_updates,
+            }
         )
+        request_timeout = (
+            max(self.timeout, float(timeout) + LONG_POLL_TIMEOUT_BUFFER_SEC)
+            if timeout > 0
+            else self.timeout
+        )
+        result = await self._request("getUpdates", params, timeout=request_timeout)
         return [Update.model_validate(u) for u in result]
 
     async def send_message(
@@ -304,39 +237,23 @@ class TelegramApiClient:
         protect_content: bool = False,
         reply_markup: ReplyMarkup | None = None,
     ) -> Message:
-        """Send a text message to a chat.
-
-        Args:
-            chat_id: Unique identifier for the target chat or username.
-            text: Text of the message to be sent (1-4096 characters).
-            message_thread_id: Unique identifier for the target message thread.
-            parse_mode: Mode for parsing entities in the message text.
-            disable_notification: Send silently without notification.
-            protect_content: Protect the content from forwarding/saving.
-
-        Returns:
-            The sent Message object.
-        """
-        params: dict[str, Any] = {
-            "chat_id": chat_id,
-            "text": text,
-        }
-        if message_thread_id is not None:
-            params["message_thread_id"] = message_thread_id
-        if parse_mode is not None:
-            params["parse_mode"] = parse_mode.value
-        if disable_notification:
-            params["disable_notification"] = True
-        if protect_content:
-            params["protect_content"] = True
-        if reply_markup is not None:
-            # Pydantic's model_dump allows json-serialization later
-            params["reply_markup"] = reply_markup.model_dump(
-                exclude_none=True, by_alias=True
-            )
-
-        result = await self._request("sendMessage", params)
-        return Message.model_validate(result)
+        """Send a text message to a chat."""
+        params = _omit_none(
+            {
+                "chat_id": chat_id,
+                "text": text,
+                "message_thread_id": message_thread_id,
+                "parse_mode": parse_mode.value if parse_mode is not None else None,
+                "disable_notification": True if disable_notification else None,
+                "protect_content": True if protect_content else None,
+                "reply_markup": (
+                    reply_markup.model_dump(exclude_none=True, by_alias=True)
+                    if reply_markup is not None
+                    else None
+                ),
+            }
+        )
+        return Message.model_validate(await self._request("sendMessage", params))
 
     async def edit_message_text(
         self,
@@ -347,52 +264,27 @@ class TelegramApiClient:
         parse_mode: ParseMode | None = None,
         reply_markup: ReplyMarkup | None = None,
     ) -> Message:
-        """Edit text of a previously sent message.
+        """Edit text of a previously sent message."""
+        params = _omit_none(
+            {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": text,
+                "parse_mode": parse_mode.value if parse_mode is not None else None,
+                "reply_markup": (
+                    reply_markup.model_dump(exclude_none=True, by_alias=True)
+                    if reply_markup is not None
+                    else None
+                ),
+            }
+        )
+        return Message.model_validate(await self._request("editMessageText", params))
 
-        Args:
-            chat_id: Unique identifier for the target chat or username.
-            message_id: Identifier of the message to edit.
-            text: New text of the message (1-4096 characters).
-            parse_mode: Mode for parsing entities in the message text.
-            reply_markup: A JSON-serialized object for an inline keyboard.
-
-        Returns:
-            The edited Message object.
-        """
-        params: dict[str, Any] = {
-            "chat_id": chat_id,
-            "message_id": message_id,
-            "text": text,
-        }
-        if parse_mode is not None:
-            params["parse_mode"] = parse_mode.value
-        if reply_markup is not None:
-            params["reply_markup"] = reply_markup.model_dump(
-                exclude_none=True, by_alias=True
-            )
-
-        result = await self._request("editMessageText", params)
-        return Message.model_validate(result)
-
-    async def delete_message(
-        self,
-        chat_id: int | str,
-        message_id: int,
-    ) -> bool:
-        """Delete a message.
-
-        Args:
-            chat_id: Unique identifier for the target chat or username.
-            message_id: Identifier of the message to delete.
-
-        Returns:
-            True if the message was deleted successfully.
-        """
-        params: dict[str, Any] = {
-            "chat_id": chat_id,
-            "message_id": message_id,
-        }
-        await self._request("deleteMessage", params)
+    async def delete_message(self, chat_id: int | str, message_id: int) -> bool:
+        """Delete a message."""
+        await self._request(
+            "deleteMessage", {"chat_id": chat_id, "message_id": message_id}
+        )
         return True
 
     async def answer_callback_query(
@@ -404,30 +296,16 @@ class TelegramApiClient:
         url: str | None = None,
         cache_time: int | None = None,
     ) -> bool:
-        """Send answers to callback queries sent from inline keyboards.
-
-        Args:
-            callback_query_id: Unique identifier for the query to be answered.
-            text: Text of the notification.
-            show_alert: If true, an alert will be shown by the client instead.
-            url: URL that will be opened by the user's client.
-            cache_time: The maximum cache time in seconds for the result.
-
-        Returns:
-            True if the callback query was answered successfully.
-        """
-        params: dict[str, Any] = {
-            "callback_query_id": callback_query_id,
-        }
-        if text is not None:
-            params["text"] = text
-        if show_alert:
-            params["show_alert"] = True
-        if url is not None:
-            params["url"] = url
-        if cache_time is not None:
-            params["cache_time"] = cache_time
-
+        """Send answers to callback queries sent from inline keyboards."""
+        params = _omit_none(
+            {
+                "callback_query_id": callback_query_id,
+                "text": text,
+                "show_alert": True if show_alert else None,
+                "url": url,
+                "cache_time": cache_time,
+            }
+        )
         await self._request("answerCallbackQuery", params)
         return True
 
@@ -438,34 +316,25 @@ class TelegramApiClient:
         *,
         message_thread_id: int | None = None,
     ) -> bool:
-        """Send a chat action (e.g., typing).
-
-        Args:
-            chat_id: Unique identifier for the target chat or username.
-            action: Type of action (typing, upload_photo, record_video, etc.).
-            message_thread_id: Unique identifier for the target message thread.
-
-        Returns:
-            True if the action was sent successfully.
-        """
-        params: dict[str, Any] = {
-            "chat_id": chat_id,
-            "action": action,
-        }
-        if message_thread_id is not None:
-            params["message_thread_id"] = message_thread_id
-
+        """Send a chat action (e.g., typing)."""
+        params = _omit_none(
+            {
+                "chat_id": chat_id,
+                "action": action,
+                "message_thread_id": message_thread_id,
+            }
+        )
         await self._request("sendChatAction", params)
         return True
 
     async def set_chat_menu_button(
         self, *, menu_button: dict[str, Any], chat_id: int | None = None
     ) -> bool:
-        """Set the bot's menu button, e.g. a web_app button that opens the Mini App."""
-        params: dict[str, Any] = {"menu_button": menu_button}
-        if chat_id is not None:
-            params["chat_id"] = chat_id
-        await self._request("setChatMenuButton", params)
+        """Set the bot's menu button."""
+        await self._request(
+            "setChatMenuButton",
+            _omit_none({"menu_button": menu_button, "chat_id": chat_id}),
+        )
         return True
 
     async def set_my_commands(
@@ -475,23 +344,13 @@ class TelegramApiClient:
         scope: dict[str, Any] | None = None,
         language_code: str | None = None,
     ) -> bool:
-        """Set the bot's command menu.
-
-        Args:
-            commands: List of bot commands to set (1-100 commands).
-            scope: Scope to which the commands apply.
-            language_code: Language code for the commands.
-
-        Returns:
-            True if the commands were set successfully.
-        """
-        params: dict[str, Any] = {
-            "commands": [c.model_dump() for c in commands],
-        }
-        if scope is not None:
-            params["scope"] = scope
-        if language_code is not None:
-            params["language_code"] = language_code
-
+        """Set the bot's command menu."""
+        params = _omit_none(
+            {
+                "commands": [c.model_dump() for c in commands],
+                "scope": scope,
+                "language_code": language_code,
+            }
+        )
         await self._request("setMyCommands", params)
         return True

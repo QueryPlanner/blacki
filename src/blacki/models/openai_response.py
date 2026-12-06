@@ -173,13 +173,13 @@ def _reasoning_text(item: Mapping[str, Any]) -> str:
     summary = item.get("summary")
     if not isinstance(summary, list):
         return ""
-    texts: list[str] = []
-    for entry in summary:
-        if isinstance(entry, Mapping) and entry.get("type") == "summary_text":
-            text = entry.get("text")
-            if isinstance(text, str):
-                texts.append(text)
-    return "".join(texts)
+    return "".join(
+        text
+        for entry in summary
+        if isinstance(entry, Mapping)
+        and entry.get("type") == "summary_text"
+        and isinstance((text := entry.get("text")), str)
+    )
 
 
 def _message_text(content: object) -> str:
@@ -187,13 +187,12 @@ def _message_text(content: object) -> str:
         return ""
     texts: list[str] = []
     for part in content:
-        if not isinstance(part, Mapping):
-            continue
-        part_type = part.get("type")
-        key = _MESSAGE_TEXT_KEYS.get(part_type) if isinstance(part_type, str) else None
-        value = part.get(key) if key else None
-        if isinstance(value, str):
-            texts.append(value)
+        if isinstance(part, Mapping) and isinstance(
+            (part_type := part.get("type")), str
+        ):
+            key = _MESSAGE_TEXT_KEYS.get(part_type)
+            if key and isinstance((value := part.get(key)), str):
+                texts.append(value)
     return "".join(texts)
 
 
@@ -249,15 +248,11 @@ def _finish_reason(raw: Mapping[str, Any]) -> types.FinishReason | None:
     if status == "completed":
         return types.FinishReason.STOP
     if status == "incomplete":
-        return _incomplete_finish_reason(raw)
-    return types.FinishReason.OTHER
-
-
-def _incomplete_finish_reason(raw: Mapping[str, Any]) -> types.FinishReason:
-    details = raw.get("incomplete_details")
-    reason = details.get("reason") if isinstance(details, Mapping) else None
-    if isinstance(reason, str):
-        return _INCOMPLETE_FINISH_REASONS.get(reason, types.FinishReason.OTHER)
+        details = raw.get("incomplete_details")
+        reason = details.get("reason") if isinstance(details, Mapping) else None
+        if isinstance(reason, str):
+            return _INCOMPLETE_FINISH_REASONS.get(reason, types.FinishReason.OTHER)
+        return types.FinishReason.OTHER
     return types.FinishReason.OTHER
 
 
@@ -270,13 +265,11 @@ def _apply_finish_reason(
     response.finish_reason = finish_reason
     if finish_reason != types.FinishReason.STOP:
         response.error_code = finish_reason
-        response.error_message = _finish_error_message(finish_reason)
-
-
-def _finish_error_message(finish_reason: types.FinishReason) -> str:
-    if finish_reason == types.FinishReason.MAX_TOKENS:
-        return "Maximum tokens reached"
-    return f"Finished with {finish_reason.name}"
+        response.error_message = (
+            "Maximum tokens reached"
+            if finish_reason == types.FinishReason.MAX_TOKENS
+            else f"Finished with {finish_reason.name}"
+        )
 
 
 def _model_version(raw: Mapping[str, Any]) -> str | None:

@@ -10,7 +10,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from email.message import EmailMessage
 from email.policy import SMTP
@@ -28,6 +28,7 @@ from .config import (
     TOKEN_EXPIRY_GRACE_SECONDS,
     GmailConfig,
     canonical_gmail_user_id,
+    is_sha256,
 )
 from .errors import (
     GmailAccessDeniedError,
@@ -64,7 +65,7 @@ MAX_MIME_PARTS = 1_000
 MAX_MIME_ATTACHMENTS = 100
 
 _FORBIDDEN_SYSTEM_LABELS = frozenset(
-    {
+    (
         "ALL",
         "DRAFT",
         "INBOX",
@@ -79,7 +80,7 @@ _FORBIDDEN_SYSTEM_LABELS = frozenset(
         "CATEGORY_PROMOTIONS",
         "CATEGORY_UPDATES",
         "CATEGORY_FORUMS",
-    }
+    )
 )
 _CONTROL_CHARACTER_PATTERN = re.compile(r"[\x00-\x1f\x7f]")
 _TRASH_OR_SPAM_QUERY_PATTERN = re.compile(
@@ -144,11 +145,19 @@ class GmailCredentialManager(_LazyHttpClient):
         async with self._refresh_locks_lock:
             return self._refresh_locks.setdefault(user_id, asyncio.Lock())
 
+    async def _require_scope(
+        self, user_id: str, scopes: Sequence[str] | set[str]
+    ) -> None:
+        if GMAIL_SCOPE not in scopes:
+            await self.storage.mark_reauthorization_required(user_id)
+            raise GmailMissingScopeError(
+                "Gmail authorization is missing the required scope"
+            )
+
     async def get_access_token(self, telegram_user_id: str) -> str:
         """Return a cached token or refresh the user's encrypted credential."""
         user_id = _require_user_id(telegram_user_id)
-        user_lock = await self._lock_for_user(user_id)
-        async with user_lock:
+        async with await self._lock_for_user(user_id):
             connection = await self.storage.get_connection(user_id)
             if connection is None:
                 raise GmailCredentialError(
@@ -162,20 +171,14 @@ class GmailCredentialManager(_LazyHttpClient):
                 raise GmailCredentialError(
                     "Gmail is not connected for this private Telegram user"
                 )
-            if GMAIL_SCOPE not in connection.scopes:
-                await self.storage.mark_reauthorization_required(user_id)
-                raise GmailMissingScopeError(
-                    "Gmail authorization is missing the required scope"
-                )
-            credential_fingerprint = _credential_fingerprint(
-                connection.encrypted_refresh_token
-            )
-            now = time.time()
+            await self._require_scope(user_id, connection.scopes)
+
+            fingerprint = _credential_fingerprint(connection.encrypted_refresh_token)
             cached = self._access_tokens.get(user_id)
             if (
                 cached is not None
-                and cached.credential_fingerprint == credential_fingerprint
-                and now < cached.expires_at - TOKEN_EXPIRY_GRACE_SECONDS
+                and cached.credential_fingerprint == fingerprint
+                and time.time() < cached.expires_at - TOKEN_EXPIRY_GRACE_SECONDS
             ):
                 return cached.value
 
@@ -197,16 +200,12 @@ class GmailCredentialManager(_LazyHttpClient):
 
             access_token = _required_string(result, "access_token")
             expires_in = _positive_expiry(result.get("expires_in", 3600))
-            returned_scope = _scope_set(result.get("scope"))
-            if returned_scope and GMAIL_SCOPE not in returned_scope:
-                await self.storage.mark_reauthorization_required(user_id)
-                raise GmailMissingScopeError(
-                    "Gmail authorization is missing the required scope"
-                )
+            if returned_scope := _scope_set(result.get("scope")):
+                await self._require_scope(user_id, returned_scope)
 
-            rotated_refresh_token = result.get("refresh_token")
-            if isinstance(rotated_refresh_token, str) and rotated_refresh_token:
-                encrypted = self.config.cipher.encrypt(rotated_refresh_token)
+            rotated = result.get("refresh_token")
+            if isinstance(rotated, str) and rotated:
+                encrypted = self.config.cipher.encrypt(rotated)
                 if not await self.storage.replace_refresh_token(
                     user_id,
                     encrypted,
@@ -215,52 +214,30 @@ class GmailCredentialManager(_LazyHttpClient):
                     raise GmailAuthorizationRequiredError(
                         "Gmail authorization changed during token refresh"
                     )
-                credential_fingerprint = _credential_fingerprint(encrypted)
+                fingerprint = _credential_fingerprint(encrypted)
 
             self._access_tokens[user_id] = _CachedAccessToken(
                 value=access_token,
                 expires_at=time.time() + expires_in,
-                credential_fingerprint=credential_fingerprint,
+                credential_fingerprint=fingerprint,
             )
             return access_token
 
     async def _refresh(self, refresh_token: str) -> dict[str, Any]:
-        client = await self._client()
-        try:
-            response = await client.post(
-                GMAIL_TOKEN_URL,
-                data={
-                    "client_id": self.config.client_id,
-                    "client_secret": self.config.client_secret,
-                    "refresh_token": refresh_token,
-                    "grant_type": "refresh_token",
-                },
-            )
-        except httpx.RequestError as exc:
-            raise GmailTransportError(
-                "Gmail token refresh could not reach Google"
-            ) from exc
-
-        if response.status_code >= 400:
-            error_code = _response_error_code(response)
-            if error_code == "invalid_grant":
-                raise GmailAuthorizationRequiredError(
-                    "Gmail authorization has expired or was revoked"
-                )
-            if response.status_code == 429:
-                raise GmailRateLimitError(
-                    "Google is rate limiting Gmail authorization",
-                    status_code=response.status_code,
-                    error_code=error_code,
-                    retry_after_seconds=_retry_after(response),
-                )
-            raise GmailApiError(
-                "Gmail token refresh failed",
-                status_code=response.status_code,
-                error_code=error_code,
-            )
-
-        payload = _response_object(response, "Gmail token refresh")
+        payload = await _post_token_request(
+            await self._client(),
+            {
+                "client_id": self.config.client_id,
+                "client_secret": self.config.client_secret,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            },
+            label="Gmail token refresh",
+            transport_error="Gmail token refresh could not reach Google",
+            invalid_grant_error="Gmail authorization has expired or was revoked",
+            api_error="Gmail token refresh failed",
+            rate_limit_error="Google is rate limiting Gmail authorization",
+        )
         if not isinstance(payload.get("access_token"), str):
             raise GmailMalformedResponseError(
                 "Google returned an invalid Gmail access token response"
@@ -269,8 +246,7 @@ class GmailCredentialManager(_LazyHttpClient):
 
     def invalidate(self, telegram_user_id: str) -> None:
         """Discard one user's cached access token."""
-        user_id = _require_user_id(telegram_user_id)
-        self._access_tokens.pop(user_id, None)
+        self._access_tokens.pop(_require_user_id(telegram_user_id), None)
 
 
 class GmailApiClient(_LazyHttpClient):
@@ -322,15 +298,28 @@ class GmailApiClient(_LazyHttpClient):
                     attempt = 1
                     continue
                 raise GmailAuthError(
-                    "Gmail authentication failed after one retry",
-                    status_code=401,
+                    "Gmail authentication failed after one retry", status_code=401
                 )
             if response.status_code >= 400:
                 _raise_api_error(response)
-
             if response.status_code == 204 or not response.content:
                 return {}
             return _response_object(response, "Gmail API")
+
+    async def _get_accessible_thread(
+        self, telegram_user_id: str, thread_id: str
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        payload = await self._request(
+            telegram_user_id, "GET", f"threads/{thread_id}", params={"format": "full"}
+        )
+        messages = [
+            _object(raw, "Gmail thread message")
+            for raw in _object_list(payload.get("messages"), "messages", "Gmail thread")
+        ]
+        for message in messages:
+            _validate_message_for_access(message)
+        _required_string(payload, "id")
+        return payload, messages
 
     async def list_messages(
         self,
@@ -350,57 +339,43 @@ class GmailApiClient(_LazyHttpClient):
         payload = await self._request(
             telegram_user_id, "GET", "messages", params=params
         )
-        messages = _object_list(
-            payload.get("messages"), "messages", "Gmail message list"
-        )
-        normalized = []
-        for message in messages:
-            item = _object(message, "Gmail message summary")
-            normalized.append(
+        items = [
+            _object(m, "Gmail message summary")
+            for m in _object_list(
+                payload.get("messages"), "messages", "Gmail message list"
+            )
+        ]
+        return {
+            "messages": [
                 {
                     "id": _required_string(item, "id"),
                     "thread_id": _required_string(item, "threadId"),
                 }
-            )
-        return {
-            "messages": normalized,
-            "next_page_token": _optional_string(payload.get("nextPageToken")),
-            "result_size_estimate": _optional_int(payload.get("resultSizeEstimate")),
+                for item in items
+            ],
+            **_page_meta(payload),
         }
 
     async def get_message(
-        self,
-        telegram_user_id: str,
-        *,
-        message_id: str,
+        self, telegram_user_id: str, *, message_id: str
     ) -> dict[str, Any]:
-        _validate_resource_id(message_id, "message_id")
-        payload = await self.get_full_message(telegram_user_id, message_id=message_id)
-        return _normalize_message(payload)
+        return _normalize_message(
+            await self.get_full_message(telegram_user_id, message_id=message_id)
+        )
 
     async def get_full_message(
-        self,
-        telegram_user_id: str,
-        *,
-        message_id: str,
+        self, telegram_user_id: str, *, message_id: str
     ) -> dict[str, Any]:
         """Fetch one full raw Gmail message for trusted part inspection."""
         _validate_resource_id(message_id, "message_id")
         payload = await self._request(
-            telegram_user_id,
-            "GET",
-            f"messages/{message_id}",
-            params={"format": "full"},
+            telegram_user_id, "GET", f"messages/{message_id}", params={"format": "full"}
         )
         _validate_message_for_access(payload)
         return payload
 
     async def get_attachment(
-        self,
-        telegram_user_id: str,
-        *,
-        message_id: str,
-        attachment_id: str,
+        self, telegram_user_id: str, *, message_id: str, attachment_id: str
     ) -> dict[str, Any]:
         """Fetch one external Gmail attachment body."""
         _validate_resource_id(message_id, "message_id")
@@ -412,31 +387,17 @@ class GmailApiClient(_LazyHttpClient):
         )
 
     async def get_thread(
-        self,
-        telegram_user_id: str,
-        *,
-        thread_id: str,
-        max_messages: int = 25,
+        self, telegram_user_id: str, *, thread_id: str, max_messages: int = 25
     ) -> dict[str, Any]:
         _validate_resource_id(thread_id, "thread_id")
         count = _validate_count(max_messages, MAX_THREAD_MESSAGES, "max_messages")
-        payload = await self._request(
-            telegram_user_id,
-            "GET",
-            f"threads/{thread_id}",
-            params={"format": "full"},
+        payload, messages = await self._get_accessible_thread(
+            telegram_user_id, thread_id
         )
-        raw_messages = _object_list(payload.get("messages"), "messages", "Gmail thread")
-        normalized_messages: list[dict[str, Any]] = []
-        for raw_message in raw_messages:
-            message = _object(raw_message, "Gmail thread message")
-            _validate_message_for_access(message)
-            if len(normalized_messages) < count:
-                normalized_messages.append(_normalize_message(message))
         return {
             "id": _required_string(payload, "id"),
             "history_id": _optional_string(payload.get("historyId")),
-            "messages": normalized_messages,
+            "messages": [_normalize_message(m) for m in messages[:count]],
         }
 
     async def list_drafts(
@@ -447,39 +408,28 @@ class GmailApiClient(_LazyHttpClient):
         page_token: str | None = None,
     ) -> dict[str, Any]:
         params = {
-            "maxResults": str(_validate_count(max_results, MAX_RESULTS, "max_results")),
+            "maxResults": str(_validate_count(max_results, MAX_RESULTS, "max_results"))
         }
         _add_page_token(params, page_token)
         payload = await self._request(telegram_user_id, "GET", "drafts", params=params)
-        drafts = _object_list(payload.get("drafts"), "drafts", "Gmail draft list")
-        normalized = []
-        for draft in drafts:
-            item = _object(draft, "Gmail draft summary")
+        drafts = []
+        for raw in _object_list(payload.get("drafts"), "drafts", "Gmail draft list"):
+            item = _object(raw, "Gmail draft summary")
             message = _object(item.get("message", {}), "Gmail draft message")
-            normalized.append(
+            drafts.append(
                 {
                     "id": _required_string(item, "id"),
                     "message": {"id": _optional_string(message.get("id"))},
                 }
             )
-        return {
-            "drafts": normalized,
-            "next_page_token": _optional_string(payload.get("nextPageToken")),
-            "result_size_estimate": _optional_int(payload.get("resultSizeEstimate")),
-        }
+        return {"drafts": drafts, **_page_meta(payload)}
 
     async def get_draft(
-        self,
-        telegram_user_id: str,
-        *,
-        draft_id: str,
+        self, telegram_user_id: str, *, draft_id: str
     ) -> dict[str, Any]:
         _validate_resource_id(draft_id, "draft_id")
         payload = await self._request(
-            telegram_user_id,
-            "GET",
-            f"drafts/{draft_id}",
-            params={"format": "full"},
+            telegram_user_id, "GET", f"drafts/{draft_id}", params={"format": "full"}
         )
         return _normalize_draft(payload)
 
@@ -495,59 +445,32 @@ class GmailApiClient(_LazyHttpClient):
             _validate_resource_id(thread_id, "thread_id")
             message["threadId"] = thread_id
         payload = await self._request(
-            telegram_user_id,
-            "POST",
-            "drafts",
-            json_body={"message": message},
+            telegram_user_id, "POST", "drafts", json_body={"message": message}
         )
         return _normalize_draft(payload)
 
     async def send_draft(
-        self,
-        telegram_user_id: str,
-        *,
-        draft_id: str,
+        self, telegram_user_id: str, *, draft_id: str
     ) -> dict[str, Any]:
         _validate_resource_id(draft_id, "draft_id")
         payload = await self._request(
-            telegram_user_id,
-            "POST",
-            "drafts/send",
-            json_body={"id": draft_id},
+            telegram_user_id, "POST", "drafts/send", json_body={"id": draft_id}
         )
         if not payload:
             return {"sent": True, "draft_id": draft_id}
-        if "payload" in payload:
-            sent = _normalize_message(payload)
-        else:
-            sent = {
-                "id": _required_string(payload, "id"),
-                "thread_id": _optional_string(payload.get("threadId")),
-                "label_ids": _string_list(payload.get("labelIds", []), "labelIds"),
-            }
+        sent = (
+            _normalize_message(payload)
+            if "payload" in payload
+            else _message_ref(payload)
+        )
         return {"sent": True, "draft_id": draft_id, "message": sent}
 
     async def list_labels(self, telegram_user_id: str) -> dict[str, Any]:
         payload = await self._request(telegram_user_id, "GET", "labels")
         labels = _object_list(payload.get("labels"), "labels", "Gmail label list")
-        normalized = []
-        for raw_label in labels:
-            label = _object(raw_label, "Gmail label")
-            normalized.append(
-                {
-                    "id": _required_string(label, "id"),
-                    "name": _required_string(label, "name"),
-                    "type": _optional_string(label.get("type")),
-                }
-            )
-        return {"labels": normalized}
+        return {"labels": [_normalize_label(raw, "Gmail label") for raw in labels]}
 
-    async def create_label(
-        self,
-        telegram_user_id: str,
-        *,
-        name: str,
-    ) -> dict[str, Any]:
+    async def create_label(self, telegram_user_id: str, *, name: str) -> dict[str, Any]:
         _validate_label_name(name)
         payload = await self._request(
             telegram_user_id,
@@ -559,12 +482,7 @@ class GmailApiClient(_LazyHttpClient):
                 "messageListVisibility": "show",
             },
         )
-        label = _object(payload, "Gmail created label")
-        return {
-            "id": _required_string(label, "id"),
-            "name": _required_string(label, "name"),
-            "type": _optional_string(label.get("type")),
-        }
+        return _normalize_label(payload, "Gmail created label")
 
     async def modify_labels(
         self,
@@ -585,24 +503,11 @@ class GmailApiClient(_LazyHttpClient):
         if resource == "messages":
             await self.get_full_message(telegram_user_id, message_id=resource_id)
         else:
-            current_thread = await self._request(
-                telegram_user_id,
-                "GET",
-                f"threads/{resource_id}",
-                params={"format": "full"},
+            _, messages = await self._get_accessible_thread(
+                telegram_user_id, resource_id
             )
-            raw_messages = _object_list(
-                current_thread.get("messages"),
-                "messages",
-                "Gmail thread",
-            )
-            _required_string(current_thread, "id")
-            if not raw_messages:
+            if not messages:
                 raise GmailMalformedResponseError("Gmail thread contains no messages")
-            for raw_message in raw_messages:
-                _validate_message_for_access(
-                    _object(raw_message, "Gmail thread message")
-                )
         payload = await self._request(
             telegram_user_id,
             "POST",
@@ -611,20 +516,14 @@ class GmailApiClient(_LazyHttpClient):
         )
         if not payload:
             return {"id": resource_id, "label_ids": []}
-        item = _object(payload, "Gmail label modification")
-        return {
-            "id": _required_string(item, "id"),
-            "thread_id": _optional_string(item.get("threadId")),
-            "label_ids": _string_list(item.get("labelIds", []), "labelIds"),
-        }
+        return _message_ref(_object(payload, "Gmail label modification"))
 
     async def revoke(self, refresh_token: str) -> bool:
         """Ask Google to revoke a refresh token without exposing its value."""
         client = await self._client()
         try:
             response = await client.post(
-                GMAIL_REVOCATION_URL,
-                data={"token": refresh_token},
+                GMAIL_REVOCATION_URL, data={"token": refresh_token}
             )
         except httpx.RequestError:
             logger.warning("Gmail remote revocation could not reach Google")
@@ -632,8 +531,7 @@ class GmailApiClient(_LazyHttpClient):
         if response.status_code in (200, 204, 400):
             return response.status_code in (200, 204)
         logger.warning(
-            "Gmail remote revocation failed with status %s",
-            response.status_code,
+            "Gmail remote revocation failed with status %s", response.status_code
         )
         return False
 
@@ -651,14 +549,9 @@ class GmailService:
         self.config = config
         self.storage = storage
         self.credentials = GmailCredentialManager(
-            config,
-            storage,
-            http_client=http_client,
+            config, storage, http_client=http_client
         )
-        self.api = GmailApiClient(
-            self.credentials,
-            http_client=http_client,
-        )
+        self.api = GmailApiClient(self.credentials, http_client=http_client)
 
     async def search_messages(
         self,
@@ -677,16 +570,11 @@ class GmailService:
 
     async def get_message(self, user_id: str, *, message_id: str) -> dict[str, Any]:
         return await self.api.get_message(
-            _require_user_id(user_id),
-            message_id=message_id,
+            _require_user_id(user_id), message_id=message_id
         )
 
     async def download_attachment(
-        self,
-        user_id: str,
-        *,
-        message_id: str,
-        part_id: str,
+        self, user_id: str, *, message_id: str, part_id: str
     ) -> GmailAttachmentDownload:
         """Fetch and validate one attachment without exposing its bytes."""
         user_id = _require_user_id(user_id)
@@ -707,60 +595,41 @@ class GmailService:
             if declared_size > self.config.max_attachment_bytes:
                 raise GmailInputError("Gmail attachment exceeds the size limit")
 
-        attachment_id = _optional_string(body.get("attachmentId"))
-        if attachment_id:
-            attachment_payload = await self.api.get_attachment(
-                user_id, message_id=message_id, attachment_id=attachment_id
-            )
-            encoded_data = attachment_payload.get("data")
+        if attachment_id := _optional_string(body.get("attachmentId")):
+            encoded_data = (
+                await self.api.get_attachment(
+                    user_id, message_id=message_id, attachment_id=attachment_id
+                )
+            ).get("data")
         else:
             encoded_data = body.get("data")
         data = _decode_attachment_data(
-            encoded_data,
-            max_bytes=self.config.max_attachment_bytes,
+            encoded_data, max_bytes=self.config.max_attachment_bytes
         )
         if declared_size is not None and declared_size != len(data):
             raise GmailMalformedResponseError(
                 "Gmail attachment size does not match its data"
             )
         return GmailAttachmentDownload(
-            filename=filename,
-            mime_type=mime_type,
-            size_bytes=len(data),
-            data=data,
+            filename=filename, mime_type=mime_type, size_bytes=len(data), data=data
         )
 
     async def get_thread(
-        self,
-        user_id: str,
-        *,
-        thread_id: str,
-        max_messages: int = 25,
+        self, user_id: str, *, thread_id: str, max_messages: int = 25
     ) -> dict[str, Any]:
         return await self.api.get_thread(
-            _require_user_id(user_id),
-            thread_id=thread_id,
-            max_messages=max_messages,
+            _require_user_id(user_id), thread_id=thread_id, max_messages=max_messages
         )
 
     async def list_drafts(
-        self,
-        user_id: str,
-        *,
-        max_results: int = 10,
-        page_token: str | None = None,
+        self, user_id: str, *, max_results: int = 10, page_token: str | None = None
     ) -> dict[str, Any]:
         return await self.api.list_drafts(
-            _require_user_id(user_id),
-            max_results=max_results,
-            page_token=page_token,
+            _require_user_id(user_id), max_results=max_results, page_token=page_token
         )
 
     async def get_draft(self, user_id: str, *, draft_id: str) -> dict[str, Any]:
-        return await self.api.get_draft(
-            _require_user_id(user_id),
-            draft_id=draft_id,
-        )
+        return await self.api.get_draft(_require_user_id(user_id), draft_id=draft_id)
 
     async def create_draft(
         self,
@@ -880,6 +749,37 @@ class GmailService:
         await self.credentials.close()
 
 
+async def _post_token_request(
+    client: httpx.AsyncClient,
+    data: dict[str, str],
+    *,
+    label: str,
+    transport_error: str,
+    invalid_grant_error: str,
+    api_error: str,
+    rate_limit_error: str | None = None,
+) -> dict[str, Any]:
+    try:
+        response = await client.post(GMAIL_TOKEN_URL, data=data)
+    except httpx.RequestError as exc:
+        raise GmailTransportError(transport_error) from exc
+    if response.status_code >= 400:
+        error_code = _response_error_code(response)
+        if error_code == "invalid_grant":
+            raise GmailAuthorizationRequiredError(invalid_grant_error)
+        if rate_limit_error and response.status_code == 429:
+            raise GmailRateLimitError(
+                rate_limit_error,
+                status_code=response.status_code,
+                error_code=error_code,
+                retry_after_seconds=_retry_after(response),
+            )
+        raise GmailApiError(
+            api_error, status_code=response.status_code, error_code=error_code
+        )
+    return _response_object(response, label)
+
+
 async def exchange_code_for_tokens(
     *,
     code: str,
@@ -889,38 +789,22 @@ async def exchange_code_for_tokens(
     """Exchange one authorization code and require the selected Gmail scope."""
     if not code or _CONTROL_CHARACTER_PATTERN.search(code):
         raise GmailInputError("Gmail authorization code is invalid")
-    client = http_client
-    owns_client = client is None
-    if client is None:
-        client = httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS)
+    client = http_client or httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS)
     try:
-        try:
-            response = await client.post(
-                GMAIL_TOKEN_URL,
-                data={
-                    "client_id": config.client_id,
-                    "client_secret": config.client_secret,
-                    "code": code,
-                    "grant_type": "authorization_code",
-                    "redirect_uri": config.redirect_uri,
-                },
-            )
-        except httpx.RequestError as exc:
-            raise GmailTransportError(
-                "Gmail authorization could not reach Google"
-            ) from exc
-        if response.status_code >= 400:
-            error_code = _response_error_code(response)
-            if error_code == "invalid_grant":
-                raise GmailAuthorizationRequiredError(
-                    "Gmail authorization code is no longer valid"
-                )
-            raise GmailApiError(
-                "Gmail authorization exchange failed",
-                status_code=response.status_code,
-                error_code=error_code,
-            )
-        payload = _response_object(response, "Gmail authorization exchange")
+        payload = await _post_token_request(
+            client,
+            {
+                "client_id": config.client_id,
+                "client_secret": config.client_secret,
+                "code": code,
+                "grant_type": "authorization_code",
+                "redirect_uri": config.redirect_uri,
+            },
+            label="Gmail authorization exchange",
+            transport_error="Gmail authorization could not reach Google",
+            invalid_grant_error="Gmail authorization code is no longer valid",
+            api_error="Gmail authorization exchange failed",
+        )
         access_token = payload.get("access_token")
         refresh_token = payload.get("refresh_token")
         if not isinstance(access_token, str) or not access_token:
@@ -931,14 +815,13 @@ async def exchange_code_for_tokens(
             raise GmailCredentialError(
                 "Google did not return a Gmail refresh token; reconnect Gmail"
             )
-        scopes = _scope_set(payload.get("scope"))
-        if GMAIL_SCOPE not in scopes:
+        if GMAIL_SCOPE not in _scope_set(payload.get("scope")):
             raise GmailMissingScopeError(
                 "Google did not grant the required Gmail scope"
             )
         return payload
     finally:
-        if owns_client:
+        if http_client is None:
             await client.aclose()
 
 
@@ -972,8 +855,7 @@ async def _build_raw_message(
         original = await service.get_message(user_id, message_id=reply_to_message_id)
         thread_id = _optional_string(original.get("thread_id"))
         original_headers = _header_map(original)
-        original_message_id = original_headers.get("message-id")
-        if original_message_id:
+        if original_message_id := original_headers.get("message-id"):
             message["In-Reply-To"] = original_message_id
             references = original_headers.get("references", "").strip()
             message["References"] = f"{references} {original_message_id}".strip()
@@ -995,7 +877,7 @@ def _draft_matches(
     if (
         "to" not in headers
         or "subject" not in headers
-        or not _is_sha256(expected_content_sha256)
+        or not is_sha256(expected_content_sha256)
         or message.get("content_sha256") != expected_content_sha256
     ):
         return False
@@ -1017,6 +899,33 @@ def _draft_matches(
     )
 
 
+def _iter_mime_parts(root: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
+    pending: list[tuple[dict[str, Any], int]] = [
+        (_object(root, "Gmail message payload"), 0)
+    ]
+    part_count = 0
+    while pending:
+        part, depth = pending.pop()
+        if depth > MAX_MIME_DEPTH:
+            raise GmailMalformedResponseError(
+                "Gmail message MIME structure is too deep"
+            )
+        part_count += 1
+        if part_count > MAX_MIME_PARTS:
+            raise GmailMalformedResponseError("Gmail message has too many MIME parts")
+        yield part
+        raw_parts = part.get("parts", [])
+        if raw_parts is None:
+            continue
+        children = _object_list(raw_parts, "parts", "Gmail message parts")
+        if len(children) > MAX_MIME_PARTS:
+            raise GmailMalformedResponseError("Gmail message has too many MIME parts")
+        pending.extend(
+            (_object(child, "Gmail message part"), depth + 1)
+            for child in reversed(children)
+        )
+
+
 def _normalize_message(payload: Mapping[str, Any]) -> dict[str, Any]:
     message_id = _required_string(payload, "id")
     thread_id = _required_string(payload, "threadId")
@@ -1026,27 +935,14 @@ def _normalize_message(payload: Mapping[str, Any]) -> dict[str, Any]:
     html_parts: list[str] = []
     attachments: list[dict[str, Any]] = []
     decoded_size = 0
-    part_count = 0
-    attachment_count = 0
 
-    def visit(part: Mapping[str, Any], depth: int = 0) -> None:
-        nonlocal attachment_count, decoded_size, part_count
-        if depth > MAX_MIME_DEPTH:
-            raise GmailMalformedResponseError(
-                "Gmail message MIME structure is too deep"
-            )
-        part_count += 1
-        if part_count > MAX_MIME_PARTS:
-            raise GmailMalformedResponseError("Gmail message has too many MIME parts")
+    for part in _iter_mime_parts(raw_payload):
         mime_type = _optional_string(part.get("mimeType")) or ""
         filename = _optional_string(part.get("filename")) or ""
-        part_id = _optional_string(part.get("partId"))
         body = _object(part.get("body", {}), "Gmail message part body")
         attachment_id = _optional_string(body.get("attachmentId"))
-        size = _optional_int(body.get("size")) or 0
         if filename or attachment_id:
-            attachment_count += 1
-            if attachment_count > MAX_MIME_ATTACHMENTS:
+            if len(attachments) >= MAX_MIME_ATTACHMENTS:
                 raise GmailMalformedResponseError(
                     "Gmail message has too many attachments"
                 )
@@ -1054,9 +950,9 @@ def _normalize_message(payload: Mapping[str, Any]) -> dict[str, Any]:
                 {
                     "filename": filename,
                     "mime_type": mime_type,
-                    "size": size,
+                    "size": _optional_int(body.get("size")) or 0,
                     "attachment_id": attachment_id,
-                    "part_id": part_id,
+                    "part_id": _optional_string(part.get("partId")),
                 }
             )
         data = body.get("data")
@@ -1065,17 +961,10 @@ def _normalize_message(payload: Mapping[str, Any]) -> dict[str, Any]:
             decoded_size += len(decoded)
             if decoded_size > MAX_MESSAGE_BODY_BYTES:
                 raise GmailInputError("Gmail message body exceeds the size limit")
-            text = decoded.decode("utf-8", errors="replace")
-            if mime_type == "text/plain":
-                text_parts.append(text)
-            else:
-                html_parts.append(text)
-        raw_parts = part.get("parts", [])
-        if raw_parts is not None:
-            for child in _object_list(raw_parts, "parts", "Gmail message parts"):
-                visit(_object(child, "Gmail message part"), depth + 1)
+            (text_parts if mime_type == "text/plain" else html_parts).append(
+                decoded.decode("utf-8", errors="replace")
+            )
 
-    visit(raw_payload)
     return {
         "id": message_id,
         "thread_id": thread_id,
@@ -1083,12 +972,10 @@ def _normalize_message(payload: Mapping[str, Any]) -> dict[str, Any]:
         "snippet": _optional_string(payload.get("snippet")),
         "internal_date": _optional_string(payload.get("internalDate")),
         "headers": header_map,
-        "from": header_map.get("from", ""),
-        "to": header_map.get("to", ""),
-        "cc": header_map.get("cc", ""),
-        "bcc": header_map.get("bcc", ""),
-        "subject": header_map.get("subject", ""),
-        "date": header_map.get("date", ""),
+        **{
+            k: header_map.get(k, "")
+            for k in ("from", "to", "cc", "bcc", "subject", "date")
+        },
         "text_body": "\n".join(text_parts),
         "html_body": "\n".join(html_parts),
         "attachments": attachments,
@@ -1104,6 +991,30 @@ def _normalize_draft(payload: Mapping[str, Any]) -> dict[str, Any]:
         "draft_id": draft_id,
         "message": message,
         "thread_id": message["thread_id"],
+    }
+
+
+def _normalize_label(raw: object, context: str) -> dict[str, Any]:
+    label = _object(raw, context)
+    return {
+        "id": _required_string(label, "id"),
+        "name": _required_string(label, "name"),
+        "type": _optional_string(label.get("type")),
+    }
+
+
+def _page_meta(payload: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "next_page_token": _optional_string(payload.get("nextPageToken")),
+        "result_size_estimate": _optional_int(payload.get("resultSizeEstimate")),
+    }
+
+
+def _message_ref(item: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "id": _required_string(item, "id"),
+        "thread_id": _optional_string(item.get("threadId")),
+        "label_ids": _string_list(item.get("labelIds", []), "labelIds"),
     }
 
 
@@ -1123,46 +1034,49 @@ def _headers(raw_headers: object) -> dict[str, str]:
             or _CONTROL_CHARACTER_PATTERN.search(raw_name)
         ):
             continue
-        name = raw_name.strip().lower()
         raw_value = raw_header.get("value")
-        value = raw_value if isinstance(raw_value, str) else ""
-        result[name] = value
+        result[raw_name.strip().lower()] = (
+            raw_value if isinstance(raw_value, str) else ""
+        )
     return result
 
 
 def _header_map(message: Mapping[str, Any]) -> dict[str, str]:
     raw_headers = message.get("headers")
-    if isinstance(raw_headers, Mapping):
-        return {
-            str(key).strip().lower(): str(value)
-            for key, value in raw_headers.items()
-            if isinstance(key, str) and isinstance(value, str)
-        }
-    return {}
+    if not isinstance(raw_headers, Mapping):
+        return {}
+    return {
+        key.strip().lower(): value
+        for key, value in raw_headers.items()
+        if isinstance(key, str) and isinstance(value, str)
+    }
+
+
+def _encoded_limit(max_bytes: int) -> int:
+    return (max_bytes + 2) * 4 // 3 + 8
 
 
 def _decode_base64url(value: str, malformed_message: str) -> bytes:
     try:
-        padded = value + "=" * (-len(value) % 4)
-        return base64.b64decode(padded, altchars=b"-_", validate=True)
+        return base64.b64decode(
+            value + "=" * (-len(value) % 4), altchars=b"-_", validate=True
+        )
     except (ValueError, binascii.Error) as exc:
         raise GmailMalformedResponseError(malformed_message) from exc
 
 
 def _decode_body(value: str) -> bytes:
-    if len(value) > ((MAX_MESSAGE_BODY_BYTES + 2) * 4 // 3 + 8):
+    if len(value) > _encoded_limit(MAX_MESSAGE_BODY_BYTES):
         raise GmailInputError("Gmail message body exceeds the size limit")
     return _decode_base64url(value, "Gmail message body encoding is malformed")
 
 
 def _decode_attachment_data(
-    value: object,
-    *,
-    max_bytes: int = GMAIL_MAX_ATTACHMENT_BYTES,
+    value: object, *, max_bytes: int = GMAIL_MAX_ATTACHMENT_BYTES
 ) -> bytes:
     if not isinstance(value, str) or not value:
         raise GmailMalformedResponseError("Gmail attachment data is empty")
-    if len(value) > ((max_bytes + 2) * 4 // 3 + 8):
+    if len(value) > _encoded_limit(max_bytes):
         raise GmailInputError("Gmail attachment exceeds the size limit")
     data = _decode_base64url(value, "Gmail attachment encoding is malformed")
     if not data:
@@ -1173,34 +1087,13 @@ def _decode_attachment_data(
 
 
 def _find_message_part(
-    payload: Mapping[str, Any],
-    part_id: str,
+    payload: Mapping[str, Any], part_id: str
 ) -> Mapping[str, Any] | None:
     root = _object(payload.get("payload"), "Gmail message payload")
-    pending: list[tuple[Mapping[str, Any], int]] = [(root, 0)]
-    part_count = 0
-    while pending:
-        part, depth = pending.pop()
-        if depth > MAX_MIME_DEPTH:
-            raise GmailMalformedResponseError(
-                "Gmail message MIME structure is too deep"
-            )
-        part_count += 1
-        if part_count > MAX_MIME_PARTS:
-            raise GmailMalformedResponseError("Gmail message has too many MIME parts")
-        if part.get("partId") == part_id:
-            return part
-        raw_parts = part.get("parts", [])
-        if raw_parts is None:
-            continue
-        children = _object_list(raw_parts, "parts", "Gmail message parts")
-        if len(children) > MAX_MIME_PARTS:
-            raise GmailMalformedResponseError("Gmail message has too many MIME parts")
-        pending.extend(
-            (_object(child, "Gmail message part"), depth + 1)
-            for child in reversed(children)
-        )
-    return None
+    return next(
+        (part for part in _iter_mime_parts(root) if part.get("partId") == part_id),
+        None,
+    )
 
 
 def _require_user_id(user_id: str) -> str:
@@ -1213,40 +1106,23 @@ def _require_user_id(user_id: str) -> str:
 
 
 def _credential_fingerprint(encrypted_refresh_token: str) -> str:
-    """Identify the stored credential without retaining or logging its value."""
     return hashlib.sha256(encrypted_refresh_token.encode("utf-8")).hexdigest()
 
 
 def _message_content_fingerprint(payload: Mapping[str, Any]) -> str:
-    """Hash the trusted MIME payload without returning its content."""
     canonical = json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
-
-
-def _is_sha256(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and len(value) == 64
-        and all(character in "0123456789abcdef" for character in value)
-    )
-
-
-def _ensure_not_spam_or_trash(payload: Mapping[str, Any]) -> None:
-    labels = _string_list(payload.get("labelIds", []), "labelIds")
-    if any(label.upper() in {"SPAM", "TRASH"} for label in labels):
-        raise GmailAccessDeniedError("Gmail cannot access spam or trash")
 
 
 def _validate_message_for_access(payload: Mapping[str, Any]) -> None:
     _required_string(payload, "id")
     _required_string(payload, "threadId")
     _object(payload.get("payload"), "Gmail message payload")
-    _ensure_not_spam_or_trash(payload)
+    labels = _string_list(payload.get("labelIds", []), "labelIds")
+    if any(label.upper() in {"SPAM", "TRASH"} for label in labels):
+        raise GmailAccessDeniedError("Gmail cannot access spam or trash")
 
 
 def _required_string(mapping: Mapping[str, Any], key: str) -> str:
@@ -1361,10 +1237,29 @@ def _raise_api_error(response: httpx.Response) -> None:
             retry_after_seconds=_retry_after(response),
         )
     raise GmailApiError(
-        "Gmail request failed",
-        status_code=response.status_code,
-        error_code=code,
+        "Gmail request failed", status_code=response.status_code, error_code=code
     )
+
+
+def _check_text(
+    value: object,
+    *,
+    max_length: int,
+    error: str,
+    allow_control: bool = False,
+    forbid_whitespace: bool = False,
+    forbidden_chars: str = "",
+) -> str:
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value) > max_length
+        or (not allow_control and _CONTROL_CHARACTER_PATTERN.search(value) is not None)
+        or (forbid_whitespace and any(c.isspace() for c in value))
+        or (forbidden_chars and any(c in value for c in forbidden_chars))
+    ):
+        raise GmailInputError(error)
+    return value
 
 
 def _validate_count(value: int, maximum: int, name: str) -> int:
@@ -1378,8 +1273,12 @@ def _validate_count(value: int, maximum: int, name: str) -> int:
 
 
 def _validate_query(query: str) -> None:
-    if not isinstance(query, str) or not query.strip() or len(query) > MAX_QUERY_LENGTH:
-        raise GmailInputError("Gmail search query is empty or too long")
+    _check_text(
+        query,
+        max_length=MAX_QUERY_LENGTH,
+        error="Gmail search query is empty or too long",
+        allow_control=True,
+    )
     if _CONTROL_CHARACTER_PATTERN.search(query):
         raise GmailInputError("Gmail search query contains a control character")
     if _TRASH_OR_SPAM_QUERY_PATTERN.search(query):
@@ -1387,38 +1286,30 @@ def _validate_query(query: str) -> None:
 
 
 def _add_page_token(params: dict[str, str], page_token: str | None) -> None:
-    if page_token is None:
-        return
-    if (
-        not isinstance(page_token, str)
-        or not page_token.strip()
-        or len(page_token) > MAX_PAGE_TOKEN_LENGTH
-        or _CONTROL_CHARACTER_PATTERN.search(page_token)
-    ):
-        raise GmailInputError("Gmail page token is invalid or too long")
-    params["pageToken"] = page_token
+    if page_token is not None:
+        params["pageToken"] = _check_text(
+            page_token,
+            max_length=MAX_PAGE_TOKEN_LENGTH,
+            error="Gmail page token is invalid or too long",
+        )
 
 
 def _validate_resource_id(value: str, name: str) -> None:
-    if (
-        not isinstance(value, str)
-        or not value.strip()
-        or len(value) > 256
-        or _CONTROL_CHARACTER_PATTERN.search(value)
-        or any(char.isspace() for char in value)
-        or any(char in value for char in "/\\?#")
-    ):
-        raise GmailInputError(f"Gmail {name} is invalid")
+    _check_text(
+        value,
+        max_length=256,
+        error=f"Gmail {name} is invalid",
+        forbid_whitespace=True,
+        forbidden_chars="/\\?#",
+    )
 
 
 def _validate_subject(subject: str) -> None:
-    if (
-        not isinstance(subject, str)
-        or not subject.strip()
-        or len(subject) > MAX_SUBJECT_LENGTH
-        or _CONTROL_CHARACTER_PATTERN.search(subject)
-    ):
-        raise GmailInputError("Gmail subject is empty, too long, or invalid")
+    _check_text(
+        subject,
+        max_length=MAX_SUBJECT_LENGTH,
+        error="Gmail subject is empty, too long, or invalid",
+    )
 
 
 def _validate_body(body: str) -> None:
@@ -1427,10 +1318,7 @@ def _validate_body(body: str) -> None:
 
 
 def _parse_recipients(
-    value: str | None,
-    *,
-    field_name: str,
-    required: bool,
+    value: str | None, *, field_name: str, required: bool
 ) -> tuple[str, ...]:
     if value is None or not isinstance(value, str) or not value.strip():
         if required:
@@ -1449,7 +1337,7 @@ def _parse_recipients(
             or "@" not in normalized
             or normalized.startswith("@")
             or normalized.endswith("@")
-            or any(char.isspace() for char in normalized)
+            or any(c.isspace() for c in normalized)
         ):
             raise GmailInputError(f"Gmail {field_name} contains an invalid recipient")
         addresses.append(normalized)
@@ -1457,14 +1345,10 @@ def _parse_recipients(
 
 
 def _validate_label_name(name: str) -> None:
-    if (
-        not isinstance(name, str)
-        or not name.strip()
-        or len(name) > MAX_LABEL_NAME_LENGTH
-        or _CONTROL_CHARACTER_PATTERN.search(name)
-        or name.strip().upper() in _FORBIDDEN_SYSTEM_LABELS
-    ):
-        raise GmailInputError("Gmail label name is invalid or system-controlled")
+    err = "Gmail label name is invalid or system-controlled"
+    cleaned = _check_text(name, max_length=MAX_LABEL_NAME_LENGTH, error=err).strip()
+    if cleaned.upper() in _FORBIDDEN_SYSTEM_LABELS:
+        raise GmailInputError(err)
 
 
 def _validate_label_ids(values: Sequence[str], name: str) -> list[str]:
@@ -1472,18 +1356,12 @@ def _validate_label_ids(values: Sequence[str], name: str) -> list[str]:
         raise GmailInputError(f"Gmail {name} must be a list of label IDs")
     if len(values) > MAX_LABEL_IDS:
         raise GmailInputError(f"Gmail {name} contains too many labels")
+    err = f"Gmail {name} contains a destructive or system-controlled label"
     result: list[str] = []
     for value in values:
-        if (
-            not isinstance(value, str)
-            or not value.strip()
-            or len(value) > MAX_LABEL_ID_LENGTH
-            or _CONTROL_CHARACTER_PATTERN.search(value)
-            or value.strip().upper() in _FORBIDDEN_SYSTEM_LABELS
-            or value.strip().upper().startswith("CATEGORY_")
-        ):
-            raise GmailInputError(
-                f"Gmail {name} contains a destructive or system-controlled label"
-            )
-        result.append(value.strip())
+        cleaned = _check_text(value, max_length=MAX_LABEL_ID_LENGTH, error=err).strip()
+        upper = cleaned.upper()
+        if upper in _FORBIDDEN_SYSTEM_LABELS or upper.startswith("CATEGORY_"):
+            raise GmailInputError(err)
+        result.append(cleaned)
     return result

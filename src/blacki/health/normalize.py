@@ -10,7 +10,7 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Any
+from typing import Any, TypeGuard
 
 from .models import HealthDay, HealthSleep, HealthWorkout
 
@@ -36,16 +36,11 @@ _DURATION_PATTERN = re.compile(r"^(?P<seconds>-?\d+(?:\.\d+)?)s$")
 class _DayBuilder:
     """Mutable accumulator used only during one in-memory sync."""
 
-    steps: int = 0
-    has_steps: bool = False
-    distance_meters: float = 0.0
-    has_distance: bool = False
-    active_calories_kcal: float = 0.0
-    has_active_calories: bool = False
-    active_minutes: int = 0
-    has_active_minutes: bool = False
-    active_zone_minutes: int = 0
-    has_active_zone_minutes: bool = False
+    steps: int | None = None
+    distance_meters: float | None = None
+    active_calories_kcal: float | None = None
+    active_minutes: int | None = None
+    active_zone_minutes: int | None = None
     resting_heart_rate_bpm: int | None = None
     weight_kg: float | None = None
     body_fat_percent: float | None = None
@@ -62,24 +57,14 @@ class _DayBuilder:
         """Build an immutable normalized day."""
         return HealthDay(
             date=day,
-            steps=self.steps if self.has_steps else None,
-            distance_meters=round(self.distance_meters, 3)
-            if self.has_distance
-            else None,
-            active_calories_kcal=round(self.active_calories_kcal, 2)
-            if self.has_active_calories
-            else None,
-            active_minutes=self.active_minutes if self.has_active_minutes else None,
-            active_zone_minutes=(
-                self.active_zone_minutes if self.has_active_zone_minutes else None
-            ),
+            steps=self.steps,
+            distance_meters=_opt_round(self.distance_meters, 3),
+            active_calories_kcal=_opt_round(self.active_calories_kcal, 2),
+            active_minutes=self.active_minutes,
+            active_zone_minutes=self.active_zone_minutes,
             resting_heart_rate_bpm=self.resting_heart_rate_bpm,
-            weight_kg=round(self.weight_kg, 3) if self.weight_kg is not None else None,
-            body_fat_percent=(
-                round(self.body_fat_percent, 2)
-                if self.body_fat_percent is not None
-                else None
-            ),
+            weight_kg=_opt_round(self.weight_kg, 3),
+            body_fat_percent=_opt_round(self.body_fat_percent, 2),
             heart_rate_zones=self.heart_rate_zones,
             heart_rate_zone_thresholds=tuple(self.heart_rate_zone_thresholds),
             workouts=tuple(self.workouts),
@@ -93,19 +78,16 @@ def normalize_data_points(
     """Normalize API data points and omit records with no usable date."""
     builders: dict[str, _DayBuilder] = defaultdict(_DayBuilder)
     for data_type, points in data_points_by_type.items():
+        component_name = DATA_COMPONENTS.get(data_type)
+        if component_name is None:
+            continue
         for point in points:
-            component_name = DATA_COMPONENTS.get(data_type)
-            if component_name is None:
-                continue
             component = point.get(component_name)
             if not isinstance(component, Mapping):
                 continue
             day = _date_for_component(component, data_type)
-            if day is None:
-                continue
-            builder = builders[day]
-            _apply_component(builder, component, data_type, point)
-
+            if day is not None:
+                _apply_component(builders[day], component, data_type, point)
     return [builders[day].to_day(day) for day in sorted(builders)]
 
 
@@ -116,37 +98,34 @@ def _apply_component(
     point: Mapping[str, Any],
 ) -> None:
     if data_type == "steps":
-        value = _number(component.get("count"))
-        if value is not None:
-            builder.steps += max(0, int(value))
-            builder.has_steps = True
+        if (value := _number(component.get("count"))) is not None:
+            builder.steps = (builder.steps or 0) + max(0, int(value))
     elif data_type == "distance":
-        value = _number(component.get("millimeters"))
-        if value is not None:
-            builder.distance_meters += max(0.0, value / 1000)
-            builder.has_distance = True
+        if (value := _number(component.get("millimeters"))) is not None:
+            builder.distance_meters = (builder.distance_meters or 0.0) + max(
+                0.0, value / 1000
+            )
     elif data_type == "active-energy-burned":
-        value = _number(component.get("kcal"))
-        if value is not None:
-            builder.active_calories_kcal += max(0.0, value)
-            builder.has_active_calories = True
+        if (value := _number(component.get("kcal"))) is not None:
+            builder.active_calories_kcal = (builder.active_calories_kcal or 0.0) + max(
+                0.0, value
+            )
     elif data_type == "active-minutes":
         records = component.get("activeMinutesByActivityLevel")
-        if isinstance(records, Sequence) and not isinstance(records, (str, bytes)):
+        if _is_seq(records):
             total = sum(
                 max(0, int(value))
                 for record in records
                 if isinstance(record, Mapping)
-                for value in [_number(record.get("activeMinutes"))]
+                for value in (_number(record.get("activeMinutes")),)
                 if value is not None
             )
-            builder.active_minutes += total
-            builder.has_active_minutes = True
+            builder.active_minutes = (builder.active_minutes or 0) + total
     elif data_type == "active-zone-minutes":
-        value = _number(component.get("activeZoneMinutes"))
-        if value is not None:
-            builder.active_zone_minutes += max(0, int(value))
-            builder.has_active_zone_minutes = True
+        if (value := _number(component.get("activeZoneMinutes"))) is not None:
+            builder.active_zone_minutes = (builder.active_zone_minutes or 0) + max(
+                0, int(value)
+            )
     elif data_type == "time-in-heart-rate-zone":
         zone = component.get("heartRateZoneType")
         minutes = _interval_minutes(component.get("interval"))
@@ -155,8 +134,7 @@ def _apply_component(
                 zone, 0
             ) + max(0, minutes)
     elif data_type == "daily-resting-heart-rate":
-        value = _number(component.get("beatsPerMinute"))
-        if value is not None:
+        if (value := _number(component.get("beatsPerMinute"))) is not None:
             builder.resting_heart_rate_bpm = max(0, int(value))
     elif data_type == "daily-heart-rate-zones":
         _add_zone_thresholds(builder, component)
@@ -190,35 +168,31 @@ def _add_workout(
     point: Mapping[str, Any],
 ) -> None:
     key = _record_key(point)
-    if key in builder.workout_keys:
-        return
     interval = component.get("interval")
-    if not isinstance(interval, Mapping):
+    if key in builder.workout_keys or not isinstance(interval, Mapping):
         return
     duration = _duration_seconds(component.get("activeDuration"))
     if duration is None:
         duration = _interval_seconds(interval)
     if duration is None:
         return
-    exercise_type = component.get("displayName") or component.get("exerciseType")
-    if not isinstance(exercise_type, str) or not exercise_type.strip():
-        exercise_type = "Workout"
-    metrics = component.get("metricsSummary")
-    metrics = metrics if isinstance(metrics, Mapping) else {}
+    exercise_type = (
+        _string_value(component.get("displayName"))
+        or _string_value(component.get("exerciseType"))
+        or "Workout"
+    )
+    raw_metrics = component.get("metricsSummary")
+    metrics = raw_metrics if isinstance(raw_metrics, Mapping) else {}
     calories = _number(metrics.get("caloriesKcal"))
-    active_zone_minutes = _number(metrics.get("activeZoneMinutes"))
+    azm = _number(metrics.get("activeZoneMinutes"))
     builder.workouts.append(
         HealthWorkout(
-            type=exercise_type.strip(),
+            type=exercise_type,
             minutes=max(0, int(round(duration / 60))),
             calories_kcal=round(max(0.0, calories), 2)
             if calories is not None
             else None,
-            active_zone_minutes=(
-                max(0, int(active_zone_minutes))
-                if active_zone_minutes is not None
-                else None
-            ),
+            active_zone_minutes=max(0, int(azm)) if azm is not None else None,
         )
     )
     builder.workout_keys.add(key)
@@ -230,23 +204,18 @@ def _add_sleep(
     point: Mapping[str, Any],
 ) -> None:
     key = _record_key(point)
-    if key in builder.sleep_keys:
-        return
     interval = component.get("interval")
-    if not isinstance(interval, Mapping):
+    if key in builder.sleep_keys or not isinstance(interval, Mapping):
         return
     minutes = _sleep_minutes(component, interval)
     if minutes is None:
         return
-    stages = _sleep_stages(component)
-    start_time = _string_value(interval.get("startTime"))
-    end_time = _string_value(interval.get("endTime"))
     builder.sleep.append(
         HealthSleep(
             minutes=max(0, int(minutes)),
-            start_time=start_time,
-            end_time=end_time,
-            stages=tuple(stages),
+            start_time=_string_value(interval.get("startTime")),
+            end_time=_string_value(interval.get("endTime")),
+            stages=tuple(_sleep_stages(component)),
         )
     )
     builder.sleep_keys.add(key)
@@ -256,10 +225,11 @@ def _sleep_minutes(
     component: Mapping[str, Any], interval: Mapping[str, Any]
 ) -> int | None:
     summary = component.get("summary")
-    if isinstance(summary, Mapping):
-        minutes = _number(summary.get("minutesAsleep"))
-        if minutes is not None:
-            return int(minutes)
+    if (
+        isinstance(summary, Mapping)
+        and (minutes := _number(summary.get("minutesAsleep"))) is not None
+    ):
+        return int(minutes)
     seconds = _interval_seconds(interval)
     return int(round(seconds / 60)) if seconds is not None else None
 
@@ -267,22 +237,20 @@ def _sleep_minutes(
 def _sleep_stages(component: Mapping[str, Any]) -> list[dict[str, Any]]:
     summary = component.get("summary")
     raw_stages = summary.get("stagesSummary") if isinstance(summary, Mapping) else None
-    if not isinstance(raw_stages, Sequence) or isinstance(raw_stages, (str, bytes)):
+    if not _is_seq(raw_stages):
         return []
-    stages: list[dict[str, Any]] = []
-    for stage in raw_stages:
-        if not isinstance(stage, Mapping):
-            continue
-        stage_type = stage.get("type")
-        minutes = _number(stage.get("minutes"))
-        if isinstance(stage_type, str) and minutes is not None:
-            stages.append({"type": stage_type, "minutes": max(0, int(minutes))})
-    return stages
+    return [
+        {"type": stage_type, "minutes": max(0, int(minutes))}
+        for stage in raw_stages
+        if isinstance(stage, Mapping)
+        and isinstance(stage_type := stage.get("type"), str)
+        and (minutes := _number(stage.get("minutes"))) is not None
+    ]
 
 
 def _add_zone_thresholds(builder: _DayBuilder, component: Mapping[str, Any]) -> None:
     zones = component.get("heartRateZones")
-    if not isinstance(zones, Sequence) or isinstance(zones, (str, bytes)):
+    if not _is_seq(zones):
         return
     for zone in zones:
         if not isinstance(zone, Mapping):
@@ -312,11 +280,11 @@ def _set_latest_measurement(
     if value is None:
         return
     sample_time = component.get("sampleTime")
-    timestamp = ""
-    if isinstance(sample_time, Mapping):
-        timestamp = _string_value(sample_time.get("physicalTime")) or ""
-    if not timestamp:
-        timestamp = _string_value(point.get("name")) or ""
+    timestamp = (
+        (_string_value(sample_time.get("physicalTime")) or "")
+        if isinstance(sample_time, Mapping)
+        else ""
+    ) or (_string_value(point.get("name")) or "")
     latest_field = (
         "latest_weight_time" if field_name == "weight_kg" else "latest_body_fat_time"
     )
@@ -327,62 +295,44 @@ def _set_latest_measurement(
     setattr(builder, latest_field, timestamp)
 
 
-def _date_for_component(component: Mapping[str, Any], data_type: str) -> str | None:
-    if data_type in {"daily-resting-heart-rate", "daily-heart-rate-zones"}:
-        direct = _date_from_value(component.get("date"))
-        if direct is not None:
-            return direct
-
-    interval = component.get("interval")
-    if isinstance(interval, Mapping):
-        preferred = (
-            ("civilEndTime", "endTime", "civilStartTime", "startTime")
-            if data_type == "sleep"
-            else (
-                "civilStartTime",
-                "startTime",
-                "civilEndTime",
-                "endTime",
-            )
-        )
-        for key in preferred:
-            value = interval.get(key)
-            parsed = _date_from_value(value)
-            if parsed is not None:
-                return parsed
-
-    sample_time = component.get("sampleTime")
-    if isinstance(sample_time, Mapping):
-        parsed = _date_from_value(sample_time.get("civilTime"))
-        if parsed is not None:
-            return parsed
-        parsed = _date_from_value(sample_time.get("physicalTime"))
-        if parsed is not None:
+def _first_date(mapping: Any, keys: tuple[str, ...]) -> str | None:
+    if not isinstance(mapping, Mapping):
+        return None
+    for key in keys:
+        if (parsed := _date_from_value(mapping.get(key))) is not None:
             return parsed
     return None
 
 
+def _date_for_component(component: Mapping[str, Any], data_type: str) -> str | None:
+    if data_type in {"daily-resting-heart-rate", "daily-heart-rate-zones"} and (
+        direct := _date_from_value(component.get("date"))
+    ):
+        return direct
+    interval_keys = (
+        ("civilEndTime", "endTime", "civilStartTime", "startTime")
+        if data_type == "sleep"
+        else ("civilStartTime", "startTime", "civilEndTime", "endTime")
+    )
+    return _first_date(component.get("interval"), interval_keys) or _first_date(
+        component.get("sampleTime"), ("civilTime", "physicalTime")
+    )
+
+
 def _date_from_value(value: Any) -> str | None:
     if isinstance(value, Mapping):
-        year = _number(value.get("year"))
-        month = _number(value.get("month"))
-        day = _number(value.get("day"))
+        year, month, day = (
+            _number(value.get("year")),
+            _number(value.get("month")),
+            _number(value.get("day")),
+        )
         if year is not None and month is not None and day is not None:
             try:
                 return date(int(year), int(month), int(day)).isoformat()
             except ValueError:
                 return None
-        date_value = value.get("date")
-        if isinstance(date_value, Mapping):
-            year = _number(date_value.get("year"))
-            month = _number(date_value.get("month"))
-            day = _number(date_value.get("day"))
-            if year is not None and month is not None and day is not None:
-                try:
-                    return date(int(year), int(month), int(day)).isoformat()
-                except ValueError:
-                    return None
-        return None
+        nested = value.get("date")
+        return _date_from_value(nested) if isinstance(nested, Mapping) else None
     if isinstance(value, str):
         try:
             return (
@@ -401,23 +351,21 @@ def _interval_minutes(value: Any) -> int | None:
 def _interval_seconds(value: Any) -> float | None:
     if not isinstance(value, Mapping):
         return None
-    start = value.get("startTime")
-    end = value.get("endTime")
+    start, end = value.get("startTime"), value.get("endTime")
     if not isinstance(start, str) or not isinstance(end, str):
         return None
     try:
-        start_dt = datetime.fromisoformat(start.replace("Z", "+00:00"))
-        end_dt = datetime.fromisoformat(end.replace("Z", "+00:00"))
+        seconds = (
+            datetime.fromisoformat(end.replace("Z", "+00:00"))
+            - datetime.fromisoformat(start.replace("Z", "+00:00"))
+        ).total_seconds()
     except ValueError:
         return None
-    seconds = (end_dt - start_dt).total_seconds()
     return seconds if math.isfinite(seconds) and seconds >= 0 else None
 
 
 def _duration_seconds(value: Any) -> float | None:
-    if not isinstance(value, str):
-        return None
-    match = _DURATION_PATTERN.fullmatch(value)
+    match = _DURATION_PATTERN.fullmatch(value) if isinstance(value, str) else None
     if match is None:
         return None
     seconds = float(match.group("seconds"))
@@ -432,6 +380,14 @@ def _number(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return parsed if math.isfinite(parsed) else None
+
+
+def _opt_round(value: float | None, digits: int) -> float | None:
+    return round(value, digits) if value is not None else None
+
+
+def _is_seq(value: Any) -> TypeGuard[Sequence[Any]]:
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
 
 
 def _string_value(value: Any) -> str | None:

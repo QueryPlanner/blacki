@@ -1,27 +1,13 @@
-"""Dependency injection container for managing application resources.
-
-This module provides a lightweight DI container to manage singleton lifecycles,
-replacing the global singleton pattern with explicit dependency injection.
-
-Usage:
-    container = await AppContainer.create(sqlite_path)
-    await container.initialize_all_storages()
-    set_container(container)
-    try:
-        reminder_storage = container.reminder_storage
-        # ... use storage ...
-    finally:
-        await container.close()
-        set_container(None)
-"""
+"""Dependency injection container for managing application resources."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Self, TypeVar, cast
 
 if TYPE_CHECKING:
     import aiosqlite
@@ -39,16 +25,23 @@ if TYPE_CHECKING:
     from blacki.workouts.storage import SqliteWorkoutStorage
 
 logger = logging.getLogger(__name__)
-
+_S = TypeVar("_S")
 _container: AppContainer | None = None
+_CLOSABLE_STORAGE_ATTRS = (
+    "_reminder_storage",
+    "_calorie_storage",
+    "_workout_storage",
+    "_preferences_storage",
+    "_declarative_db_storage",
+    "_google_health_storage",
+    "_gmail_storage",
+    "_user_file_storage",
+    "_telegram_access_storage",
+)
 
 
 def get_container() -> AppContainer:
-    """Return the global container instance.
-
-    Raises:
-        RuntimeError: If container is not initialized.
-    """
+    """Return the global container instance."""
     if _container is None:
         raise RuntimeError("AppContainer not initialized. Call set_container() first.")
     return _container
@@ -61,14 +54,7 @@ def set_container(container: AppContainer | None) -> None:
 
 
 async def init_container(sqlite_path: str | Path) -> AppContainer:
-    """Create and set the global container.
-
-    Args:
-        sqlite_path: Path to the SQLite database file.
-
-    Returns:
-        Initialized container with database connection.
-    """
+    """Create and set the global container."""
     container = await AppContainer.create(sqlite_path)
     set_container(container)
     return container
@@ -83,49 +69,23 @@ async def close_container() -> None:
 
 
 def reset_container_for_tests() -> None:
-    """Reset the global container reference without closing it.
-
-    Use this in tests when you want to clear the container reference
-    without calling async close. For proper cleanup, use close_container().
-    """
+    """Reset the global container reference without closing it."""
     global _container
     _container = None
 
 
 def set_container_from_connection(
-    conn: aiosqlite.Connection,
-    lock: asyncio.Lock | None = None,
+    conn: aiosqlite.Connection, lock: asyncio.Lock | None = None
 ) -> AppContainer:
-    """Create and set a container from an existing connection.
-
-    Useful for tests that create their own mock connection.
-
-    Args:
-        conn: An existing aiosqlite connection.
-        lock: Optional lock for write operations. If None, creates a new one.
-
-    Returns:
-        Container instance using the provided connection.
-    """
+    """Create and set a container from an existing connection."""
     global _container
-    _container = AppContainer(
-        conn=conn,
-        _lock=lock or asyncio.Lock(),
-    )
+    _container = AppContainer(conn=conn, _lock=lock or asyncio.Lock())
     return _container
 
 
 @dataclass
 class AppContainer:
-    """Container for managing application-wide resources.
-
-    Manages the lifecycle of the database connection and storage singletons.
-    All storages are lazily instantiated on first access.
-
-    Attributes:
-        conn: The aiosqlite connection.
-        _lock: Shared lock for write operations.
-    """
+    """Container for managing application-wide resources and lazy storages."""
 
     conn: aiosqlite.Connection
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
@@ -157,28 +117,16 @@ class AppContainer:
         default=None, init=False, repr=False
     )
     _miniapp_store: MiniAppStore | None = field(default=None, init=False, repr=False)
-    # Set by the server once the Google Health export worker is running, so
-    # MealService.mutate() can wake the dispatch loop right after a commit
-    # instead of waiting up to 60s for the next poll. None when the
-    # connector is not configured or not running (e.g. most tests).
     nutrition_export_worker: NutritionExportWorker | None = field(
         default=None, init=False, repr=False
     )
 
     @classmethod
     async def create(cls, sqlite_path: str | Path) -> Self:
-        """Create and initialize the container with a SQLite database.
-
-        Args:
-            sqlite_path: Path to the SQLite database file.
-
-        Returns:
-            Initialized container with database connection.
-        """
+        """Create and initialize the container with a SQLite database."""
         from blacki.storage.sqlite import create_connection
 
-        conn = await create_connection(sqlite_path)
-        return cls(conn=conn)
+        return cls(conn=await create_connection(sqlite_path))
 
     async def close(self) -> None:
         """Close all storage instances and the connection."""
@@ -187,59 +135,36 @@ class AppContainer:
         logger.info("AppContainer closed")
 
     async def _close_storages(self) -> None:
-        """Close all storage instances."""
-        if self._reminder_storage is not None:
-            await self._reminder_storage.close()
-            self._reminder_storage = None
-
-        if self._calorie_storage is not None:
-            await self._calorie_storage.close()
-            self._calorie_storage = None
-
-        if self._workout_storage is not None:
-            await self._workout_storage.close()
-            self._workout_storage = None
-
-        if self._preferences_storage is not None:
-            await self._preferences_storage.close()
-            self._preferences_storage = None
-
-        if self._declarative_db_storage is not None:
-            await self._declarative_db_storage.close()
-            self._declarative_db_storage = None
-
-        if self._google_health_storage is not None:
-            await self._google_health_storage.close()
-            self._google_health_storage = None
-
-        if self._gmail_storage is not None:
-            await self._gmail_storage.close()
-            self._gmail_storage = None
-
-        if self._user_file_storage is not None:
-            await self._user_file_storage.close()
-            self._user_file_storage = None
-
-        if self._telegram_access_storage is not None:
-            await self._telegram_access_storage.close()
-            self._telegram_access_storage = None
+        for attr in _CLOSABLE_STORAGE_ATTRS:
+            storage = getattr(self, attr)
+            if storage is not None:
+                await storage.close()
+                setattr(self, attr, None)
 
     async def initialize_all_storages(self) -> None:
-        """Initialize all storage instances.
+        """Initialize all storage instances."""
+        for storage in (
+            self.reminder_storage,
+            self.calorie_storage,
+            self.workout_storage,
+            self.preferences_storage,
+            self.declarative_db_storage,
+            self.google_health_storage,
+            self.gmail_storage,
+            self.user_file_storage,
+            self.telegram_access_storage,
+            self.miniapp_store,
+        ):
+            await storage.initialize()
 
-        This is optional - storages are also instantiated lazily on first access.
-        Call this during startup to catch initialization errors early.
-        """
-        await self.reminder_storage.initialize()
-        await self.calorie_storage.initialize()
-        await self.workout_storage.initialize()
-        await self.preferences_storage.initialize()
-        await self.declarative_db_storage.initialize()
-        await self.google_health_storage.initialize()
-        await self.gmail_storage.initialize()
-        await self.user_file_storage.initialize()
-        await self.telegram_access_storage.initialize()
-        await self.miniapp_store.initialize()
+    def _get_or_create(
+        self, attr: str, factory: Callable[[aiosqlite.Connection, asyncio.Lock], _S]
+    ) -> _S:
+        instance = getattr(self, attr)
+        if instance is None:
+            instance = factory(self.conn, self._lock)
+            setattr(self, attr, instance)
+        return cast("_S", instance)
 
     @property
     def lock(self) -> asyncio.Lock:
@@ -248,94 +173,62 @@ class AppContainer:
 
     @property
     def reminder_storage(self) -> SqliteReminderStorage:
-        """Get or create the reminder storage instance."""
-        if self._reminder_storage is None:
-            from blacki.reminders.storage import SqliteReminderStorage
+        from blacki.reminders.storage import SqliteReminderStorage
 
-            self._reminder_storage = SqliteReminderStorage(self.conn, self._lock)
-        return self._reminder_storage
+        return self._get_or_create("_reminder_storage", SqliteReminderStorage)
 
     @property
     def calorie_storage(self) -> SqliteCalorieStorage:
-        """Get or create the calorie storage instance."""
-        if self._calorie_storage is None:
-            from blacki.calories.storage import SqliteCalorieStorage
+        from blacki.calories.storage import SqliteCalorieStorage
 
-            self._calorie_storage = SqliteCalorieStorage(self.conn, self._lock)
-        return self._calorie_storage
+        return self._get_or_create("_calorie_storage", SqliteCalorieStorage)
 
     @property
     def workout_storage(self) -> SqliteWorkoutStorage:
-        """Get or create the workout storage instance."""
-        if self._workout_storage is None:
-            from blacki.workouts.storage import SqliteWorkoutStorage
+        from blacki.workouts.storage import SqliteWorkoutStorage
 
-            self._workout_storage = SqliteWorkoutStorage(self.conn, self._lock)
-        return self._workout_storage
+        return self._get_or_create("_workout_storage", SqliteWorkoutStorage)
 
     @property
     def preferences_storage(self) -> SqlitePreferencesStorage:
-        """Get or create the preferences storage instance."""
-        if self._preferences_storage is None:
-            from blacki.utils.preferences import SqlitePreferencesStorage
+        from blacki.utils.preferences import SqlitePreferencesStorage
 
-            self._preferences_storage = SqlitePreferencesStorage(self.conn, self._lock)
-        return self._preferences_storage
+        return self._get_or_create("_preferences_storage", SqlitePreferencesStorage)
 
     @property
     def declarative_db_storage(self) -> SqliteDeclarativeDbStorage:
-        """Get or create the declarative database storage instance."""
-        if self._declarative_db_storage is None:
-            from blacki.declarative_db.storage import SqliteDeclarativeDbStorage
+        from blacki.declarative_db.storage import SqliteDeclarativeDbStorage
 
-            self._declarative_db_storage = SqliteDeclarativeDbStorage(
-                self.conn, self._lock
-            )
-        return self._declarative_db_storage
+        return self._get_or_create(
+            "_declarative_db_storage", SqliteDeclarativeDbStorage
+        )
 
     @property
     def google_health_storage(self) -> SqliteGoogleHealthStorage:
-        """Get or create storage for Google Health credentials and records."""
-        if self._google_health_storage is None:
-            from blacki.health.storage import SqliteGoogleHealthStorage
+        from blacki.health.storage import SqliteGoogleHealthStorage
 
-            self._google_health_storage = SqliteGoogleHealthStorage(
-                self.conn, self._lock
-            )
-        return self._google_health_storage
+        return self._get_or_create("_google_health_storage", SqliteGoogleHealthStorage)
 
     @property
     def gmail_storage(self) -> SqliteGmailStorage:
-        """Get or create storage for Gmail OAuth state and connections."""
-        if self._gmail_storage is None:
-            from blacki.gmail.storage import SqliteGmailStorage
+        from blacki.gmail.storage import SqliteGmailStorage
 
-            self._gmail_storage = SqliteGmailStorage(self.conn, self._lock)
-        return self._gmail_storage
+        return self._get_or_create("_gmail_storage", SqliteGmailStorage)
 
     @property
     def user_file_storage(self) -> SqliteUserFileStorage:
-        """Get or create the durable user-file catalog."""
-        if self._user_file_storage is None:
-            from blacki.user_files.storage import SqliteUserFileStorage
+        from blacki.user_files.storage import SqliteUserFileStorage
 
-            self._user_file_storage = SqliteUserFileStorage(self.conn, self._lock)
-        return self._user_file_storage
+        return self._get_or_create("_user_file_storage", SqliteUserFileStorage)
 
     @property
     def telegram_access_storage(self) -> TelegramAccessStorage:
-        """Get or create local Telegram access and identity storage."""
-        if self._telegram_access_storage is None:
-            from blacki.telegram.access import TelegramAccessStorage
+        from blacki.telegram.access import TelegramAccessStorage
 
-            self._telegram_access_storage = TelegramAccessStorage(self.conn, self._lock)
-        return self._telegram_access_storage
+        return self._get_or_create("_telegram_access_storage", TelegramAccessStorage)
 
     @property
     def miniapp_store(self) -> MiniAppStore:
-        """Get or create Telegram Mini App page, card and preference storage."""
-        if self._miniapp_store is None:
-            from blacki.miniapp.store import MiniAppStore
+        from blacki.miniapp.store import MiniAppStore
 
-            self._miniapp_store = MiniAppStore(self.conn, self._lock)
-        return self._miniapp_store
+        return self._get_or_create("_miniapp_store", MiniAppStore)

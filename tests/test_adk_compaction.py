@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import pytest
 from google.adk.agents import LlmAgent
 from google.adk.apps.base_events_summarizer import BaseEventsSummarizer
 from google.adk.apps.compaction import _run_compaction_for_token_threshold_config
@@ -64,7 +63,6 @@ def _conversation_event(index: int) -> Event:
     )
 
 
-@pytest.mark.asyncio
 async def test_token_compaction_is_persisted_in_sqlite(tmp_path: Path) -> None:
     """Compact older events at the threshold without creating a new session."""
     config = app.events_compaction_config
@@ -161,7 +159,6 @@ def _responses_payload(output: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-@pytest.mark.asyncio
 async def test_openai_compaction_stores_message_text_and_asks_for_low_effort(
     tmp_path: Path,
 ) -> None:

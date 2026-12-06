@@ -544,13 +544,10 @@ def _inline_image_item(inline_data: types.Blob) -> dict[str, Any]:
 
 def _tool_response_text(response: types.FunctionResponse) -> str:
     """Return a function result as the JSON text the Responses API expects."""
-
-    try:
-        return json.dumps(response.response or {}, ensure_ascii=False, default=str)
-    except (TypeError, ValueError) as exc:
-        raise OpenAIRequestError(
-            "A tool response could not be serialized as JSON."
-        ) from exc
+    return _json_dumps(
+        response.response or {},
+        "A tool response could not be serialized as JSON.",
+    )
 
 
 def _resolve_output_call_id(
@@ -621,24 +618,20 @@ def _insert_missing_tool_results(
     )
 
 
+_TOOL_CHOICE_MODES = {
+    types.FunctionCallingConfigMode.AUTO: "auto",
+    types.FunctionCallingConfigMode.NONE: "none",
+}
+
+
 def _tool_choice(config: types.GenerateContentConfig) -> str | dict[str, Any] | None:
-    """Map ADK's function-calling mode to a Responses ``tool_choice``.
-
-    An allow-list is honoured only with mode ``ANY``, as Gemini does. Several
-    allowed names become an ``allowed_tools`` choice, so the model cannot call
-    a tool outside the list.
-    """
-
-    tool_config = config.tool_config
-    if tool_config is None or tool_config.function_calling_config is None:
+    """Map ADK's function-calling mode to a Responses ``tool_choice``."""
+    calling = config.tool_config.function_calling_config if config.tool_config else None
+    if calling is None:
         return None
-    calling = tool_config.function_calling_config
-    mode = calling.mode
-    if mode == types.FunctionCallingConfigMode.AUTO:
-        return "auto"
-    if mode == types.FunctionCallingConfigMode.NONE:
-        return "none"
-    if mode == types.FunctionCallingConfigMode.ANY:
+    if calling.mode in _TOOL_CHOICE_MODES:
+        return _TOOL_CHOICE_MODES[calling.mode]
+    if calling.mode == types.FunctionCallingConfigMode.ANY:
         names = list(calling.allowed_function_names or [])
         if not names:
             return "required"
@@ -719,13 +712,14 @@ def _lowercase_schema_types(value: object) -> object:
     return value
 
 
-def _json_dumps(value: object) -> str:
+def _json_dumps(
+    value: object,
+    error_message: str = "A function-call argument could not be serialized as JSON.",
+) -> str:
     try:
         return json.dumps(value, ensure_ascii=False, default=str)
     except (TypeError, ValueError) as exc:
-        raise OpenAIRequestError(
-            "A function-call argument could not be serialized as JSON."
-        ) from exc
+        raise OpenAIRequestError(error_message) from exc
 
 
 def _new_call_id() -> str:

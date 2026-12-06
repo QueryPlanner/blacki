@@ -3,15 +3,12 @@
 
 from pathlib import Path
 
-import pytest
-
 from blacki.storage.sqlite import create_connection
 
 
 class TestCreateConnection:
     """Tests for create_connection function."""
 
-    @pytest.mark.asyncio
     async def test_create_connection_creates_file(self, tmp_path: Path) -> None:
         """Should create database file and parent directories."""
         db_path = tmp_path / "subdir" / "test.db"
@@ -23,7 +20,6 @@ class TestCreateConnection:
 
         await conn.close()
 
-    @pytest.mark.asyncio
     async def test_create_connection_sets_row_factory(self, tmp_path: Path) -> None:
         """Should set row_factory to aiosqlite.Row."""
         db_path = tmp_path / "test.db"
@@ -34,7 +30,6 @@ class TestCreateConnection:
 
         await conn.close()
 
-    @pytest.mark.asyncio
     async def test_create_connection_configures_pragmas(self, tmp_path: Path) -> None:
         """Should configure WAL mode and other pragmas."""
         db_path = tmp_path / "test.db"

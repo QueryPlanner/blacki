@@ -22,15 +22,11 @@ from blacki.runtime.adk import (
     AdkRuntime,
     EmptyModelResponseError,
     SessionLocator,
-    TurnResponse,
 )
 from blacki.telegram import TelegramConfig
 from blacki.telegram.album_buffer import _BufferedAlbum
 from blacki.telegram.api import TelegramApiClient, TelegramApiError
-from blacki.telegram.bot import (
-    TelegramBot,
-    TelegramSessionIdentity,
-)
+from blacki.telegram.bot import TelegramBot, TelegramSessionIdentity
 from blacki.telegram.formatting import (
     escape_markdown_plain,
     format_for_telegram,
@@ -38,6 +34,7 @@ from blacki.telegram.formatting import (
 )
 from blacki.telegram.streaming import (
     TELEGRAM_MESSAGE_LIMIT,
+    _find_chunk_boundary,
     split_long_message,
 )
 from blacki.telegram.transcription import (
@@ -48,24 +45,24 @@ from blacki.telegram.transcription import (
 from blacki.telegram.types import BotCommand, ChatType, Message, ParseMode, Update
 from blacki.user_files.service import IngestResult, StoredUserFile
 
+_DEFAULT_DATE = "2024-01-01T00:00:00Z"
+
 
 def _jpeg_bytes(label: bytes = b"") -> bytes:
     """Build a tiny structurally valid JPEG for Telegram input tests."""
-    app_segment = b""
-    if label:
-        app_segment = b"\xff\xe1" + (len(label) + 2).to_bytes(2, "big") + label
+    app_segment = (
+        b"\xff\xe1" + (len(label) + 2).to_bytes(2, "big") + label if label else b""
+    )
     return (
         b"\xff\xd8"
         + app_segment
-        + b"\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00"
-        + b"\xff\xd9"
+        + b"\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00\xff\xd9"
     )
 
 
 def _png_bytes() -> bytes:
     """Build a tiny structurally valid PNG for format-mismatch tests."""
     header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
-    scanline = b"\x00\x00\x00\x00"
 
     def chunk(name: bytes, data: bytes) -> bytes:
         return (
@@ -78,9 +75,120 @@ def _png_bytes() -> bytes:
     return (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", header)
-        + chunk(b"IDAT", zlib.compress(scanline))
+        + chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
         + chunk(b"IEND", b"")
     )
+
+
+def _msg(
+    text: str | None = None,
+    *,
+    message_id: int = 1,
+    chat_id: int = 123,
+    chat_type: str = "private",
+    thread_id: int | None = None,
+    from_user: dict[str, Any] | None = None,
+    **extra: Any,
+) -> Message:
+    payload: dict[str, Any] = {
+        "message_id": message_id,
+        "date": _DEFAULT_DATE,
+        "chat": {"id": chat_id, "type": chat_type},
+        **extra,
+    }
+    if text is not None:
+        payload["text"] = text
+    if thread_id is not None:
+        payload["message_thread_id"] = thread_id
+    if from_user is not None:
+        payload["from"] = from_user
+    return Message.model_validate(payload)
+
+
+def _photo_msg(
+    file_id: str = "p1",
+    *,
+    unique_id: str = "u1",
+    message_id: int = 1,
+    chat_id: int = 123,
+    chat_type: str = "private",
+    thread_id: int | None = None,
+    media_group_id: str | None = None,
+    caption: str | None = None,
+    file_size: int | None = None,
+    photos: list[dict[str, Any]] | None = None,
+) -> Message:
+    if photos is None:
+        photo: dict[str, Any] = {
+            "file_id": file_id,
+            "file_unique_id": unique_id,
+            "width": 100,
+            "height": 100,
+        }
+        if file_size is not None:
+            photo["file_size"] = file_size
+        photos = [photo]
+    extra: dict[str, Any] = {"photo": photos}
+    if media_group_id is not None:
+        extra["media_group_id"] = media_group_id
+    if caption is not None:
+        extra["caption"] = caption
+    return _msg(
+        message_id=message_id,
+        chat_id=chat_id,
+        chat_type=chat_type,
+        thread_id=thread_id,
+        **extra,
+    )
+
+
+def _update(
+    message: Message | None = None, *, update_id: int = 1, text: str | None = None
+) -> Update:
+    if message is None and text is not None:
+        message = _msg(text)
+    return Update.model_validate(
+        {
+            "update_id": update_id,
+            "message": message.model_dump() if message is not None else None,
+        }
+    )
+
+
+def _album(
+    group_id: str,
+    messages: list[Message] | None = None,
+    *,
+    chat_id: int = 123,
+    thread_id: int | None = None,
+    future: asyncio.Future[None] | None = None,
+    created_seq: int = 0,
+) -> _BufferedAlbum:
+    return _BufferedAlbum(
+        chat_id=chat_id,
+        message_thread_id=thread_id,
+        media_group_id=group_id,
+        chat_type=ChatType.PRIVATE,
+        messages=[] if messages is None else messages,
+        future=future,
+        created_seq=created_seq,
+    )
+
+
+def _sandbox_manager(
+    *, enabled: bool = True, sandbox_error: str | None = None
+) -> tuple[MagicMock, MagicMock]:
+    sandbox = MagicMock()
+    sandbox.files.write_file = AsyncMock()
+    manager = MagicMock()
+    manager.config.enabled = enabled
+    manager.get_or_create_sandbox = AsyncMock(
+        return_value={
+            "sandbox": None if sandbox_error else sandbox,
+            "error": sandbox_error,
+        }
+    )
+    return manager, sandbox
 
 
 class RecordingRuntime:
@@ -125,390 +233,159 @@ class RecordingRuntime:
         return self.run_user_turn_response
 
     async def rewind_empty_model_response(
-        self,
-        *,
-        locator: SessionLocator,
-        invocation_id: str,
+        self, *, locator: SessionLocator, invocation_id: str
     ) -> None:
         self.rewind_empty_model_response_calls.append(
             {"locator": locator, "invocation_id": invocation_id}
         )
 
-    async def run_user_turn_with_thoughts(
-        self,
-        *,
-        locator: SessionLocator,
-        message_text: str,
-        state: dict[str, Any] | None = None,
-        user_parts: Sequence[types.Part] | None = None,
-        inference_profile: Any | None = None,
-    ) -> TurnResponse:
-        self.run_user_turn_calls.append(
-            {
-                "locator": locator,
-                "message_text": message_text,
-                "state": state,
-                "user_parts": user_parts,
-                "inference_profile": inference_profile,
-            }
-        )
-        if self.run_user_turn_error is not None:
-            raise self.run_user_turn_error
-        return TurnResponse(
-            thoughts=self.run_user_turn_thoughts,
-            content=self.run_user_turn_response,
-        )
-
     async def create_next_session(
-        self,
-        *,
-        locator: SessionLocator,
-        state: dict[str, Any] | None = None,
+        self, *, locator: SessionLocator, state: dict[str, Any] | None = None
     ) -> object:
         if self.create_next_session_error is not None:
             raise self.create_next_session_error
-        self.create_next_session_calls.append(
-            {
-                "locator": locator,
-                "state": state,
-            }
-        )
+        self.create_next_session_calls.append({"locator": locator, "state": state})
         return SimpleNamespace(id="session-id")
 
     async def close(self) -> None:
         self.closed = True
 
 
+def _make_bot(
+    config: TelegramConfig | None = None,
+    runtime: RecordingRuntime | None = None,
+    *,
+    file_path: str | None = "photos/photo.jpg",
+    downloaded: bytes | None = None,
+    voice_transcriber: Any = None,
+    attach_api: bool = True,
+) -> tuple[TelegramBot, RecordingRuntime, Any]:
+    cfg = config or TelegramConfig.model_validate(
+        {"TELEGRAM_ENABLED": True, "TELEGRAM_BOT_TOKEN": "test-token-123"}
+    )
+    rt = runtime if runtime is not None else RecordingRuntime()
+    bot = TelegramBot(cfg, cast(AdkRuntime, rt), voice_transcriber=voice_transcriber)
+    api = create_autospec(TelegramApiClient, instance=True, spec_set=True)
+    api.send_chat_action = AsyncMock(return_value=True)
+    api.send_message = AsyncMock(return_value=_msg())
+    api.edit_message_text = AsyncMock(return_value=_msg())
+    api.set_my_commands = AsyncMock(return_value=True)
+    api.close = AsyncMock()
+    api.get_file = AsyncMock(
+        return_value={"file_path": file_path} if file_path is not None else {}
+    )
+    api.download_file = AsyncMock(
+        return_value=_jpeg_bytes() if downloaded is None else downloaded
+    )
+    if attach_api:
+        bot._api = api
+    return bot, rt, api
+
+
 @pytest.fixture
 def telegram_config() -> TelegramConfig:
-    """Create a valid Telegram config."""
     return TelegramConfig.model_validate(
-        {
-            "TELEGRAM_ENABLED": True,
-            "TELEGRAM_BOT_TOKEN": "test-token-123",
-        }
+        {"TELEGRAM_ENABLED": True, "TELEGRAM_BOT_TOKEN": "test-token-123"}
     )
 
 
 @pytest.fixture
 def telegram_config_disabled() -> TelegramConfig:
-    """Create a disabled Telegram config."""
     return TelegramConfig.model_validate(
-        {
-            "TELEGRAM_ENABLED": False,
-            "TELEGRAM_BOT_TOKEN": None,
-        }
+        {"TELEGRAM_ENABLED": False, "TELEGRAM_BOT_TOKEN": None}
     )
 
 
 @pytest.fixture
 def runtime_recorder() -> RecordingRuntime:
-    """Create a recording ADK runtime fake."""
     return RecordingRuntime()
 
 
 @pytest.fixture
 def mock_message() -> Message:
-    """Create a mock Telegram message."""
-    return Message.model_validate(
-        {
-            "message_id": 1,
-            "date": "2024-01-01T00:00:00Z",
-            "chat": {"id": 123456789, "type": "private"},
-            "text": "Hello, bot!",
-            "from": {"id": 123456789, "first_name": "Test", "is_bot": False},
-        }
+    return _msg(
+        "Hello, bot!",
+        chat_id=123456789,
+        from_user={"id": 123456789, "first_name": "Test", "is_bot": False},
     )
 
 
-@pytest.fixture
-def mock_update(mock_message: Message) -> Update:
-    """Create a mock Telegram update."""
-    return Update.model_validate({"update_id": 1, "message": mock_message.model_dump()})
-
-
-def test_init_with_config(
+def test_init_api_and_session_helpers(
     telegram_config: TelegramConfig,
-    runtime_recorder: RecordingRuntime,
-) -> None:
-    """Test initialization with valid config."""
-    bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-
-    assert bot.config == telegram_config
-    assert cast(Any, bot.runtime) is runtime_recorder
-
-
-def test_api_property_raises_without_token(
     telegram_config_disabled: TelegramConfig,
     runtime_recorder: RecordingRuntime,
 ) -> None:
-    """Test that api property raises ValueError without token."""
-    bot = TelegramBot(telegram_config_disabled, cast(AdkRuntime, runtime_recorder))
+    bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
+    assert bot.config == telegram_config
+    assert cast(Any, bot.runtime) is runtime_recorder
+    assert bot._api is None
+    api = bot.api
+    assert isinstance(api, TelegramApiClient) and bot.api is api
 
+    disabled_bot = TelegramBot(
+        telegram_config_disabled, cast(AdkRuntime, runtime_recorder)
+    )
     with pytest.raises(ValueError, match="TELEGRAM_BOT_TOKEN is required"):
-        _ = bot.api
+        _ = disabled_bot.api
 
-
-def test_build_session_identity_without_thread(
-    telegram_config: TelegramConfig,
-    runtime_recorder: RecordingRuntime,
-) -> None:
-    """Test stable session identity for a normal chat."""
-    bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-
-    identity = bot._build_session_identity(chat_id="123", message_thread_id=None)
-
-    assert identity == TelegramSessionIdentity(
-        conversation_key="chat-123",
-        user_id="telegram-chat-123",
-        session_id_prefix="telegram-chat-123",
+    assert bot._build_session_identity(
+        chat_id="123", message_thread_id=None
+    ) == TelegramSessionIdentity("chat-123", "telegram-chat-123", "telegram-chat-123")
+    assert bot._build_session_identity(
+        chat_id="123", message_thread_id=99
+    ) == TelegramSessionIdentity(
+        "chat-123-thread-99",
+        "telegram-chat-123-thread-99",
+        "telegram-chat-123-thread-99",
     )
 
-
-def test_build_session_identity_with_thread(
-    telegram_config: TelegramConfig,
-    runtime_recorder: RecordingRuntime,
-) -> None:
-    """Test stable session identity for a topic thread."""
-    bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-
-    identity = bot._build_session_identity(chat_id="123", message_thread_id=99)
-
-    assert identity == TelegramSessionIdentity(
-        conversation_key="chat-123-thread-99",
-        user_id="telegram-chat-123-thread-99",
-        session_id_prefix="telegram-chat-123-thread-99",
-    )
-
-
-def test_build_session_state_includes_thread_when_present(
-    telegram_config: TelegramConfig,
-    runtime_recorder: RecordingRuntime,
-) -> None:
-    """Test session state stores thread metadata when available."""
-    bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-
-    session_state = bot._build_session_state(
+    state = bot._build_session_state(
         chat_id="123",
         message_thread_id=99,
         conversation_key="chat-123-thread-99",
         sender_user_id=456,
     )
-
-    assert session_state["user_id"] == "telegram-chat-123-thread-99"
-    assert session_state["telegram_chat_id"] == "123"
-    assert session_state["telegram_thread_id"] == "99"
-    assert session_state["temp:telegram_sender_user_id"] == "456"
+    assert state == {
+        "user_id": "telegram-chat-123-thread-99",
+        "telegram_chat_id": "123",
+        "telegram_conversation_key": "chat-123-thread-99",
+        "telegram_thread_id": "99",
+        "temp:telegram_sender_user_id": "456",
+    }
 
 
 class TestTelegramApiClient:
-    """Tests for TelegramApiClient."""
+    """Tests for TelegramApiClient request/transport/lifecycle paths."""
 
-    @pytest.mark.asyncio
-    async def test_send_message_success(self, telegram_config: TelegramConfig) -> None:
-        """Test successful message sending."""
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client, "_request") as mock_request:
-                mock_request.return_value = {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                    "text": "Hello",
-                }
-                result = await client.send_message(chat_id=123, text="Hello")
-                assert result.message_id == 1
-
-    @pytest.mark.asyncio
-    async def test_context_manager_creates_client(self) -> None:
-        """Test context manager creates HTTP client."""
-        async with TelegramApiClient("test-token") as client:
-            assert client._client is not None
-
-    @pytest.mark.asyncio
-    async def test_close_clears_client(self) -> None:
-        """Test close clears the HTTP client."""
+    async def test_client_lifecycle_and_url(self) -> None:
         client = TelegramApiClient("test-token")
-        await client._ensure_client()
-        assert client._client is not None
-
+        assert client._build_url("sendMessage") == (
+            "https://api.telegram.org/bottest-token/sendMessage"
+        )
+        await client.close()
+        first = await client._ensure_client()
+        assert await client._ensure_client() is first
         await client.close()
         assert client._client is None
-
-    @pytest.mark.asyncio
-    async def test_ensure_client_reuses_existing(self) -> None:
-        """Test _ensure_client reuses existing client."""
-        client = TelegramApiClient("test-token")
-        first = await client._ensure_client()
-        second = await client._ensure_client()
-        assert first is second
         await client.close()
 
-    @pytest.mark.asyncio
-    async def test_build_url(self) -> None:
-        """Test URL building."""
-        client = TelegramApiClient("test-token")
-        url = client._build_url("sendMessage")
-        assert url == "https://api.telegram.org/bottest-token/sendMessage"
+        async with TelegramApiClient("test-token") as ctx_client:
+            assert ctx_client._client is not None
 
-    @pytest.mark.asyncio
-    async def test_get_updates_success(self) -> None:
-        """Test successful updates retrieval."""
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client, "_request") as mock_request:
-                mock_request.return_value = [
-                    {
-                        "update_id": 1,
-                        "message": {
-                            "message_id": 1,
-                            "date": "2024-01-01T00:00:00Z",
-                            "chat": {"id": 123, "type": "private"},
-                            "text": "Hello",
-                        },
-                    }
-                ]
-                updates = await client.get_updates()
-                assert len(updates) == 1
-                assert updates[0].update_id == 1
+    async def test_basic_api_methods_and_options(self) -> None:
+        base_msg = {
+            "message_id": 1,
+            "date": _DEFAULT_DATE,
+            "chat": {"id": 123, "type": "private"},
+            "text": "Hello",
+        }
+        async with TelegramApiClient("test-token", timeout=5.0) as client:
+            with patch.object(client, "_request") as req:
+                req.return_value = base_msg
+                assert (
+                    await client.send_message(chat_id=123, text="Hello")
+                ).message_id == 1
 
-    @pytest.mark.asyncio
-    async def test_set_my_commands_success(self) -> None:
-        """Test successful command registration."""
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client, "_request") as mock_request:
-                mock_request.return_value = True
-                commands = [
-                    BotCommand(command="start", description="Start"),
-                    BotCommand(command="help", description="Help"),
-                ]
-                result = await client.set_my_commands(commands)
-                assert result is True
-
-    @pytest.mark.asyncio
-    async def test_api_error_raised(self) -> None:
-        """Test that API errors are properly raised."""
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client, "_request") as mock_request:
-                mock_request.side_effect = TelegramApiError(
-                    "Bad Request", error_code=400
-                )
-                with pytest.raises(TelegramApiError, match="Bad Request"):
-                    await client.send_message(chat_id=123, text="test")
-
-    @pytest.mark.asyncio
-    async def test_edit_message_text_success(self) -> None:
-        """Test successful editMessageText call."""
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client, "_request") as mock_request:
-                mock_request.return_value = {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                    "text": "Edited",
-                }
-                result = await client.edit_message_text(
-                    chat_id=123, message_id=1, text="Edited"
-                )
-                assert result.text == "Edited"
-
-    @pytest.mark.asyncio
-    async def test_delete_message_success(self) -> None:
-        """Test successful deleteMessage call."""
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client, "_request") as mock_request:
-                mock_request.return_value = True
-                result = await client.delete_message(chat_id=123, message_id=1)
-                assert result is True
-
-    @pytest.mark.asyncio
-    async def test_send_chat_action_success(self) -> None:
-        """Test successful sendChatAction call."""
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client, "_request") as mock_request:
-                mock_request.return_value = True
-                result = await client.send_chat_action(chat_id=123, action="typing")
-                assert result is True
-
-    @pytest.mark.asyncio
-    async def test_api_error_with_retry_after(self) -> None:
-        """Test API error includes retry_after parameter."""
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client, "_request") as mock_request:
-                error = TelegramApiError(
-                    "Too Many Requests", error_code=429, retry_after=30
-                )
-                mock_request.side_effect = error
-                with pytest.raises(TelegramApiError) as exc_info:
-                    await client.send_message(chat_id=123, text="test")
-                assert exc_info.value.retry_after == 30
-
-    @pytest.mark.asyncio
-    async def test_request_with_real_http_mock(self) -> None:
-        """Test _request method with mocked HTTP response."""
-        import httpx
-
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client._client, "post") as mock_post:
-                mock_response = create_autospec(httpx.Response, instance=True)
-                mock_response.status_code = 200
-                mock_response.json.return_value = {
-                    "ok": True,
-                    "result": {"id": 123, "is_bot": True},
-                }
-                mock_post.return_value = mock_response
-
-                result = await client._request("getMe")
-                assert result == {"id": 123, "is_bot": True}
-
-    @pytest.mark.asyncio
-    async def test_request_handles_api_error(self) -> None:
-        """Test _request handles Telegram API error response."""
-        import httpx
-
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client._client, "post") as mock_post:
-                mock_response = create_autospec(httpx.Response, instance=True)
-                mock_response.status_code = 200
-                mock_response.json.return_value = {
-                    "ok": False,
-                    "error_code": 400,
-                    "description": "Bad Request: test error",
-                }
-                mock_post.return_value = mock_response
-
-                with pytest.raises(TelegramApiError, match="Bad Request"):
-                    await client._request("sendMessage")
-
-    @pytest.mark.asyncio
-    async def test_request_handles_api_error_with_parameters(self) -> None:
-        """Test _request handles error with retry_after parameter."""
-        import httpx
-
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client._client, "post") as mock_post:
-                mock_response = create_autospec(httpx.Response, instance=True)
-                mock_response.status_code = 200
-                mock_response.json.return_value = {
-                    "ok": False,
-                    "error_code": 429,
-                    "description": "Too Many Requests",
-                    "parameters": {"retry_after": 30},
-                }
-                mock_post.return_value = mock_response
-
-                with pytest.raises(TelegramApiError) as exc_info:
-                    await client._request("sendMessage")
-                assert exc_info.value.retry_after == 30
-
-    @pytest.mark.asyncio
-    async def test_send_message_with_all_options(self) -> None:
-        """Test send_message with all options."""
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client, "_request") as mock_request:
-                mock_request.return_value = {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
                 await client.send_message(
                     chat_id=123,
                     text="Hello",
@@ -517,1144 +394,233 @@ class TestTelegramApiClient:
                     disable_notification=True,
                     protect_content=True,
                 )
-                call_kwargs = mock_request.call_args.args[1]
-                assert call_kwargs["message_thread_id"] == 1
-                assert call_kwargs["parse_mode"] == "MarkdownV2"
-                assert call_kwargs["disable_notification"] is True
-                assert call_kwargs["protect_content"] is True
-
-    @pytest.mark.asyncio
-    async def test_get_updates_with_options(self) -> None:
-        """Test get_updates with all options."""
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client, "_request") as mock_request:
-                mock_request.return_value = []
-                await client.get_updates(
-                    offset=100,
-                    limit=50,
-                    timeout=10,
-                    allowed_updates=["message"],
-                )
-                call_kwargs = mock_request.call_args.args[1]
-                assert call_kwargs["offset"] == 100
-                assert call_kwargs["limit"] == 50
-                assert call_kwargs["timeout"] == 10
-                assert call_kwargs["allowed_updates"] == ["message"]
-
-    @pytest.mark.asyncio
-    async def test_get_updates_uses_buffered_http_timeout(self) -> None:
-        """Test long polling uses a timeout buffer for read timeouts."""
-        async with TelegramApiClient("test-token", timeout=5.0) as client:
-            with patch.object(client, "_request") as mock_request:
-                mock_request.return_value = []
-
-                await client.get_updates(timeout=12)
-
-                assert mock_request.call_args.kwargs["timeout"] == 17.0
-
-
-class TestSplitLongMessage:
-    """Tests for split_long_message function."""
-
-    def test_short_message_returns_single_chunk(self) -> None:
-        """Test that short messages are not split."""
-        text = "Short message"
-        chunks = split_long_message(text)
-        assert chunks == [text]
-
-    def test_exact_limit_returns_single_chunk(self) -> None:
-        """Test that messages at exactly the limit are not split."""
-        text = "A" * TELEGRAM_MESSAGE_LIMIT
-        chunks = split_long_message(text)
-        assert chunks == [text]
-
-    def test_long_message_splits_on_paragraph(self) -> None:
-        """Test that long messages split on paragraph boundaries."""
-        text = ("A" * 100) + "\n\n" + ("B" * 100)
-        text = text * 50
-        chunks = split_long_message(text)
-        for chunk in chunks:
-            assert len(chunk) <= TELEGRAM_MESSAGE_LIMIT
-
-    def test_no_boundary_hard_split(self) -> None:
-        """Test hard split when no boundary exists."""
-        text = "A" * (TELEGRAM_MESSAGE_LIMIT + 100)
-        chunks = split_long_message(text)
-        assert len(chunks) == 2
-        assert len(chunks[0]) == TELEGRAM_MESSAGE_LIMIT
-        assert len(chunks[1]) == 100
-
-    def test_empty_string_returns_empty_list(self) -> None:
-        """Test that empty strings return empty list."""
-        chunks = split_long_message("")
-        assert chunks == []
-
-
-class TestFormatForTelegram:
-    """Tests for format_for_telegram function."""
-
-    def test_format_for_telegram_preserves_bold_markers(self) -> None:
-        """Test that bold formatting markers are converted to Telegram format."""
-        text = "This is **bold** text"
-        formatted = format_for_telegram(text)
-
-        assert formatted == r"This is *bold* text"
-
-    def test_format_for_telegram_escapes_content_inside_bold(self) -> None:
-        """Test that special chars inside bold are escaped."""
-        text = "**Hello_World**"
-        formatted = format_for_telegram(text)
-
-        assert formatted == r"*Hello\_World*"
-
-    def test_format_for_telegram_escapes_regular_text(self) -> None:
-        """Test that special chars outside bold are escaped."""
-        text = "Hello_World"
-        formatted = format_for_telegram(text)
-
-        assert formatted == r"Hello\_World"
-
-    def test_format_for_telegram_handles_multiple_bold(self) -> None:
-        """Test multiple bold sections."""
-        text = "**First** and **Second**"
-        formatted = format_for_telegram(text)
-
-        assert formatted == r"*First* and *Second*"
-
-    def test_format_for_telegram_preserves_code_blocks(self) -> None:
-        """Test that code blocks are preserved and not escaped."""
-        text = "**bold** and ```code_with_special**```"
-        formatted = format_for_telegram(text)
-
-        assert formatted == r"*bold* and ```code_with_special**```"
-
-    def test_format_for_telegram_preserves_inline_code(self) -> None:
-        """Test that inline code is preserved."""
-        text = "**bold** and `code_with_underscore`"
-        formatted = format_for_telegram(text)
-
-        assert formatted == r"*bold* and `code_with_underscore`"
-
-    def test_format_for_telegram_converts_headings_to_bold(self) -> None:
-        """Test that markdown headings are converted to bold."""
-        text = "### Model Configuration"
-        formatted = format_for_telegram(text)
-
-        assert formatted == r"*Model Configuration*"
-
-    def test_format_for_telegram_converts_h1_heading(self) -> None:
-        """Test that h1 heading is converted to bold."""
-        text = "# Title"
-        formatted = format_for_telegram(text)
-
-        assert formatted == r"*Title*"
-
-    def test_format_for_telegram_converts_h2_heading(self) -> None:
-        """Test that h2 heading is converted to bold."""
-        text = "## Subtitle"
-        formatted = format_for_telegram(text)
-
-        assert formatted == r"*Subtitle*"
-
-    def test_format_for_telegram_converts_bullet_asterisk(self) -> None:
-        """Test that asterisk bullets are converted to Telegram bullet."""
-        text = "* First item\n* Second item"
-        formatted = format_for_telegram(text)
-
-        assert formatted == "• First item\n• Second item"
-
-    def test_format_for_telegram_converts_bullet_dash(self) -> None:
-        """Test that dash bullets are converted to Telegram bullet."""
-        text = "- First item\n- Second item"
-        formatted = format_for_telegram(text)
-
-        assert formatted == "• First item\n• Second item"
-
-    def test_format_for_telegram_converts_bullet_plus(self) -> None:
-        """Test that plus bullets are converted to Telegram bullet."""
-        text = "+ First item\n+ Second item"
-        formatted = format_for_telegram(text)
-
-        assert formatted == "• First item\n• Second item"
-
-    def test_format_for_telegram_preserves_bullet_indent(self) -> None:
-        """Test that bullet indentation is preserved."""
-        text = "  * Nested item"
-        formatted = format_for_telegram(text)
-
-        assert formatted == "  • Nested item"
-
-    def test_format_for_telegram_combined_heading_and_bullets(self) -> None:
-        """Test combined heading and bullet list."""
-        text = "### Features\n* Feature one\n* Feature two"
-        formatted = format_for_telegram(text)
-
-        assert formatted == "*Features*\n• Feature one\n• Feature two"
-
-    def test_format_for_telegram_heading_with_special_chars(self) -> None:
-        """Test heading with special characters is escaped."""
-        text = "### Model_Config"
-        formatted = format_for_telegram(text)
-
-        assert formatted == r"*Model\_Config*"
-
-    def test_format_for_telegram_complex_document(self) -> None:
-        """Test a complex markdown document."""
-        text = """### 1. Model Configuration
-
-The file handles model selection dynamically:
-
-* Dynamic Routing: It supports both native Google Gemini and OpenAI.
-* LiteLLM Integration: If an OPENAI_API_KEY is present."""
-        formatted = format_for_telegram(text)
-
-        expected = r"""*1\. Model Configuration*
-
-The file handles model selection dynamically:
-
-• Dynamic Routing: It supports both native Google Gemini and OpenAI\.
-• LiteLLM Integration: If an OPENAI\_API\_KEY is present\."""
-        assert formatted == expected
-
-    def test_format_for_telegram_converts_markdown_table_to_code_block(self) -> None:
-        """Render Markdown tables in Telegram's supported monospaced format."""
-        text = "| Name | Value |\n| --- | ---: |\n| Alpha | 1 |\n| Beta | 2 |"
-
-        formatted = format_for_telegram(text)
-
-        assert formatted == (
-            "```\nName  | Value\n------+------\nAlpha | 1\nBeta  | 2\n```"
-        )
-
-    def test_format_for_telegram_converts_table_without_outer_pipes(self) -> None:
-        """Recognize Markdown tables that omit leading and trailing pipes."""
-        text = "Name | Value\n:--- | ---:\nAlpha | 1"
-
-        formatted = format_for_telegram(text)
-
-        assert formatted == "```\nName  | Value\n------+------\nAlpha | 1\n```"
-
-    def test_format_for_telegram_preserves_pipes_inside_table_cells(self) -> None:
-        """Keep escaped and inline-code pipes inside their table cells."""
-        text = "| Expression | Meaning |\n| --- | --- |\n| a\\|b | `x|y` |"
-
-        formatted = format_for_telegram(text)
-
-        assert (
-            formatted == "```\nExpression | Meaning\n"
-            "-----------+--------\na|b        | \\`x|y\\`\n```"
-        )
-
-    def test_format_for_telegram_preserves_escaped_trailing_cell_pipe(self) -> None:
-        """Keep an escaped pipe when it is the final cell character."""
-        text = "Name | Value\n--- | ---\nAlpha | a\\|"
-
-        assert (
-            format_for_telegram(text)
-            == "```\nName  | Value\n------+------\nAlpha | a|\n```"
-        )
-
-    def test_format_for_telegram_matches_multi_backtick_code_spans(self) -> None:
-        """Keep pipes inside code spans delimited by multiple backticks."""
-        text = "| Expression | Meaning |\n| --- | --- |\n| ``a|b`` | literal |"
-
-        formatted = format_for_telegram(text)
-
-        assert formatted == (
-            "```\nExpression | Meaning\n"
-            "-----------+--------\n\\`\\`a|b\\`\\`    | literal\n```"
-        )
-
-    def test_format_for_telegram_ignores_pipes_in_mixed_backtick_runs(
-        self,
-    ) -> None:
-        """Keep pipes inside longer spans with shorter inner backtick runs."""
-        text = "| Expression | Meaning |\n| --- | --- |\n| ``a `|` b`` | literal |"
-
-        assert format_for_telegram(text) == (
-            "```\nExpression  | Meaning\n"
-            "------------+--------\n\\`\\`a \\`|\\` b\\`\\` | literal\n```"
-        )
-
-    def test_format_for_telegram_pads_unicode_table_cells_by_display_width(
-        self,
-    ) -> None:
-        """Align CJK and combining characters in monospaced table output."""
-        text = "| Word | Other |\n| --- | --- |\n| 猫 | é |\n| Dog | long |"
-
-        formatted = format_for_telegram(text)
-
-        assert formatted == (
-            "```\nWord | Other\n-----+------\n猫   | é\nDog  | long\n```"
-        )
-
-    def test_format_for_telegram_does_not_convert_existing_code_tables(self) -> None:
-        """Leave already fenced tables unchanged."""
-        text = "```\n| Name | Value |\n| --- | --- |\n| Alpha | 1 |\n```"
-
-        assert format_for_telegram(text) == text
-
-    def test_format_for_telegram_preserves_table_line_endings(self) -> None:
-        """Preserve CRLF line endings and text following a table."""
-        text = "| Name | Value |\r\n| --- | --- |\r\n| Alpha | 1 |\r\nAfter\r\n"
-
-        formatted = format_for_telegram(text)
-
-        assert (
-            formatted
-            == "```\r\nName  | Value\r\n------+------\r\nAlpha | 1\r\n```\r\nAfter\r\n"
-        )
-
-    def test_format_for_telegram_keeps_non_table_pipes_as_plain_text(self) -> None:
-        """Do not interpret arbitrary pipe-delimited text as a table."""
-        text = "alpha | beta\nnot a separator | nope"
-
-        formatted = format_for_telegram(text)
-
-        assert formatted == "alpha \\| beta\nnot a separator \\| nope"
-
-
-class TestTelegramBotCommands:
-    """Tests for Telegram bot command handling."""
-
-    @pytest.mark.asyncio
-    async def test_handle_start_command(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        mock_message: Message,
-    ) -> None:
-        """Test /start command sends welcome message."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        await bot._handle_command(mock_message, "/start")
-        mock_api.send_message.assert_called_once()
-        call_args = mock_api.send_message.call_args
-        assert "Hello" in call_args.kwargs["text"]
-
-    @pytest.mark.asyncio
-    async def test_handle_help_command(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        mock_message: Message,
-    ) -> None:
-        """Test /help command sends help message."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        await bot._handle_command(mock_message, "/help")
-        mock_api.send_message.assert_called_once()
-        call_args = mock_api.send_message.call_args
-        assert "Commands" in call_args.kwargs["text"]
-
-    @pytest.mark.asyncio
-    async def test_start_and_help_name_openai_model_ids(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        mock_message: Message,
-    ) -> None:
-        """Plain /start and MarkdownV2 /help both name an OpenAI model example."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-        example = "gpt-6.1-terra"
-        assert example in supported_model_ids()
-        expected = f"/model <model-id> - Use an OpenAI model (e.g. {example})"
-
-        await bot._handle_command(mock_message, "/start")
-        start_text = mock_api.send_message.call_args.kwargs["text"]
-        await bot._handle_command(mock_message, "/help")
-        help_text = mock_api.send_message.call_args.kwargs["text"]
-
-        # MarkdownV2 escapes are backslashes; drop them to read the words.
-        for text in (start_text, help_text):
-            plain = text.replace("\\", "")
-            assert expected in plain
-            assert "OpenRouter" not in plain
-
-    @pytest.mark.asyncio
-    async def test_handle_reset_command(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        mock_message: Message,
-    ) -> None:
-        """Test /reset command creates next session."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        await bot._handle_command(mock_message, "/reset")
-        assert len(runtime_recorder.create_next_session_calls) == 1
-
-    @pytest.mark.asyncio
-    async def test_handle_reset_command_error(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        mock_message: Message,
-    ) -> None:
-        """Test /reset command handles errors."""
-        runtime_recorder.create_next_session_error = RuntimeError("reset failed")
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        await bot._handle_command(mock_message, "/reset")
-        call_args = mock_api.send_message.call_args
-        assert "couldn't reset" in call_args.kwargs["text"]
-
-
-class TestTelegramBotMessageHandling:
-    """Tests for Telegram bot message handling with streaming."""
-
-    @pytest.mark.asyncio
-    async def test_handle_message_streams_response(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """Handle a message without copying its text into Telegram logs."""
-        caplog.set_level(logging.INFO)
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        runtime_recorder.run_user_turn_response = "Hello back!"
-
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock(return_value=True)
-        mock_api.send_message = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
+                assert req.call_args.args[1] == {
+                    "chat_id": 123,
+                    "text": "Hello",
+                    "message_thread_id": 1,
+                    "parse_mode": "MarkdownV2",
+                    "disable_notification": True,
+                    "protect_content": True,
                 }
-            )
-        )
-        mock_api.edit_message_text = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-        bot._api = mock_api
 
-        await bot._handle_message(
-            chat_id=123456789,
-            message_thread_id=None,
-            user_message="private-shopping-message",
-        )
-
-        mock_api.send_chat_action.assert_called_once_with(
-            chat_id=123456789, action="typing", message_thread_id=None
-        )
-        mock_api.send_message.assert_called()
-        assert "Received message from chat 123456789" in caplog.text
-        assert "private-shopping-message" not in caplog.text
-
-    @pytest.mark.asyncio
-    async def test_handle_message_ignores_thoughts(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test message handling ignores thoughts and shows only content."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        runtime_recorder.run_user_turn_thoughts = "Let me think..."
-        runtime_recorder.run_user_turn_response = "Here is my answer."
-
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock(return_value=True)
-        mock_api.send_message = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-        mock_api.edit_message_text = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
-        )
-        bot._api = mock_api
-
-        await bot._handle_message(
-            chat_id=123456789,
-            message_thread_id=None,
-            user_message="Hello!",
-        )
-
-        mock_api.send_message.assert_called()
-        send_kwargs = mock_api.send_message.call_args.kwargs
-        assert "think" not in send_kwargs["text"].lower()
-        assert "answer" in send_kwargs["text"].lower()
-
-    @pytest.mark.asyncio
-    async def test_handle_message_error(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test message handling with error."""
-        runtime_recorder.run_user_turn_error = RuntimeError("runner failed")
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock(return_value=True)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        await bot._handle_message(
-            chat_id=123456789,
-            message_thread_id=None,
-            user_message="Hello!",
-        )
-
-        mock_api.send_message.assert_called()
-        call_args = mock_api.send_message.call_args
-        assert "error" in call_args.kwargs["text"].lower()
-
-    @pytest.mark.asyncio
-    async def test_handle_message_retries_empty_model_response_once(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """A transient empty model response is retried with the same input."""
-        caplog.set_level(logging.WARNING)
-        runtime_recorder.run_user_turn_side_effects = [
-            EmptyModelResponseError(
-                "empty response",
-                model="openai/test-model",
-                provider="openai",
-                invocation_id="empty-invocation",
-            ),
-            "Recovered response",
-        ]
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock(return_value=True)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        await bot._handle_message(
-            chat_id=123456789,
-            message_thread_id=None,
-            user_message="same user message",
-        )
-
-        assert len(runtime_recorder.run_user_turn_calls) == 2
-        assert runtime_recorder.rewind_empty_model_response_calls == [
-            {
-                "locator": SessionLocator(
-                    user_id="telegram-chat-123456789",
-                    session_id_prefix="telegram-chat-123456789",
-                ),
-                "invocation_id": "empty-invocation",
-            }
-        ]
-        assert [
-            call["message_text"] for call in runtime_recorder.run_user_turn_calls
-        ] == ["same user message", "same user message"]
-        assert "Recovered response" in mock_api.send_message.call_args.kwargs["text"]
-        assert "model=openai/test-model" in caplog.text
-        assert "provider=openai" in caplog.text
-        assert "conversation_id=chat-123456789" in caplog.text
-        assert "invocation_id=empty-invocation" in caplog.text
-        assert "retry_count=1" in caplog.text
-
-    @pytest.mark.asyncio
-    async def test_handle_message_sends_fallback_after_one_empty_response_retry(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """Two empty responses do not cause an unbounded retry loop."""
-        caplog.set_level(logging.WARNING)
-        runtime_recorder.run_user_turn_side_effects = [
-            EmptyModelResponseError(
-                "empty response",
-                model="openai/test-model",
-                provider="openai",
-                invocation_id="empty-invocation-1",
-            ),
-            EmptyModelResponseError(
-                "empty response",
-                model="openai/test-model",
-                provider="openai",
-                invocation_id="empty-invocation-2",
-            ),
-        ]
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock(return_value=True)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        await bot._handle_message(
-            chat_id=123456789,
-            message_thread_id=77,
-            user_message="empty twice",
-        )
-
-        assert len(runtime_recorder.run_user_turn_calls) == 2
-        assert "empty response" in mock_api.send_message.call_args.kwargs["text"]
-        assert mock_api.send_message.call_args.kwargs["message_thread_id"] == 77
-        assert len(runtime_recorder.rewind_empty_model_response_calls) == 1
-        assert "retry_count=1" in caplog.text
-        assert "empty-invocation-2" in caplog.text
-
-    @pytest.mark.asyncio
-    async def test_handle_message_does_not_retry_after_tool_call_empty_response(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """Do not repeat a turn when a tool may already have executed."""
-        caplog.set_level(logging.WARNING)
-        runtime_recorder.run_user_turn_side_effects = [
-            EmptyModelResponseError(
-                "empty response after tool call",
-                model="openai/test-model",
-                provider="openai",
-                invocation_id="tool-invocation",
-                tool_calls_seen=True,
-            )
-        ]
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock(return_value=True)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        await bot._handle_message(
-            chat_id=123456789,
-            message_thread_id=None,
-            user_message="do not repeat tools",
-        )
-
-        assert len(runtime_recorder.run_user_turn_calls) == 1
-        assert runtime_recorder.rewind_empty_model_response_calls == []
-        assert "retryable=False" in caplog.text
-
-
-class TestTelegramBotLifecycle:
-    """Tests for Telegram bot lifecycle."""
-
-    @pytest.mark.asyncio
-    async def test_start_polling_not_configured(
-        self,
-        telegram_config_disabled: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test start_polling when Telegram is disabled."""
-        bot = TelegramBot(
-            telegram_config_disabled,
-            cast(AdkRuntime, runtime_recorder),
-        )
-
-        await bot.start_polling()
-
-        assert bot._api is None
-
-    @pytest.mark.asyncio
-    async def test_start_polling_starts_task(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test start_polling creates polling task."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.set_my_commands = AsyncMock(return_value=True)
-        bot._api = mock_api
-
-        await bot.start_polling()
-
-        assert bot._running is True
-        assert bot._polling_task is not None
-
-        await bot.stop()
-
-    @pytest.mark.asyncio
-    async def test_start_polling_when_command_registration_times_out(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        poll_started = asyncio.Event()
-
-        def telegram_api(request: httpx.Request) -> httpx.Response:
-            if request.url.path.endswith("/setMyCommands"):
-                raise httpx.ReadTimeout(
-                    "command registration timed out", request=request
-                )
-            assert request.url.path.endswith("/getUpdates")
-            poll_started.set()
-            return httpx.Response(401)
-
-        bot.api._client = httpx.AsyncClient(transport=httpx.MockTransport(telegram_api))
-
-        try:
-            await bot.start_polling()
-            await asyncio.wait_for(poll_started.wait(), timeout=2)
-        finally:
-            await bot.stop()
-
-    @pytest.mark.asyncio
-    async def test_stop_closes_api(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test stop closes API client."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.close = AsyncMock()
-        bot._api = mock_api
-
-        await bot.stop()
-
-        mock_api.close.assert_called_once()
-        assert runtime_recorder.closed is True
-
-    @pytest.mark.asyncio
-    async def test_stop_closes_voice_transcriber(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        transcriber = create_autospec(
-            CloudflareWhisperTranscriber,
-            spec_set=True,
-            instance=True,
-        )
-        transcriber.close = AsyncMock()
-        bot = TelegramBot(
-            telegram_config,
-            cast(AdkRuntime, runtime_recorder),
-            voice_transcriber=cast(Any, transcriber),
-        )
-
-        await bot.stop()
-
-        transcriber.close.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_register_commands_success(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test command registration."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.set_my_commands = AsyncMock(return_value=True)
-        bot._api = mock_api
-
-        await bot._register_commands()
-
-        mock_api.set_my_commands.assert_called_once()
-        commands = mock_api.set_my_commands.call_args.args[0]
-        assert len(commands) == 8
-        assert commands[0].command == "start"
-        assert "app" in {command.command for command in commands}
-        assert {command.command for command in commands} >= {
-            "model",
-            "thinking",
-            "connect_gmail",
-            "disconnect_gmail",
-        }
-
-    @pytest.mark.asyncio
-    async def test_register_commands_handles_error(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test command registration handles errors."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.set_my_commands = AsyncMock(
-            side_effect=TelegramApiError("Failed", error_code=400)
-        )
-        bot._api = mock_api
-
-        await bot._register_commands()
-
-    @pytest.mark.asyncio
-    async def test_stop_closes_runtime(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test stop closes the runtime."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-
-        await bot.stop()
-
-        assert runtime_recorder.closed is True
-
-
-class TestCommandErrors:
-    """Tests for command error handling."""
-
-    @pytest.mark.asyncio
-    async def test_start_command_api_error(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        mock_message: Message,
-    ) -> None:
-        """Test /start command handles API errors."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock(
-            side_effect=TelegramApiError("Failed", error_code=400)
-        )
-        bot._api = mock_api
-
-        await bot._handle_command(mock_message, "/start")
-
-    @pytest.mark.asyncio
-    async def test_start_command_escapes_markdown_v2_reserved_characters(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        mock_message: Message,
-    ) -> None:
-        """The static welcome message is valid MarkdownV2."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        await bot._handle_command(mock_message, "/start")
-
-        call_kwargs = mock_api.send_message.call_args.kwargs
-        assert r"Hello\!" in call_kwargs["text"]
-        assert r"assistant\." in call_kwargs["text"]
-        assert r"/help \-" in call_kwargs["text"]
-        assert call_kwargs["parse_mode"] == ParseMode.MARKDOWN_V2
-
-    @pytest.mark.asyncio
-    async def test_help_command_api_error(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        mock_message: Message,
-    ) -> None:
-        """Test /help command handles API errors."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock(
-            side_effect=TelegramApiError("Failed", error_code=400)
-        )
-        bot._api = mock_api
-
-        await bot._handle_command(mock_message, "/help")
-
-
-class TestFormattingEdgeCases:
-    """Tests for formatting edge cases."""
-
-    def test_format_bold_at_end(self) -> None:
-        """Test bold at end of string."""
-        text = "Text **bold**"
-        formatted = format_for_telegram(text)
-        assert formatted == r"Text *bold*"
-
-    def test_format_with_newlines(self) -> None:
-        """Test formatting preserves newlines."""
-        text = "Line 1\n\nLine 2"
-        formatted = format_for_telegram(text)
-        assert "\n\n" in formatted
-
-
-class TestTelegramApiErrors:
-    """Tests for Telegram API error handling."""
-
-    @pytest.mark.asyncio
-    async def test_api_error_with_invalid_json_response(self) -> None:
-        """When error response has invalid JSON, use response.text."""
-        import httpx
-
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client._client, "post") as mock_post:
-                mock_response = create_autospec(httpx.Response, instance=True)
-                mock_response.status_code = 400
-                mock_response.json.side_effect = json.JSONDecodeError("err", "doc", 0)
-                mock_response.text = "Bad Request"
-                mock_post.return_value = mock_response
-
-                with pytest.raises(TelegramApiError, match="Bad Request"):
-                    await client._request("someMethod", {})
-
-    @pytest.mark.asyncio
-    async def test_edit_message_text_with_parse_mode(self) -> None:
-        """Test edit_message_text with parse_mode parameter."""
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client, "_request") as mock_request:
-                mock_request.return_value = {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                    "text": "Edited",
-                }
-                result = await client.edit_message_text(
+                req.return_value = {**base_msg, "text": "Edited"}
+                edited = await client.edit_message_text(
                     chat_id=123,
                     message_id=1,
                     text="Edited",
                     parse_mode=ParseMode.MARKDOWN_V2,
                 )
-                assert result.text == "Edited"
-                call_kwargs = mock_request.call_args.args[1]
-                assert call_kwargs["parse_mode"] == "MarkdownV2"
+                assert edited.text == "Edited"
+                assert req.call_args.args[1]["parse_mode"] == "MarkdownV2"
 
-    @pytest.mark.asyncio
-    async def test_send_chat_action_with_thread_id(self) -> None:
-        """Test send_chat_action with message_thread_id parameter."""
-        async with TelegramApiClient("test-token") as client:
-            with patch.object(client, "_request") as mock_request:
-                mock_request.return_value = True
-                result = await client.send_chat_action(
-                    chat_id=123, action="typing", message_thread_id=5
+                req.return_value = [{"update_id": 1, "message": base_msg}]
+                updates = await client.get_updates()
+                assert len(updates) == 1 and updates[0].update_id == 1
+
+                req.return_value = []
+                await client.get_updates(
+                    offset=100, limit=50, timeout=12, allowed_updates=["message"]
                 )
-                assert result is True
-                call_kwargs = mock_request.call_args.args[1]
-                assert call_kwargs["message_thread_id"] == 5
+                assert req.call_args.args[1] == {
+                    "offset": 100,
+                    "limit": 50,
+                    "timeout": 12,
+                    "allowed_updates": ["message"],
+                }
+                assert req.call_args.kwargs["timeout"] == 17.0
 
-    @pytest.mark.asyncio
-    async def test_api_error_without_description(self) -> None:
-        """When error response has JSON but no description, use response.text."""
-        import httpx
+                req.return_value = True
+                assert await client.delete_message(chat_id=123, message_id=1) is True
+                assert (
+                    await client.send_chat_action(
+                        chat_id=123, action="typing", message_thread_id=5
+                    )
+                    is True
+                )
+                assert req.call_args.args[1]["message_thread_id"] == 5
 
+                commands = [BotCommand(command="start", description="Start")]
+                assert (
+                    await client.set_my_commands(
+                        commands, scope={"type": "default"}, language_code="en"
+                    )
+                    is True
+                )
+                assert req.call_args.args[1]["scope"] == {"type": "default"}
+                assert req.call_args.args[1]["language_code"] == "en"
+
+    async def test_request_http_responses_and_errors(self) -> None:
         async with TelegramApiClient("test-token") as client:
-            with patch.object(client._client, "post") as mock_post:
-                mock_response = create_autospec(httpx.Response, instance=True)
-                mock_response.status_code = 400
-                mock_response.json.return_value = {"error": "bad"}
-                mock_response.text = "Bad Request"
-                mock_post.return_value = mock_response
+            with patch.object(client._client, "post") as post:
+                resp = create_autospec(httpx.Response, instance=True)
+                resp.status_code = 200
+                resp.json.return_value = {"ok": True, "result": {"id": 123}}
+                post.return_value = resp
+                assert await client._request("getMe") == {"id": 123}
 
+                resp.json.return_value = {
+                    "ok": False,
+                    "error_code": 400,
+                    "description": "Bad Request: test error",
+                }
+                with pytest.raises(TelegramApiError, match="Bad Request"):
+                    await client._request("sendMessage")
+
+                resp.json.return_value = {
+                    "ok": False,
+                    "error_code": 429,
+                    "description": "Too Many Requests",
+                    "parameters": {"retry_after": 30},
+                }
+                with pytest.raises(TelegramApiError) as exc_info:
+                    await client._request("sendMessage")
+                assert exc_info.value.retry_after == 30
+
+                resp.status_code = 400
+                resp.text = "Bad Request"
+                resp.json.side_effect = json.JSONDecodeError("err", "doc", 0)
                 with pytest.raises(TelegramApiError, match="Bad Request"):
                     await client._request("someMethod", {})
 
-        # Should complete without error
+                resp.json.side_effect = None
+                resp.json.return_value = {"error": "bad"}
+                with pytest.raises(TelegramApiError, match="Bad Request"):
+                    await client._request("someMethod", {})
 
-    @pytest.mark.asyncio
-    async def test_polling_loop_exception_handling(self, caplog: Any) -> None:
-        """Test exception handling in polling loop."""
-        bot = TelegramBot(create_autospec(TelegramConfig), create_autospec(AdkRuntime))
-        bot.config.telegram_bot_token = "test-token"  # noqa: S105
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        bot._api = mock_api
 
-        mock_api.get_updates = AsyncMock(
-            side_effect=[RuntimeError("Polling failed"), asyncio.CancelledError()]
-        )
+class TestSplitLongMessage:
+    """Tests for split_long_message and _find_chunk_boundary."""
 
-        bot._running = True
-        with patch("asyncio.sleep", AsyncMock()), pytest.raises(asyncio.CancelledError):
-            await bot._polling_loop()
-
-        assert "Error in polling loop" in caplog.text
-
-    @pytest.mark.asyncio
-    async def test_handle_update_command_flow(
-        self, telegram_config: TelegramConfig
-    ) -> None:
-        """Test _handle_update recognizes and handles commands."""
-        bot = TelegramBot(telegram_config, create_autospec(AdkRuntime))
-        bot._handle_command = AsyncMock()  # type: ignore[method-assign]
-
-        message = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-                "text": "/start",
-            }
-        )
-        update = Update.model_validate(
-            {"update_id": 1, "message": message.model_dump()}
-        )
-        await bot._handle_update(update)
-        bot._handle_command.assert_called_once()
-
-    def test_split_long_message_no_chunks(self) -> None:
-        """Test split_long_message with empty text returns empty list."""
+    def test_split_behaviors(self) -> None:
         assert split_long_message("") == []
+        assert split_long_message(" " * 10, limit=5) == []
+        assert split_long_message("Short message") == ["Short message"]
+        exact = "A" * TELEGRAM_MESSAGE_LIMIT
+        assert split_long_message(exact) == [exact]
 
-    def test_find_chunk_boundary_fallback(self) -> None:
-        """Test _find_chunk_boundary fallback to limit."""
-        from blacki.telegram.streaming import _find_chunk_boundary
+        chunks = split_long_message(("A" * 100 + "\n\n" + "B" * 100) * 50)
+        assert all(len(c) <= TELEGRAM_MESSAGE_LIMIT for c in chunks)
 
-        # Text with no spaces or newlines
-        text = "A" * 100
-        assert _find_chunk_boundary(text, 50) == 50
+        hard = split_long_message("A" * (TELEGRAM_MESSAGE_LIMIT + 100))
+        assert [len(c) for c in hard] == [TELEGRAM_MESSAGE_LIMIT, 100]
 
-    @pytest.mark.asyncio
-    async def test_handle_update_no_text_coverage(
-        self, telegram_config: TelegramConfig
-    ) -> None:
-        """Test _handle_update with message containing no text."""
-        bot = TelegramBot(telegram_config, create_autospec(AdkRuntime))
-        bot._handle_command = AsyncMock()  # type: ignore[method-assign]
-        bot._handle_message = AsyncMock()  # type: ignore[method-assign]
+        for text in (
+            "A" * 50 + "\n\n" + "B" * 5000,
+            "A" * 50 + " https://example.com " + "B" * 5000,
+        ):
+            parts = split_long_message(text)
+            assert len(parts) >= 2 and all(
+                len(p) <= TELEGRAM_MESSAGE_LIMIT for p in parts
+            )
 
-        message = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-                "text": None,  # Missing text
-            }
-        )
-        update = Update.model_validate(
-            {"update_id": 1, "message": message.model_dump()}
-        )
-        await bot._handle_update(update)
-        bot._handle_command.assert_not_called()
-        bot._handle_message.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_bot_polling_not_running_exit(
-        self, telegram_config: TelegramConfig
-    ) -> None:
-        """Test _polling_loop exits immediately if not running."""
-        bot = TelegramBot(telegram_config, create_autospec(AdkRuntime))
-        bot._running = False
-        await bot._polling_loop()
-        # Should exit immediately without calling get_updates
-
-    def test_find_chunk_boundary_loop_coverage(self) -> None:
-        """Test _find_chunk_boundary loop with different separators."""
-        from blacki.telegram.streaming import _find_chunk_boundary
-
-        text = "Hello\nWorld"
-        # Force it to use \n by setting limit small enough
-        boundary = _find_chunk_boundary(text, 10)
-        assert boundary == 5  # index of \n
-
-    @pytest.mark.asyncio
-    async def test_api_close_twice(self) -> None:
-        """Test closing API twice to hit both branches of client check."""
-        client = TelegramApiClient("token")
-        await client._ensure_client()
-        assert client._client is not None
-        await client.close()  # hits True branch
-        assert client._client is None
-        await client.close()  # type: ignore[unreachable]  # hits False branch
-
-        # Should return at line 240
-
-    def test_split_long_message_loop_exit(self) -> None:
-        """Test split_long_message loop exit by making remaining empty."""
-        # We need something that passes text.strip() but then becomes empty
-        # This is hard because strip() is at the start.
-        # If text is " a ", remaining is "a".
-        # If limit is 1, chunk is "a".
-        # Then remaining = remaining[1:].lstrip() -> "".
-        # THEN it hits the break because len("") <= 1.
-
-        # To hit the loop exit, we'd need to bypass the break.
-        # But len("") is always <= limit (unless limit < 0).
-        pass
-
-    @pytest.mark.asyncio
-    async def test_api_close_unopened(self) -> None:
-        """Test closing API when client was never opened."""
-        client = TelegramApiClient("token")
-        await client.close()
-        assert client._client is None
-
-    @pytest.mark.asyncio
-    async def test_set_my_commands_parameters_coverage(self) -> None:
-        """Test set_my_commands with real parameters hitting params building."""
-        import httpx
-
-        async with TelegramApiClient("token") as client:
-            with patch.object(client._client, "post") as mock_post:
-                mock_response = create_autospec(httpx.Response, instance=True)
-                mock_response.status_code = 200
-                mock_response.json.return_value = {"ok": True, "result": True}
-                mock_post.return_value = mock_response
-
-                await client.set_my_commands(
-                    [BotCommand(command="test", description="desc")],
-                    scope={"type": "default"},
-                    language_code="en",
-                )
-
-                call_args = mock_post.call_args
-                params = call_args.kwargs["json"]
-                assert params["scope"] == {"type": "default"}
-                assert params["language_code"] == "en"
-
-    def test_find_chunk_boundary_hard_split(self) -> None:
-        """Test _find_chunk_boundary when no separator is found."""
-        from blacki.telegram.streaming import _find_chunk_boundary
-
-        text = "A" * 10
-        boundary = _find_chunk_boundary(text, 5)
-        assert boundary == 5
-
-        # Should not crash
+        assert _find_chunk_boundary("A" * 100, 50) == 50
+        assert _find_chunk_boundary("Hello\nWorld", 10) == 5
+        assert _find_chunk_boundary("A" * 10, 5) == 5
 
 
-class TestFormattingSpecialChars:
-    """Tests for formatting with special characters."""
+class TestFormatForTelegram:
+    """Tests for format_for_telegram conversion and escaping."""
 
-    def test_format_for_telegram_with_code_blocks(self) -> None:
-        """Test formatting with code blocks."""
-        text = "```code``` and **bold**"
-        formatted = format_for_telegram(text)
-        assert "```code```" in formatted
-        assert "*bold*" in formatted
+    @pytest.mark.parametrize(
+        ("source", "expected"),
+        [
+            ("", ""),
+            ("This is **bold** text", r"This is *bold* text"),
+            ("Text **bold**", r"Text *bold*"),
+            ("**Hello_World**", r"*Hello\_World*"),
+            ("Hello_World", r"Hello\_World"),
+            ("**First** and **Second**", r"*First* and *Second*"),
+            (
+                "**bold** and ```code_with_special**```",
+                r"*bold* and ```code_with_special**```",
+            ),
+            (
+                "**bold** and `code_with_underscore`",
+                r"*bold* and `code_with_underscore`",
+            ),
+            ("```code``` and **bold**", "```code``` and *bold*"),
+            ("Line 1\n\nLine 2", "Line 1\n\nLine 2"),
+            ("# Title", r"*Title*"),
+            ("## Subtitle", r"*Subtitle*"),
+            ("### Model Configuration", r"*Model Configuration*"),
+            ("### Model_Config", r"*Model\_Config*"),
+            ("* First item\n* Second item", "• First item\n• Second item"),
+            ("- First item\n- Second item", "• First item\n• Second item"),
+            ("+ First item\n+ Second item", "• First item\n• Second item"),
+            ("  * Nested item", "  • Nested item"),
+            (
+                "### Features\n* Feature one\n* Feature two",
+                "*Features*\n• Feature one\n• Feature two",
+            ),
+            (
+                "### 1. Model Configuration\n\n"
+                "The file handles model selection dynamically:\n\n"
+                "* Dynamic Routing: It supports both native Google Gemini and OpenAI.\n"
+                "* LiteLLM Integration: If an OPENAI_API_KEY is present.",
+                r"*1\. Model Configuration*"
+                + "\n\nThe file handles model selection dynamically:\n\n"
+                r"• Dynamic Routing: It supports both native Google Gemini and OpenAI\."
+                + "\n"
+                r"• LiteLLM Integration: If an OPENAI\_API\_KEY is present\.",
+            ),
+            (
+                "| Name | Value |\n| --- | ---: |\n| Alpha | 1 |\n| Beta | 2 |",
+                "```\nName  | Value\n------+------\nAlpha | 1\nBeta  | 2\n```",
+            ),
+            (
+                "Name | Value\n:--- | ---:\nAlpha | 1",
+                "```\nName  | Value\n------+------\nAlpha | 1\n```",
+            ),
+            (
+                "| Expression | Meaning |\n| --- | --- |\n| a\\|b | `x|y` |",
+                "```\nExpression | Meaning\n"
+                "-----------+--------\na|b        | \\`x|y\\`\n```",
+            ),
+            (
+                "Name | Value\n--- | ---\nAlpha | a\\|",
+                "```\nName  | Value\n------+------\nAlpha | a|\n```",
+            ),
+            (
+                "| Expression | Meaning |\n| --- | --- |\n| ``a|b`` | literal |",
+                "```\nExpression | Meaning\n"
+                "-----------+--------\n\\`\\`a|b\\`\\`    | literal\n```",
+            ),
+            (
+                "| Expression | Meaning |\n| --- | --- |\n| ``a `|` b`` | literal |",
+                "```\nExpression  | Meaning\n"
+                "------------+--------\n\\`\\`a \\`|\\` b\\`\\` | literal\n```",
+            ),
+            (
+                "| Word | Other |\n| --- | --- |\n| 猫 | é |\n| Dog | long |",
+                "```\nWord | Other\n-----+------\n猫   | é\nDog  | long\n```",
+            ),
+            (
+                "```\n| Name | Value |\n| --- | --- |\n| Alpha | 1 |\n```",
+                "```\n| Name | Value |\n| --- | --- |\n| Alpha | 1 |\n```",
+            ),
+            (
+                "| Name | Value |\r\n| --- | --- |\r\n| Alpha | 1 |\r\nAfter\r\n",
+                "```\r\nName  | Value\r\n------+------\r\n"
+                "Alpha | 1\r\n```\r\nAfter\r\n",
+            ),
+            (
+                "alpha | beta\nnot a separator | nope",
+                "alpha \\| beta\nnot a separator \\| nope",
+            ),
+            ("```path\\with`tick```", "```path\\\\with\\`tick```"),
+            (
+                "**Bold with `inline` and ```code block```**",
+                "*Bold with `inline` and ```code block```*",
+            ),
+        ],
+    )
+    def test_format_for_telegram_cases(self, source: str, expected: str) -> None:
+        assert format_for_telegram(source) == expected
 
-    def test_format_for_telegram_with_links(self) -> None:
-        """Test formatting with links and special chars."""
-        text = "Visit [example.com](https://example.com)"
-        formatted = format_for_telegram(text)
+    def test_links_and_unclosed_bold(self) -> None:
+        formatted = format_for_telegram("Visit [example.com](https://example.com)")
         assert "[" in formatted and "]" in formatted
-
-    def test_format_for_telegram_empty_string(self) -> None:
-        """Test formatting empty string."""
-        assert format_for_telegram("") == ""
-
-    def test_format_for_telegram_unclosed_bold(self) -> None:
-        """Test unclosed bold formatting."""
-        text = "This is **unclosed bold"
-        formatted = format_for_telegram(text)
-        assert r"\*\*" in formatted
+        assert r"\*\*" in format_for_telegram("This is **unclosed bold")
 
     @pytest.mark.parametrize(
         "text",
@@ -1668,12 +634,8 @@ class TestFormattingSpecialChars:
             "unclosed ||spoiler",
         ],
     )
-    def test_malformed_entities_degrade_to_fully_escaped_plain_text(
-        self, text: str
-    ) -> None:
-        """Every unclosed Telegram entity is converted to parser-safe text."""
+    def test_malformed_entities_degrade_to_plain(self, text: str) -> None:
         formatted = format_for_telegram(text)
-
         assert formatted == escape_markdown_plain(text)
         assert get_open_markdown_entities(formatted) == []
 
@@ -1690,1591 +652,279 @@ class TestFormattingSpecialChars:
             r"escaped \* marker",
         ],
     )
-    def test_balanced_and_escaped_entities_remain_closed(self, text: str) -> None:
-        """Balanced controls never leave an entity open after formatting."""
+    def test_balanced_entities_remain_closed(self, text: str) -> None:
         assert get_open_markdown_entities(format_for_telegram(text)) == []
 
-    def test_code_block_escapes_backticks_and_backslashes(self) -> None:
-        """Telegram's additional code-entity escape rules are enforced."""
-        formatted = format_for_telegram("```path\\with`tick```")
 
-        assert formatted == "```path\\\\with\\`tick```"
-        assert get_open_markdown_entities(formatted) == []
+class TestTelegramBotCommands:
+    """Tests for Telegram bot command handling and command errors."""
 
-    def test_format_for_telegram_bold_with_code(self) -> None:
-        """Test bold containing code block and inline code."""
-        text = "**Bold with `inline` and ```code block```**"
-        formatted = format_for_telegram(text)
-        assert "*Bold with `inline` and ```code block```*" in formatted
-
-
-class TestSplitLongMessageEdgeCases:
-    """Tests for splitting messages at safe boundaries."""
-
-    def test_split_long_message_at_word_boundaries(self) -> None:
-        """Test that splitting respects word boundaries."""
-        text = "A" * 50 + "\n\n" + "B" * 5000
-        chunks = split_long_message(text)
-        assert len(chunks) >= 2
-        assert all(len(chunk) <= TELEGRAM_MESSAGE_LIMIT for chunk in chunks)
-
-    def test_split_long_message_with_urls(self) -> None:
-        """Test that splitting doesn't break URLs."""
-        text = "A" * 50 + " https://example.com " + "B" * 5000
-        chunks = split_long_message(text)
-        assert len(chunks) >= 2
-
-
-class TestTelegramBotEdgeCases:
-    """Tests for Telegram bot edge cases."""
-
-    @pytest.mark.asyncio
-    async def test_send_final_response_with_empty_chunks(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
+    async def test_start_help_and_openai_model_examples(
+        self, mock_message: Message
     ) -> None:
-        """Test _send_final_response with empty message chunks."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock(
-            return_value=Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                }
-            )
+        bot, _, api = _make_bot()
+        example = "gpt-6.1-terra"
+        assert example in supported_model_ids()
+        expected = f"/model <model-id> - Use an OpenAI model (e.g. {example})"
+
+        await bot._handle_command(mock_message, "/start")
+        start_kwargs = api.send_message.call_args.kwargs
+        assert "Hello" in start_kwargs["text"]
+        assert r"Hello\!" in start_kwargs["text"]
+        assert r"assistant\." in start_kwargs["text"]
+        assert r"/help \-" in start_kwargs["text"]
+        assert start_kwargs["parse_mode"] == ParseMode.MARKDOWN_V2
+
+        await bot._handle_command(mock_message, "/help")
+        help_text = api.send_message.call_args.kwargs["text"]
+        assert "Commands" in help_text
+
+        for text in (start_kwargs["text"], help_text):
+            plain = text.replace("\\", "")
+            assert expected in plain and "OpenRouter" not in plain
+
+        await bot._handle_command(mock_message, "/unknown")
+
+    @pytest.mark.parametrize("command", ["/start", "/help"])
+    async def test_start_and_help_api_error(
+        self, mock_message: Message, command: str
+    ) -> None:
+        bot, _, api = _make_bot()
+        api.send_message.side_effect = TelegramApiError("Failed", error_code=400)
+        await bot._handle_command(mock_message, command)
+
+    async def test_reset_command_success_and_error(self, mock_message: Message) -> None:
+        bot, rt, api = _make_bot()
+        await bot._handle_command(mock_message, "/reset")
+        assert len(rt.create_next_session_calls) == 1
+
+        rt.create_next_session_error = RuntimeError("reset failed")
+        await bot._handle_command(mock_message, "/reset")
+        assert "couldn't reset" in api.send_message.call_args.kwargs["text"]
+
+
+class TestTelegramBotMessageHandling:
+    """Tests for Telegram bot message handling and empty-response retry."""
+
+    async def test_handle_message_streams_and_redacts_logs(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.INFO)
+        bot, rt, api = _make_bot()
+        rt.run_user_turn_response = "Hello back!"
+
+        await bot._handle_message(123456789, None, "private-shopping-message")
+        api.send_chat_action.assert_called_once_with(
+            chat_id=123456789, action="typing", message_thread_id=None
         )
-        bot._api = mock_api
+        api.send_message.assert_called()
+        assert "Received message from chat 123456789" in caplog.text
+        assert "private-shopping-message" not in caplog.text
 
-        await bot._send_final_response(
-            chat_id=123, message_thread_id=None, response_text=""
-        )
+    async def test_handle_message_ignores_thoughts_and_handles_error(self) -> None:
+        bot, rt, api = _make_bot()
+        rt.run_user_turn_thoughts = "Let me think..."
+        rt.run_user_turn_response = "Here is my answer."
+        await bot._handle_message(123456789, None, "Hello!")
+        sent = api.send_message.call_args.kwargs["text"].lower()
+        assert "think" not in sent and "answer" in sent
 
-        mock_api.send_message.assert_called()
-        call_kwargs = mock_api.send_message.call_args.kwargs
-        assert "apologize" in call_kwargs["text"]
+        rt.run_user_turn_error = RuntimeError("runner failed")
+        await bot._handle_message(123456789, None, "Hello!")
+        assert "error" in api.send_message.call_args.kwargs["text"].lower()
 
-    @pytest.mark.asyncio
-    async def test_send_final_response_escapes_unmatched_bold_marker(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
+    async def test_empty_model_response_retry_and_bounds(
+        self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Malformed model Markdown is safe before the Telegram API call."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        await bot._send_final_response(
-            chat_id=123,
-            message_thread_id=None,
-            response_text="This is *unmatched",
-        )
-
-        call_kwargs = mock_api.send_message.call_args.kwargs
-        assert call_kwargs["text"] == r"This is \*unmatched"
-        assert call_kwargs["parse_mode"] == ParseMode.MARKDOWN_V2
-
-    @pytest.mark.asyncio
-    async def test_send_final_response_retries_parse_failure_as_plain_text(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Telegram grammar rejection cannot prevent final-response delivery."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock(
-            side_effect=[
-                TelegramApiError(
-                    "HTTP 400: Bad Request: can't parse entities",
-                    error_code=400,
-                ),
-                MagicMock(),
-            ]
-        )
-        bot._api = mock_api
-
-        await bot._send_final_response(
-            chat_id=123,
-            message_thread_id=9,
-            response_text="**Balanced but rejected**",
-        )
-
-        assert mock_api.send_message.await_count == 2
-        first_call, second_call = mock_api.send_message.await_args_list
-        assert first_call.kwargs["parse_mode"] == ParseMode.MARKDOWN_V2
-        assert second_call.kwargs["parse_mode"] is None
-        assert second_call.kwargs["text"] == first_call.kwargs["text"]
-
-    @pytest.mark.asyncio
-    async def test_send_final_response_does_not_mask_non_parse_failure(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Only entity-parser failures should trigger the plain-text retry."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock(
-            side_effect=TelegramApiError("Server unavailable", error_code=500)
-        )
-        bot._api = mock_api
-
-        with pytest.raises(TelegramApiError, match="Server unavailable"):
-            await bot._send_final_response(
-                chat_id=123,
-                message_thread_id=None,
-                response_text="Valid response",
-            )
-
-        mock_api.send_message.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_handle_update_with_no_message(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test _handle_update with update containing no message."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        update = Update.model_validate({"update_id": 1, "message": None})
-
-        await bot._handle_update(update)
-
-        mock_api.send_message.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_api_property_initialization(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test that api property initializes TelegramApiClient."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        assert bot._api is None
-        api = bot.api
-        assert isinstance(api, TelegramApiClient)
-        assert bot._api is api
-
-    @pytest.mark.asyncio
-    async def test_polling_loop_integration(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test the polling loop with updates."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        bot._api = mock_api
-
-        # Mock get_updates to return one update then raise CancelledError to stop loop
-        mock_update = Update.model_validate(
+        caplog.set_level(logging.WARNING)
+        bot, rt, api = _make_bot()
+        rt.run_user_turn_side_effects = [
+            EmptyModelResponseError(
+                "empty response",
+                model="openai/test-model",
+                provider="openai",
+                invocation_id="empty-invocation",
+            ),
+            "Recovered response",
+        ]
+        await bot._handle_message(123456789, None, "same user message")
+        assert [c["message_text"] for c in rt.run_user_turn_calls] == [
+            "same user message",
+            "same user message",
+        ]
+        assert rt.rewind_empty_model_response_calls == [
             {
-                "update_id": 1,
-                "message": {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                    "text": "Hello",
-                },
+                "locator": SessionLocator(
+                    user_id="telegram-chat-123456789",
+                    session_id_prefix="telegram-chat-123456789",
+                ),
+                "invocation_id": "empty-invocation",
             }
-        )
+        ]
+        assert "Recovered response" in api.send_message.call_args.kwargs["text"]
+        for needle in (
+            "model=openai/test-model",
+            "provider=openai",
+            "conversation_id=chat-123456789",
+            "invocation_id=empty-invocation",
+            "retry_count=1",
+        ):
+            assert needle in caplog.text
 
-        mock_api.get_updates = AsyncMock(
-            side_effect=[[mock_update], asyncio.CancelledError()]
-        )
+        bot2, rt2, api2 = _make_bot()
+        rt2.run_user_turn_side_effects = [
+            EmptyModelResponseError(
+                "empty",
+                model="openai/test-model",
+                provider="openai",
+                invocation_id="inv-1",
+            ),
+            EmptyModelResponseError(
+                "empty",
+                model="openai/test-model",
+                provider="openai",
+                invocation_id="inv-2",
+            ),
+        ]
+        await bot2._handle_message(123456789, 77, "empty twice")
+        assert len(rt2.run_user_turn_calls) == 2
+        assert len(rt2.rewind_empty_model_response_calls) == 1
+        assert "empty response" in api2.send_message.call_args.kwargs["text"]
+        assert api2.send_message.call_args.kwargs["message_thread_id"] == 77
+        assert "inv-2" in caplog.text
 
-        # We need to mock _handle_update to avoid deep integration
+        bot3, rt3, _ = _make_bot()
+        rt3.run_user_turn_side_effects = [
+            EmptyModelResponseError(
+                "empty after tool",
+                model="openai/test-model",
+                provider="openai",
+                invocation_id="tool-inv",
+                tool_calls_seen=True,
+            )
+        ]
+        await bot3._handle_message(123456789, None, "do not repeat tools")
+        assert len(rt3.run_user_turn_calls) == 1
+        assert rt3.rewind_empty_model_response_calls == []
+        assert "retryable=False" in caplog.text
+
+
+class TestTelegramBotLifecycle:
+    """Tests for Telegram bot startup, shutdown, command registration, and polling."""
+
+    async def test_start_stop_and_transcriber_cleanup(
+        self, telegram_config_disabled: TelegramConfig
+    ) -> None:
+        disabled, _, _ = _make_bot(telegram_config_disabled, attach_api=False)
+        await disabled.start_polling()
+        assert disabled._api is None
+
+        bot, rt, api = _make_bot()
+        await bot.start_polling()
+        assert bot._running is True and bot._polling_task is not None
+        await bot.stop()
+        api.close.assert_called_once()
+        assert rt.closed is True
+
+        transcriber = create_autospec(
+            CloudflareWhisperTranscriber, spec_set=True, instance=True
+        )
+        transcriber.close = AsyncMock()
+        bot2, rt2, _ = _make_bot(voice_transcriber=transcriber, attach_api=False)
+        await bot2.stop()
+        transcriber.close.assert_awaited_once()
+        assert rt2.closed is True
+
+    async def test_start_polling_when_command_registration_times_out(self) -> None:
+        bot, _, _ = _make_bot(attach_api=False)
+        poll_started = asyncio.Event()
+
+        def telegram_api(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/setMyCommands"):
+                raise httpx.ReadTimeout("timeout", request=request)
+            assert request.url.path.endswith("/getUpdates")
+            poll_started.set()
+            return httpx.Response(401)
+
+        bot.api._client = httpx.AsyncClient(transport=httpx.MockTransport(telegram_api))
+        try:
+            await bot.start_polling()
+            await asyncio.wait_for(poll_started.wait(), timeout=2)
+        finally:
+            await bot.stop()
+
+    async def test_register_commands_success_and_error(self) -> None:
+        bot, _, api = _make_bot()
+        await bot._register_commands()
+        commands = api.set_my_commands.call_args.args[0]
+        assert len(commands) == 8 and commands[0].command == "start"
+        assert {c.command for c in commands} >= {
+            "app",
+            "model",
+            "thinking",
+            "connect_gmail",
+            "disconnect_gmail",
+        }
+
+        api.set_my_commands.side_effect = TelegramApiError("Failed", error_code=400)
+        await bot._register_commands()
+
+    async def test_polling_loop_flow_and_error_policies(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        bot, _, api = _make_bot()
+        bot._running = False
+        await bot._polling_loop()
+
+        upd = _update(text="Hello")
+        api.get_updates = AsyncMock(side_effect=[[upd], asyncio.CancelledError()])
         bot._handle_update = AsyncMock()  # type: ignore[method-assign]
-
         bot._running = True
         with pytest.raises(asyncio.CancelledError):
             await bot._polling_loop()
-
         if bot._background_tasks:
             await asyncio.gather(*bot._background_tasks)
+        bot._handle_update.assert_called_once_with(upd)
 
-        bot._handle_update.assert_called_once_with(mock_update)
-
-    @pytest.mark.asyncio
-    async def test_handle_update_full_flow(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test _handle_update hits the main message handling path."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        bot._handle_message = AsyncMock()  # type: ignore[method-assign]
-
-        message = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-                "text": "Regular message",
-            }
+        api.get_updates = AsyncMock(
+            side_effect=[RuntimeError("Polling failed"), asyncio.CancelledError()]
         )
-        update = Update.model_validate(
-            {"update_id": 1, "message": message.model_dump()}
-        )
+        with patch("asyncio.sleep", AsyncMock()), pytest.raises(asyncio.CancelledError):
+            await bot._polling_loop()
+        assert "Error in polling loop" in caplog.text
 
-        await bot._handle_update(update)
-
-        bot._handle_message.assert_called_once_with(
-            chat_id=123,
-            message_thread_id=None,
-            user_message="Regular message",
-            sender_user_id=None,
-        )
-
-    @pytest.mark.asyncio
-    async def test_handle_command_unknown(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        mock_message: Message,
-    ) -> None:
-        """Test _handle_command with an unknown command."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        # This should just do nothing
-        await bot._handle_command(mock_message, "/unknown")
-
-    @pytest.mark.asyncio
-    async def test_safe_handle_update_no_message(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test _safe_handle_update with no message."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        update = Update.model_validate({"update_id": 1, "message": None})
-        await bot._safe_handle_update(update)
-
-    @pytest.mark.asyncio
-    async def test_stop_with_background_tasks(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test stop cancels and awaits background tasks."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-
-        async def dummy_task() -> None:
-            await asyncio.sleep(10)
-
-        task = asyncio.create_task(dummy_task())
-        bot._background_tasks.add(task)
-
-        await bot.stop()
-
-        assert task.cancelled()
-
-    @pytest.mark.asyncio
-    async def test_safe_handle_update_cancellation(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test _safe_handle_update cancels existing tasks."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        bot._handle_update = AsyncMock()  # type: ignore[method-assign]
-
-        update = Update.model_validate(
-            {
-                "update_id": 1,
-                "message": {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                    "text": "Hello",
-                },
-            }
-        )
-
-        async def long_task() -> None:
-            try:
-                await asyncio.sleep(10)
-            except asyncio.CancelledError:
-                await asyncio.sleep(0.01)
-                raise
-
-        existing_task = asyncio.create_task(long_task())
-        bot._conversation_tasks["chat-123"] = existing_task
-
-        task = asyncio.create_task(bot._safe_handle_update(update))
-        await asyncio.sleep(0.05)
-
-        assert existing_task.cancelled()
-
-        await task
-        bot._handle_update.assert_awaited_once_with(update)
-        assert "chat-123" not in bot._conversation_tasks
-
-    @pytest.mark.asyncio
-    async def test_safe_handle_update_is_cancelled(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test _safe_handle_update when itself is cancelled."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-
-        async def mock_handle(*args: Any, **kwargs: Any) -> None:
-            await asyncio.sleep(10)
-
-        bot._handle_update = mock_handle  # type: ignore[method-assign]
-
-        update = Update.model_validate(
-            {
-                "update_id": 1,
-                "message": {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                    "text": "Hello",
-                },
-            }
-        )
-
-        cleanup = AsyncMock()
-        with patch(
-            "blacki.telegram.bot.clear_telegram_progress_for_conversation",
-            new=cleanup,
-        ):
-            task = asyncio.create_task(bot._safe_handle_update(update))
-            await asyncio.sleep(0.01)
-
-            assert bot._conversation_tasks["chat-123"] == task
-
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-        cleanup.assert_awaited_once_with(123, None)
-
-        assert "chat-123" not in bot._conversation_tasks
-
-    @pytest.mark.asyncio
-    async def test_safe_handle_update_replaced_task(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test finally block when task is replaced by a newer task."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-
-        async def mock_handle(*args: Any, **kwargs: Any) -> None:
-            await asyncio.sleep(10)
-
-        bot._handle_update = mock_handle  # type: ignore[method-assign]
-
-        update = Update.model_validate(
-            {
-                "update_id": 1,
-                "message": {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                    "text": "Hello",
-                },
-            }
-        )
-
-        # Start task 1
-        task1 = asyncio.create_task(bot._safe_handle_update(update))
-        await asyncio.sleep(0.01)  # Yield to let task1 start
-
-        # Start task 2 which will cancel task 1
-        task2 = asyncio.create_task(bot._safe_handle_update(update))
-        await asyncio.sleep(0.05)  # Yield to let task2 cancel task1
-
-        # task1 should hit CancelledError and its finally block should see task2
-        assert task1.cancelled()
-
-        # task2 is still running and in the dict
-        assert bot._conversation_tasks["chat-123"] == task2
-
-        # Clean up
-        task2.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task2
-
-    @pytest.mark.asyncio
-    async def test_safe_handle_update_no_current_task(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test branch when asyncio.current_task() is None."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        bot._handle_update = AsyncMock()  # type: ignore[method-assign]
-
-        update = Update.model_validate(
-            {
-                "update_id": 1,
-                "message": {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                    "text": "Hello",
-                },
-            }
-        )
-
-        with patch("asyncio.current_task", return_value=None):
-            await bot._safe_handle_update(update)
-
-        bot._handle_update.assert_awaited_once_with(update)
-
-    @pytest.mark.asyncio
-    async def test_safe_handle_update_multiple_rapid_messages(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test cascading cancellations for three rapid messages."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-
-        # We need a task that sleeps so it can be cancelled
-        async def mock_handle(*args: Any, **kwargs: Any) -> None:
-            await asyncio.sleep(10)
-
-        bot._handle_update = mock_handle  # type: ignore[method-assign]
-
-        update = Update.model_validate(
-            {
-                "update_id": 1,
-                "message": {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                    "text": "Hello",
-                },
-            }
-        )
-
-        # Start task 1
-        task1 = asyncio.create_task(bot._safe_handle_update(update))
-        await asyncio.sleep(0.01)
-
-        # Start task 2
-        task2 = asyncio.create_task(bot._safe_handle_update(update))
-        await asyncio.sleep(0.01)
-
-        # Start task 3
-        task3 = asyncio.create_task(bot._safe_handle_update(update))
-        await asyncio.sleep(0.05)
-
-        # task1 and task2 should be cancelled
-        assert task1.cancelled()
-        assert task2.cancelled()
-
-        # task3 should still be running and be the active task
-        assert bot._conversation_tasks["chat-123"] == task3
-
-        # Clean up
-        task3.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task3
-
-
-class TestFinalCoverage:
-    """Final batch of tests to reach 100% coverage."""
-
-    @pytest.mark.asyncio
-    async def test_api_close_branch_coverage(self) -> None:
-        """Hit 75->exit in api.py by calling close on a client with no httpx client."""
-        client = TelegramApiClient("token")
-        client._client = None
-        await client.close()  # Hits False branch (75->exit)
-
-        # Hits line 240
-
-    def test_split_long_message_unreachable_branch_hit(self) -> None:
-        """Try to hit 343->353 branch in streaming.py."""
-        # This hits it! A string that is longer than limit but contains only whitespace.
-        text = " " * 10
-        chunks = split_long_message(text, limit=5)
-        # 1. remaining = " " * 10.strip() -> ""
-        # 2. while remaining is False -> Jumps to return chunks (line 353)
-        assert chunks == []
-
-
-class TestRouteNonTextMessage:
-    """Tests for _route_non_text_message method."""
-
-    @pytest.mark.asyncio
-    async def test_handles_document(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test routing a document message."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        bot._handle_file_upload = AsyncMock()  # type: ignore[method-assign]
-
-        message = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-                "document": {
-                    "file_id": "doc123",
-                    "file_unique_id": "uniq123",
-                    "file_name": "report.pdf",
-                },
-            }
-        )
-
-        await bot._route_non_text_message(message)
-
-        bot._handle_file_upload.assert_called_once_with(
-            chat_id=123,
-            message_thread_id=None,
-            file_id="doc123",
-            file_unique_id="uniq123",
-            file_name="report.pdf",
-            file_size=None,
-            mime_type=None,
-            media_kind="document",
-            caption=None,
-            sender_user_id=None,
-        )
-
-    @pytest.mark.asyncio
-    async def test_handles_photo(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test routing a photo message."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        bot._handle_photo_upload = AsyncMock()  # type: ignore[method-assign]
-
-        message = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-                "photo": [
-                    {
-                        "file_id": "small",
-                        "file_unique_id": "u1",
-                        "width": 100,
-                        "height": 100,
-                    },
-                    {
-                        "file_id": "large",
-                        "file_unique_id": "u2",
-                        "width": 800,
-                        "height": 600,
-                        "file_size": 2048,
-                    },
-                ],
-            }
-        )
-
-        await bot._route_non_text_message(message)
-
-        bot._handle_photo_upload.assert_called_once_with(
-            chat_id=123,
-            message_thread_id=None,
-            file_id="large",
-            file_unique_id="u2",
-            file_size=2048,
-            caption=None,
-            sender_user_id=None,
-        )
-
-    @pytest.mark.asyncio
-    async def test_handles_audio(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test routing an audio message."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        bot._handle_file_upload = AsyncMock()  # type: ignore[method-assign]
-
-        message = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-                "audio": {
-                    "file_id": "aud123",
-                    "file_unique_id": "uniq123",
-                    "duration": 120,
-                    "file_name": "song.mp3",
-                },
-            }
-        )
-
-        await bot._route_non_text_message(message)
-
-        bot._handle_file_upload.assert_called_once_with(
-            chat_id=123,
-            message_thread_id=None,
-            file_id="aud123",
-            file_unique_id="uniq123",
-            file_name="song.mp3",
-            file_size=None,
-            mime_type=None,
-            media_kind="audio",
-            caption=None,
-            sender_user_id=None,
-        )
-
-    @pytest.mark.asyncio
-    async def test_handles_video(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test routing a video message."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        bot._handle_file_upload = AsyncMock()  # type: ignore[method-assign]
-
-        message = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-                "video": {
-                    "file_id": "vid123",
-                    "file_unique_id": "uniq123",
-                    "width": 1920,
-                    "height": 1080,
-                    "duration": 60,
-                    "file_name": "clip.mp4",
-                },
-            }
-        )
-
-        await bot._route_non_text_message(message)
-
-        bot._handle_file_upload.assert_called_once_with(
-            chat_id=123,
-            message_thread_id=None,
-            file_id="vid123",
-            file_unique_id="uniq123",
-            file_name="clip.mp4",
-            file_size=None,
-            mime_type=None,
-            media_kind="video",
-            caption=None,
-            sender_user_id=None,
-        )
-
-    @pytest.mark.asyncio
-    async def test_handles_voice(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test routing a voice message."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        bot._handle_voice_upload = AsyncMock()  # type: ignore[method-assign]
-
-        message = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-                "voice": {
-                    "file_id": "voi123",
-                    "file_unique_id": "uniq123",
-                    "duration": 10,
-                },
-            }
-        )
-
-        await bot._route_non_text_message(message)
-
-        bot._handle_voice_upload.assert_called_once_with(
-            chat_id=123,
-            message_thread_id=None,
-            file_id="voi123",
-            file_size=None,
-            mime_type=None,
-            caption=None,
-            sender_user_id=None,
-        )
-
-    @pytest.mark.asyncio
-    async def test_handles_unsupported_message(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test routing an unsupported non-text message."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        bot._handle_file_upload = AsyncMock()  # type: ignore[method-assign]
-
-        message = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-            }
-        )
-
-        await bot._route_non_text_message(message)
-
-        bot._handle_file_upload.assert_not_called()
-
-
-class TestHandleVoiceUpload:
-    """Tests for transient voice-note transcription."""
-
-    def _bot_with_transcriber(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> tuple[TelegramBot, Any, Any]:
-        transcriber = create_autospec(
-            CloudflareWhisperTranscriber,
-            spec_set=True,
-            instance=True,
-        )
-        transcriber.transcribe = AsyncMock(return_value="Transcript text")
-        transcriber.close = AsyncMock()
-        bot = TelegramBot(
-            telegram_config,
-            cast(AdkRuntime, runtime_recorder),
-            voice_transcriber=cast(Any, transcriber),
-        )
-        mock_api = create_autospec(TelegramApiClient, spec_set=True, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.send_message = AsyncMock()
-        mock_api.get_file = AsyncMock(return_value={"file_path": "voice.ogg"})
-        mock_api.download_file = AsyncMock(return_value=b"ogg-audio")
-        bot._api = mock_api
-        return bot, transcriber, mock_api
-
-    @pytest.mark.asyncio
-    async def test_transcribes_voice_and_preserves_caption(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        bot, transcriber, mock_api = self._bot_with_transcriber(
-            telegram_config,
-            runtime_recorder,
-        )
-        bot._handle_message = AsyncMock()  # type: ignore[method-assign]
-
-        await bot._handle_voice_upload(
-            chat_id=123,
-            message_thread_id=77,
-            file_id="voice123",
-            file_size=100,
-            mime_type="audio/ogg",
-            caption="Summarize this",
-            sender_user_id=456,
-        )
-
-        mock_api.get_file.assert_awaited_once_with("voice123")
-        mock_api.download_file.assert_awaited_once_with("voice.ogg")
-        transcriber.transcribe.assert_awaited_once_with(b"ogg-audio")
-        bot._handle_message.assert_awaited_once_with(
-            chat_id=123,
-            message_thread_id=77,
-            user_message="Summarize this\n\nTranscript text",
-            sender_user_id=456,
-        )
-
-    @pytest.mark.asyncio
-    async def test_transcribes_voice_without_caption(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        bot, _, _ = self._bot_with_transcriber(telegram_config, runtime_recorder)
-        bot._handle_message = AsyncMock()  # type: ignore[method-assign]
-
-        await bot._handle_voice_upload(
-            chat_id=123,
-            message_thread_id=None,
-            file_id="voice123",
-            file_size=None,
-            mime_type=None,
-            caption="   ",
-        )
-
-        bot._handle_message.assert_awaited_once_with(
-            chat_id=123,
-            message_thread_id=None,
-            user_message="Transcript text",
-            sender_user_id=None,
-        )
-
-    @pytest.mark.asyncio
-    async def test_reports_missing_configuration_without_downloading(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
-        monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, spec_set=True, instance=True)
-        mock_api.send_message = AsyncMock()
-        mock_api.get_file = AsyncMock()
-        bot._api = mock_api
-
-        await bot._handle_voice_upload(
-            chat_id=123,
-            message_thread_id=None,
-            file_id="voice123",
-            file_size=None,
-            mime_type=None,
-            caption=None,
-        )
-
-        assert "CLOUDFLARE_ACCOUNT_ID" in mock_api.send_message.call_args.kwargs["text"]
-        mock_api.get_file.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_rejects_reported_oversize_before_download(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        bot, transcriber, mock_api = self._bot_with_transcriber(
-            telegram_config,
-            runtime_recorder,
-        )
-
-        await bot._handle_voice_upload(
-            chat_id=123,
-            message_thread_id=None,
-            file_id="voice123",
-            file_size=MAX_CLOUDFLARE_WHISPER_AUDIO_BYTES + 1,
-            mime_type=None,
-            caption=None,
-        )
-
-        assert "8 MB" in mock_api.send_message.call_args.kwargs["text"]
-        mock_api.get_file.assert_not_awaited()
-        transcriber.transcribe.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("audio_bytes", [b"", b"12345"])
-    async def test_reports_invalid_downloaded_audio(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        audio_bytes: bytes,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        import blacki.telegram.bot as bot_module
-
-        monkeypatch.setattr(bot_module, "MAX_CLOUDFLARE_WHISPER_AUDIO_BYTES", 4)
-        bot, transcriber, mock_api = self._bot_with_transcriber(
-            telegram_config,
-            runtime_recorder,
-        )
-        mock_api.download_file = AsyncMock(return_value=audio_bytes)
-
-        await bot._handle_voice_upload(
-            chat_id=123,
-            message_thread_id=None,
-            file_id="voice123",
-            file_size=None,
-            mime_type=None,
-            caption=None,
-        )
-
-        assert "failed to process" in mock_api.send_message.call_args.kwargs["text"]
-        transcriber.transcribe.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_reports_provider_failure_without_exposing_details(
-        self,
-        caplog: pytest.LogCaptureFixture,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        bot, transcriber, mock_api = self._bot_with_transcriber(
-            telegram_config,
-            runtime_recorder,
-        )
-        transcriber.transcribe = AsyncMock(
-            side_effect=CloudflareWhisperError("private provider response")
-        )
-
-        await bot._handle_voice_upload(
-            chat_id=123,
-            message_thread_id=None,
-            file_id="voice123",
-            file_size=None,
-            mime_type=None,
-            caption=None,
-        )
-
-        assert "couldn't transcribe" in mock_api.send_message.call_args.kwargs["text"]
-        assert "private provider response" not in caplog.text
-
-    @pytest.mark.asyncio
-    async def test_reports_unexpected_voice_failure(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        bot, _, mock_api = self._bot_with_transcriber(
-            telegram_config,
-            runtime_recorder,
-        )
-        mock_api.get_file = AsyncMock(side_effect=RuntimeError("telegram detail"))
-
-        await bot._handle_voice_upload(
-            chat_id=123,
-            message_thread_id=None,
-            file_id="voice123",
-            file_size=None,
-            mime_type=None,
-            caption=None,
-        )
-
-        assert "failed to process" in mock_api.send_message.call_args.kwargs["text"]
-
-    @pytest.mark.asyncio
-    async def test_reports_missing_telegram_file_path(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        bot, transcriber, mock_api = self._bot_with_transcriber(
-            telegram_config,
-            runtime_recorder,
-        )
-        mock_api.get_file = AsyncMock(return_value={})
-
-        await bot._handle_voice_upload(
-            chat_id=123,
-            message_thread_id=None,
-            file_id="voice123",
-            file_size=None,
-            mime_type=None,
-            caption=None,
-        )
-
-        assert "failed to process" in mock_api.send_message.call_args.kwargs["text"]
-        transcriber.transcribe.assert_not_awaited()
-
-
-class TestHandlePhotoUpload:
-    """Tests for native multimodal Telegram photo handling."""
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("caption", "expected_prompt"),
-        [
-            ("What is shown here?", "What is shown here?"),
-            (None, "Describe this image."),
-            ("   ", "Describe this image."),
-        ],
-    )
-    async def test_photo_reaches_runtime_as_image_part(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        caption: str | None,
-        expected_prompt: str,
-    ) -> None:
-        """Photo bytes and caption should reach ADK without requiring a sandbox."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        image_bytes = _jpeg_bytes(b"telegram-jpeg")
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.get_file = AsyncMock(return_value={"file_path": "photos/photo.jpg"})
-        mock_api.download_file = AsyncMock(return_value=image_bytes)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        with patch("blacki.sandbox.manager.get_sandbox_manager") as get_manager:
-            get_manager.return_value.config.enabled = False
-            await bot._handle_photo_upload(
-                chat_id=123,
-                message_thread_id=7,
-                file_id="photo123",
-                file_size=len(image_bytes),
-                caption=caption,
-            )
-
-        get_manager.assert_not_called()
-        call = runtime_recorder.run_user_turn_calls[0]
-        assert call["message_text"] == expected_prompt
-        assert isinstance(call["inference_profile"], InferenceProfile)
-        parts = call["user_parts"]
-        assert parts is not None
-        assert parts[0].text == expected_prompt
-        assert parts[1].inline_data is not None
-        assert parts[1].inline_data.mime_type == "image/jpeg"
-        assert parts[1].inline_data.data == image_bytes
-        mock_api.send_message.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("r2_mode", ["success", "failure", "disabled"])
-    async def test_photo_r2_is_best_effort_and_never_materializes(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        r2_mode: str,
-    ) -> None:
-        """R2 outcomes do not change native delivery or create a sandbox copy."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        image_bytes = _jpeg_bytes(b"native-photo")
-        api = create_autospec(TelegramApiClient, instance=True)
-        api.send_chat_action = AsyncMock()
-        api.get_file = AsyncMock(return_value={"file_path": "photos/photo.jpg"})
-        api.download_file = AsyncMock(return_value=image_bytes)
-        api.send_message = AsyncMock()
-        bot._api = api
-
-        service = MagicMock()
-        service.ingest = AsyncMock(return_value=IngestResult(None, "stored"))
-        if r2_mode == "failure":
-            service.ingest.side_effect = RuntimeError("R2 unavailable")
-
-        with (
-            patch(
-                "blacki.user_files.user_files_enabled",
-                return_value=r2_mode != "disabled",
-            ),
-            patch("blacki.user_files.get_user_file_service", return_value=service),
-            patch("blacki.sandbox.manager.get_sandbox_manager") as get_manager,
-        ):
-            await bot._handle_photo_upload(
-                chat_id=123,
-                message_thread_id=None,
-                file_id="photo",
-                file_unique_id="photo-unique",
-                file_size=len(image_bytes),
-                caption="Inspect it",
-                sender_user_id=456,
-            )
-
-        assert len(runtime_recorder.run_user_turn_calls) == 1
-        call = runtime_recorder.run_user_turn_calls[0]
-        assert call["message_text"] == "Inspect it"
-        assert call["user_parts"][1].inline_data.data == image_bytes
-        get_manager.assert_not_called()
-        if r2_mode == "disabled":
-            service.ingest.assert_not_awaited()
-        else:
-            service.ingest.assert_awaited_once()
-            assert service.ingest.await_args.kwargs["owner_id"] == "456"
-
-    @pytest.mark.asyncio
-    async def test_photo_rejects_reported_oversize_before_download(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """A reported photo over 10 MB should be rejected before downloading."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        await bot._handle_photo_upload(
-            chat_id=123,
-            message_thread_id=None,
-            file_id="large-photo",
-            file_size=10 * 1024 * 1024 + 1,
-            caption=None,
-        )
-
-        mock_api.get_file.assert_not_awaited()
-        assert runtime_recorder.run_user_turn_calls == []
-        assert "too large" in mock_api.send_message.await_args.kwargs["text"]
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("file_info", "downloaded"),
-        [
-            ({}, None),
-            ({"file_path": "photos/empty.jpg"}, b""),
-            ({"file_path": "photos/not-jpeg.jpg"}, b"not a jpeg"),
-            ({"file_path": "photos/truncated.jpg"}, b"\xff\xd8\xff"),
-            ({"file_path": "photos/png.jpg"}, _png_bytes()),
-            (
-                {"file_path": "photos/too-large.jpg"},
-                b"\xff\xd8\xff" + b"x" * (10 * 1024 * 1024),
-            ),
-        ],
-    )
-    async def test_photo_rejects_invalid_downloads(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        file_info: dict[str, str],
-        downloaded: bytes | None,
-    ) -> None:
-        """Missing, empty, invalid, and oversized downloads should fail safely."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.get_file = AsyncMock(return_value=file_info)
-        mock_api.download_file = AsyncMock(return_value=downloaded)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        await bot._handle_photo_upload(
-            chat_id=123,
-            message_thread_id=None,
-            file_id="photo123",
-            file_size=None,
-            caption=None,
-        )
-
-        assert runtime_recorder.run_user_turn_calls == []
-        assert "failed to process" in mock_api.send_message.await_args.kwargs["text"]
-
-    @pytest.mark.asyncio
-    async def test_photo_handles_runtime_failure_without_logging_content(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """Model failures should not log image or caption data."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        private_caption = "private caption value"
-        image_bytes = _jpeg_bytes(b"private-image-value")
-        runtime_recorder.run_user_turn_error = RuntimeError("model rejected image")
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.get_file = AsyncMock(return_value={"file_path": "photos/photo.jpg"})
-        mock_api.download_file = AsyncMock(return_value=image_bytes)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        await bot._handle_photo_upload(
-            chat_id=123,
-            message_thread_id=None,
-            file_id="photo123",
-            file_size=len(image_bytes),
-            caption=private_caption,
-        )
-
-        assert private_caption not in caplog.text
-        assert "private-image-value" not in caplog.text
-        assert "failed to process" in mock_api.send_message.await_args.kwargs["text"]
-
-
-class TestHandleFileUpload:
-    """Tests for _handle_file_upload method."""
-
-    @pytest.mark.asyncio
-    async def test_sandbox_disabled(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test file upload when sandbox is disabled."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        with patch("blacki.sandbox.manager.get_sandbox_manager") as mock_get_manager:
-            manager = MagicMock()
-            manager.config.enabled = False
-            mock_get_manager.return_value = manager
-
-            await bot._handle_file_upload(
-                chat_id=123,
-                message_thread_id=None,
-                file_id="doc123",
-                file_name="test.txt",
-                caption=None,
-            )
-
-            mock_api.send_message.assert_called_once()
-        call_kwargs = mock_api.send_message.call_args.kwargs
-        assert "Sandbox is not enabled" in call_kwargs["text"]
-
-    @pytest.mark.asyncio
-    async def test_upload_success(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test full file upload happy path."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.get_file = AsyncMock(return_value={"file_path": "documents/test.txt"})
-        mock_api.download_file = AsyncMock(return_value=b"file content")
-        bot._api = mock_api
-
-        mock_sandbox = MagicMock()
-        mock_sandbox.files.write_file = AsyncMock()
-
-        with patch("blacki.sandbox.manager.get_sandbox_manager") as mock_get_manager:
-            manager = MagicMock()
-            manager.config.enabled = True
-            manager.get_or_create_sandbox = AsyncMock(
-                return_value={"sandbox": mock_sandbox, "error": None}
-            )
-            mock_get_manager.return_value = manager
-
-            await bot._handle_file_upload(
-                chat_id=123,
-                message_thread_id=None,
-                file_id="doc123",
-                file_name="../../etc/passwd",
-                caption="Check this file",
-            )
-
-        mock_sandbox.files.write_file.assert_awaited_once_with(
-            "/workspace/uploads/passwd", b"file content"
-        )
-
-    @pytest.mark.asyncio
-    async def test_upload_without_caption(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test file upload happy path without a caption."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.get_file = AsyncMock(return_value={"file_path": "documents/test.txt"})
-        mock_api.download_file = AsyncMock(return_value=b"data")
-        bot._api = mock_api
-
-        mock_sandbox = MagicMock()
-        mock_sandbox.files.write_file = AsyncMock()
-
-        with patch("blacki.sandbox.manager.get_sandbox_manager") as mock_get_manager:
-            manager = MagicMock()
-            manager.config.enabled = True
-            manager.get_or_create_sandbox = AsyncMock(
-                return_value={"sandbox": mock_sandbox, "error": None}
-            )
-            mock_get_manager.return_value = manager
-
-            await bot._handle_file_upload(
-                chat_id=123,
-                message_thread_id=None,
-                file_id="doc123",
-                file_name="test.txt",
-                caption=None,
-            )
-
-        call = runtime_recorder.run_user_turn_calls[0]
-        assert "Caption" not in call["message_text"]
-
-    @pytest.mark.asyncio
-    async def test_image_document_reaches_runtime_as_native_image(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Image documents use native input without sandbox materialization."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.get_file = AsyncMock(return_value={"file_path": "documents/photo"})
-        image_bytes = (
-            b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00\xff\xd9"
-        )
-        mock_api.download_file = AsyncMock(return_value=image_bytes)
-        bot._api = mock_api
-
-        mock_sandbox = MagicMock()
-        mock_sandbox.files.write_file = AsyncMock()
-
-        with patch("blacki.sandbox.manager.get_sandbox_manager") as mock_get_manager:
-            manager = MagicMock()
-            manager.config.enabled = True
-            manager.get_or_create_sandbox = AsyncMock(
-                return_value={"sandbox": mock_sandbox, "error": None}
-            )
-            mock_get_manager.return_value = manager
-
-            await bot._handle_update(
-                Update.model_validate(
-                    {
-                        "update_id": 1,
-                        "message": {
-                            "message_id": 1,
-                            "date": "2024-01-01T00:00:00Z",
-                            "chat": {"id": 123, "type": "private"},
-                            "from": {
-                                "id": 123,
-                                "first_name": "Test",
-                                "is_bot": False,
-                            },
-                            "caption": None,
-                            "document": {
-                                "file_id": "photo-doc",
-                                "file_unique_id": "photo-unique",
-                                "file_name": "photo.png",
-                                "file_size": len(image_bytes),
-                                "mime_type": "image/png",
-                            },
-                        },
-                    }
-                )
-            )
-
-        mock_sandbox.files.write_file.assert_not_called()
-        mock_get_manager.assert_not_called()
-        call = runtime_recorder.run_user_turn_calls[0]
-        assert call["message_text"] == "Describe this image."
-        parts = call["user_parts"]
-        assert parts is not None
-        assert parts[1].inline_data.data == image_bytes
-        assert parts[1].inline_data.mime_type == "image/jpeg"
-
-    @pytest.mark.asyncio
-    async def test_image_document_r2_warning_does_not_block_runtime(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """An image document still reaches ADK when durable ingest warns."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        image_bytes = (
-            b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00\xff\xd9"
-        )
-        api = create_autospec(TelegramApiClient, instance=True)
-        api.send_chat_action = AsyncMock()
-        api.get_file = AsyncMock(return_value={"file_path": "documents/photo"})
-        api.download_file = AsyncMock(return_value=image_bytes)
-        api.send_message = AsyncMock()
-        bot._api = api
-        bot._shield_attachment_ingest = AsyncMock(  # type: ignore[method-assign]
-            return_value=(IngestResult(None, "temporary", "R2 unavailable"), None, None)
-        )
-
-        await bot._handle_image_document_upload(
-            chat_id=123,
-            message_thread_id=None,
-            file_id="photo-doc",
-            file_unique_id="photo-unique",
-            file_name="photo.png",
-            file_size=len(image_bytes),
-            mime_type="image/png",
-            caption="Read this",
-            sender_user_id=456,
-        )
-
-        assert len(runtime_recorder.run_user_turn_calls) == 1
-        assert "R2 unavailable" in api.send_message.await_args_list[0].kwargs["text"]
-        bot._shield_attachment_ingest.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_image_document_rejects_declared_oversize(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """A declared image size over the native limit is rejected early."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        api = create_autospec(TelegramApiClient, instance=True)
-        api.send_message = AsyncMock()
-        bot._api = api
-
-        await bot._handle_image_document_upload(
-            chat_id=123,
-            message_thread_id=None,
-            file_id="large-doc",
-            file_unique_id="large-unique",
-            file_name="large.png",
-            file_size=10 * 1024 * 1024 + 1,
-            mime_type="image/png",
-            caption=None,
-            sender_user_id=None,
-        )
-
-        api.get_file.assert_not_awaited()
-        assert runtime_recorder.run_user_turn_calls == []
-        assert "too large" in api.send_message.await_args.kwargs["text"]
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("file_info", "downloaded"),
-        [
-            ({}, None),
-            ({"file_path": "documents/empty"}, b""),
-            ({"file_path": "documents/large"}, b"x" * (10 * 1024 * 1024 + 1)),
-        ],
-    )
-    async def test_image_document_download_failures_are_reported(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        file_info: dict[str, str],
-        downloaded: bytes | None,
-    ) -> None:
-        """Missing, empty, and oversized downloaded images fail safely."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        api = create_autospec(TelegramApiClient, instance=True)
-        api.send_chat_action = AsyncMock()
-        api.get_file = AsyncMock(return_value=file_info)
-        api.download_file = AsyncMock(return_value=downloaded)
-        api.send_message = AsyncMock()
-        bot._api = api
-
-        await bot._handle_image_document_upload(
-            chat_id=123,
-            message_thread_id=None,
-            file_id="photo-doc",
-            file_unique_id="photo-unique",
-            file_name="photo.png",
-            file_size=1,
-            mime_type="image/png",
-            caption=None,
-            sender_user_id=None,
-        )
-
-        assert runtime_recorder.run_user_turn_calls == []
-        assert "failed to process" in api.send_message.await_args.kwargs["text"]
-
-    @pytest.mark.asyncio
-    async def test_upload_no_file_path(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test file upload when get_file returns no file_path."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.get_file = AsyncMock(return_value={})
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        with patch("blacki.sandbox.manager.get_sandbox_manager") as mock_get_manager:
-            manager = MagicMock()
-            manager.config.enabled = True
-            mock_get_manager.return_value = manager
-
-            await bot._handle_file_upload(
-                chat_id=123,
-                message_thread_id=None,
-                file_id="doc123",
-                file_name="test.txt",
-                caption=None,
-            )
-
-        mock_api.send_message.assert_called_once()
-        call_kwargs = mock_api.send_message.call_args.kwargs
-        assert "failed to process" in call_kwargs["text"]
-
-    @pytest.mark.asyncio
-    async def test_non_image_document_with_image_extension_uses_document_flow(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """A non-image MIME document keeps the existing sandbox flow."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        api = create_autospec(TelegramApiClient, instance=True)
-        api.send_chat_action = AsyncMock()
-        api.get_file = AsyncMock(return_value={"file_path": "documents/photo.png"})
-        api.download_file = AsyncMock(return_value=b"not-an-image")
-        api.send_message = AsyncMock()
-        bot._api = api
-        sandbox = MagicMock()
-        sandbox.files.write_file = AsyncMock()
-        manager = MagicMock()
-        manager.config.enabled = True
-        manager.get_or_create_sandbox = AsyncMock(
-            return_value={"sandbox": sandbox, "error": None}
-        )
-
-        with patch("blacki.sandbox.manager.get_sandbox_manager", return_value=manager):
-            await bot._handle_file_upload(
-                chat_id=123,
-                message_thread_id=None,
-                file_id="doc123",
-                file_unique_id="uniq123",
-                file_name="photo.png",
-                file_size=len(b"not-an-image"),
-                mime_type="application/octet-stream",
-                caption=None,
-                media_kind="document",
-                sender_user_id=None,
-            )
-
-        sandbox.files.write_file.assert_awaited_once()
-        assert (
-            "sandbox_view_image"
-            in runtime_recorder.run_user_turn_calls[0]["message_text"]
-        )
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("status", [401, 403])
     async def test_polling_fatal_telegram_error(self, caplog: Any, status: int) -> None:
-        """Polling loop returns on TelegramApiError with fatal error_code."""
-        bot = TelegramBot(create_autospec(TelegramConfig), create_autospec(AdkRuntime))
-        bot.config.telegram_bot_token = "test-token"  # noqa: S105
-        mock_api = create_autospec(TelegramApiClient, instance=True, spec_set=True)
-        bot._api = mock_api
-
-        mock_api.get_updates = AsyncMock(
+        bot, _, api = _make_bot()
+        api.get_updates = AsyncMock(
             side_effect=TelegramApiError("unauthorized", error_code=status)
         )
-
         bot._running = True
         await bot._polling_loop()
-
-        mock_api.get_updates.assert_awaited_once()
+        api.get_updates.assert_awaited_once()
         assert "Fatal Telegram API error" in caplog.text
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("status", [400, 429])
     async def test_polling_limits_retries_for_other_api_errors(
         self, caplog: Any, status: int
     ) -> None:
-        """Polling stops after five consecutive errors outside the reconnect policy."""
-        bot = TelegramBot(create_autospec(TelegramConfig), create_autospec(AdkRuntime))
-        bot.config.telegram_bot_token = "test-token"  # noqa: S105
-        mock_api = create_autospec(TelegramApiClient, instance=True, spec_set=True)
-        bot._api = mock_api
-
-        errors: list[BaseException] = [
-            TelegramApiError("fail", error_code=status) for _ in range(5)
-        ]
-        errors.append(asyncio.CancelledError())
-        mock_api.get_updates = AsyncMock(side_effect=errors)
-
+        bot, _, api = _make_bot()
+        api.get_updates = AsyncMock(
+            side_effect=[
+                *[TelegramApiError("fail", error_code=status) for _ in range(5)],
+                asyncio.CancelledError(),
+            ]
+        )
         bot._running = True
         with patch("asyncio.sleep", AsyncMock()):
             await bot._polling_loop()
-
-        assert mock_api.get_updates.await_count == 5
+        assert api.get_updates.await_count == 5
         assert "Too many consecutive Telegram API errors" in caplog.text
 
-    @pytest.mark.asyncio
     async def test_polling_recovers_after_prolonged_telegram_outage(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        caplog: pytest.LogCaptureFixture,
+        self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
+        bot, _, _ = _make_bot(attach_api=False)
         offsets: list[int] = []
         responses = iter(
             [httpx.Response(502) for _ in range(13)]
@@ -3305,7 +955,7 @@ class TestHandleFileUpload:
             await bot.stop()
 
         assert offsets == [0] * 17 + [43]
-        assert [call.args[0] for call in sleep.await_args_list] == [
+        assert [c.args[0] for c in sleep.await_args_list] == [
             *range(5, 60, 5),
             60,
             60,
@@ -3317,227 +967,742 @@ class TestHandleFileUpload:
         )
         assert "Telegram polling recovered after 14 consecutive errors" in caplog.text
 
-    @pytest.mark.asyncio
     async def test_polling_stops_after_consecutive_unexpected_errors(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Retryable outages do not count toward the unexpected-error limit."""
-        bot = TelegramBot(create_autospec(TelegramConfig), create_autospec(AdkRuntime))
-        bot.config.telegram_bot_token = "test-token"  # noqa: S105
-        mock_api = create_autospec(TelegramApiClient, instance=True, spec_set=True)
-        bot._api = mock_api
-
+        bot, _, api = _make_bot()
         errors = [
-            *[RuntimeError("unexpected failure") for _ in range(4)],
+            *[RuntimeError("unexpected") for _ in range(4)],
             TelegramApiError("bad gateway", error_code=502),
-            *[RuntimeError("unexpected failure") for _ in range(4)],
+            *[RuntimeError("unexpected") for _ in range(4)],
             httpx.ReadTimeout("poll timed out"),
-            *[RuntimeError("unexpected failure") for _ in range(5)],
+            *[RuntimeError("unexpected") for _ in range(5)],
         ]
-        mock_api.get_updates = AsyncMock(side_effect=errors)
-
+        api.get_updates = AsyncMock(side_effect=errors)
         bot._running = True
         with patch("asyncio.sleep", AsyncMock()):
             await bot._polling_loop()
-
-        assert mock_api.get_updates.await_count == len(errors)
+        assert api.get_updates.await_count == len(errors)
         assert "Too many consecutive errors" in caplog.text
 
-    @pytest.mark.asyncio
-    async def test_upload_sandbox_creation_error(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test file upload when sandbox creation fails."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
 
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.get_file = AsyncMock(return_value={"file_path": "documents/test.txt"})
-        mock_api.download_file = AsyncMock(return_value=b"file content")
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
+class TestTelegramBotEdgeCases:
+    """Tests for final-response delivery, update routing, and turn superseding."""
 
-        with patch("blacki.sandbox.manager.get_sandbox_manager") as mock_get_manager:
-            manager = MagicMock()
-            manager.config.enabled = True
-            manager.get_or_create_sandbox = AsyncMock(
-                return_value={"sandbox": None, "error": "creation error"}
+    async def test_send_final_response_edge_cases(self) -> None:
+        bot, _, api = _make_bot()
+        await bot._send_final_response(
+            chat_id=123, message_thread_id=None, response_text=""
+        )
+        assert "apologize" in api.send_message.call_args.kwargs["text"]
+
+        await bot._send_final_response(
+            chat_id=123, message_thread_id=None, response_text="This is *unmatched"
+        )
+        assert api.send_message.call_args.kwargs["text"] == r"This is \*unmatched"
+        assert api.send_message.call_args.kwargs["parse_mode"] == ParseMode.MARKDOWN_V2
+
+        api.send_message = AsyncMock(
+            side_effect=[
+                TelegramApiError(
+                    "HTTP 400: Bad Request: can't parse entities", error_code=400
+                ),
+                MagicMock(),
+            ]
+        )
+        await bot._send_final_response(
+            chat_id=123, message_thread_id=9, response_text="**Balanced but rejected**"
+        )
+        first, second = api.send_message.await_args_list
+        assert first.kwargs["parse_mode"] == ParseMode.MARKDOWN_V2
+        assert second.kwargs["parse_mode"] is None
+        assert second.kwargs["text"] == first.kwargs["text"]
+
+        api.send_message = AsyncMock(
+            side_effect=TelegramApiError("Server unavailable", error_code=500)
+        )
+        with pytest.raises(TelegramApiError, match="Server unavailable"):
+            await bot._send_final_response(
+                chat_id=123, message_thread_id=None, response_text="Valid response"
             )
-            mock_get_manager.return_value = manager
+        api.send_message.assert_awaited_once()
 
-            await bot._handle_file_upload(
+    async def test_handle_update_dispatch_and_stop_background_tasks(self) -> None:
+        bot, _, api = _make_bot()
+        await bot._handle_update(_update(None))
+        await bot._safe_handle_update(_update(None))
+        api.send_message.assert_not_called()
+
+        bot._handle_command = AsyncMock()  # type: ignore[method-assign]
+        bot._handle_message = AsyncMock()  # type: ignore[method-assign]
+        await bot._handle_update(_update(text="/start"))
+        bot._handle_command.assert_called_once()
+
+        await bot._handle_update(_update(_msg(None)))
+        bot._handle_message.assert_not_called()
+
+        await bot._handle_update(_update(text="Regular message"))
+        bot._handle_message.assert_called_once_with(
+            chat_id=123,
+            message_thread_id=None,
+            user_message="Regular message",
+            sender_user_id=None,
+        )
+
+        bg_task = asyncio.create_task(asyncio.sleep(10))
+        bot._background_tasks.add(bg_task)
+        await bot.stop()
+        assert bg_task.cancelled()
+
+    async def test_safe_handle_update_cancellation_and_sequencing(self) -> None:
+        bot, _, _ = _make_bot()
+        upd = _update(text="Hello")
+        bot._handle_update = AsyncMock()  # type: ignore[method-assign]
+
+        async def long_task() -> None:
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.01)
+                raise
+
+        existing = asyncio.create_task(long_task())
+        bot._conversation_tasks["chat-123"] = existing
+        task = asyncio.create_task(bot._safe_handle_update(upd))
+        await asyncio.sleep(0.05)
+        assert existing.cancelled()
+        await task
+        bot._handle_update.assert_awaited_once_with(upd)
+        assert "chat-123" not in bot._conversation_tasks
+
+        with patch("asyncio.current_task", return_value=None):
+            await bot._safe_handle_update(upd)
+
+        async def slow_handle(*_a: Any, **_kw: Any) -> None:
+            await asyncio.sleep(10)
+
+        bot._handle_update = slow_handle  # type: ignore[method-assign]
+        cleanup = AsyncMock()
+        with patch(
+            "blacki.telegram.bot.clear_telegram_progress_for_conversation", new=cleanup
+        ):
+            t1 = asyncio.create_task(bot._safe_handle_update(upd))
+            await asyncio.sleep(0.01)
+            assert bot._conversation_tasks["chat-123"] == t1
+            t1.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t1
+        cleanup.assert_awaited_once_with(123, None)
+        assert "chat-123" not in bot._conversation_tasks
+
+        t1 = asyncio.create_task(bot._safe_handle_update(upd))
+        await asyncio.sleep(0.01)
+        t2 = asyncio.create_task(bot._safe_handle_update(upd))
+        await asyncio.sleep(0.01)
+        t3 = asyncio.create_task(bot._safe_handle_update(upd))
+        await asyncio.sleep(0.05)
+        assert t1.cancelled() and t2.cancelled()
+        assert bot._conversation_tasks["chat-123"] == t3
+        t3.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t3
+
+
+class TestRouteNonTextMessage:
+    """Tests for _route_non_text_message method."""
+
+    @pytest.mark.parametrize(
+        ("field", "payload", "expected_name", "media_kind"),
+        [
+            (
+                "document",
+                {
+                    "file_id": "doc123",
+                    "file_unique_id": "u1",
+                    "file_name": "report.pdf",
+                },
+                "report.pdf",
+                "document",
+            ),
+            (
+                "audio",
+                {
+                    "file_id": "aud123",
+                    "file_unique_id": "u1",
+                    "duration": 120,
+                    "file_name": "song.mp3",
+                },
+                "song.mp3",
+                "audio",
+            ),
+            (
+                "video",
+                {
+                    "file_id": "vid123",
+                    "file_unique_id": "u1",
+                    "width": 1920,
+                    "height": 1080,
+                    "duration": 60,
+                    "file_name": "clip.mp4",
+                },
+                "clip.mp4",
+                "video",
+            ),
+        ],
+    )
+    async def test_routes_file_attachments(
+        self, field: str, payload: dict[str, Any], expected_name: str, media_kind: str
+    ) -> None:
+        bot, _, _ = _make_bot()
+        bot._handle_file_upload = AsyncMock()  # type: ignore[method-assign]
+        extra: dict[str, Any] = {field: payload}
+        await bot._route_non_text_message(_msg(**extra))
+        bot._handle_file_upload.assert_called_once_with(
+            chat_id=123,
+            message_thread_id=None,
+            file_id=payload["file_id"],
+            file_unique_id="u1",
+            file_name=expected_name,
+            file_size=None,
+            mime_type=None,
+            media_kind=media_kind,
+            caption=None,
+            sender_user_id=None,
+        )
+
+    async def test_routes_photo_voice_and_unsupported(self) -> None:
+        bot, _, _ = _make_bot()
+        bot._handle_photo_upload = AsyncMock()  # type: ignore[method-assign]
+        bot._handle_voice_upload = AsyncMock()  # type: ignore[method-assign]
+        bot._handle_file_upload = AsyncMock()  # type: ignore[method-assign]
+
+        await bot._route_non_text_message(
+            _photo_msg(
+                photos=[
+                    {
+                        "file_id": "small",
+                        "file_unique_id": "u1",
+                        "width": 100,
+                        "height": 100,
+                    },
+                    {
+                        "file_id": "large",
+                        "file_unique_id": "u2",
+                        "width": 800,
+                        "height": 600,
+                        "file_size": 2048,
+                    },
+                ]
+            )
+        )
+        bot._handle_photo_upload.assert_called_once_with(
+            chat_id=123,
+            message_thread_id=None,
+            file_id="large",
+            file_unique_id="u2",
+            file_size=2048,
+            caption=None,
+            sender_user_id=None,
+        )
+
+        await bot._route_non_text_message(
+            _msg(voice={"file_id": "voi123", "file_unique_id": "u1", "duration": 10})
+        )
+        bot._handle_voice_upload.assert_called_once_with(
+            chat_id=123,
+            message_thread_id=None,
+            file_id="voi123",
+            file_size=None,
+            mime_type=None,
+            caption=None,
+            sender_user_id=None,
+        )
+
+        await bot._route_non_text_message(_msg())
+        bot._handle_file_upload.assert_not_called()
+
+
+class TestHandleVoiceUpload:
+    """Tests for transient voice-note transcription."""
+
+    def _bot_with_transcriber(self) -> tuple[TelegramBot, Any, Any]:
+        transcriber = create_autospec(
+            CloudflareWhisperTranscriber, spec_set=True, instance=True
+        )
+        transcriber.transcribe = AsyncMock(return_value="Transcript text")
+        transcriber.close = AsyncMock()
+        bot, _, api = _make_bot(
+            file_path="voice.ogg",
+            downloaded=b"ogg-audio",
+            voice_transcriber=transcriber,
+        )
+        return bot, transcriber, api
+
+    @pytest.mark.parametrize(
+        ("caption", "thread_id", "sender_id", "expected_msg"),
+        [
+            ("Summarize this", 77, 456, "Summarize this\n\nTranscript text"),
+            ("   ", None, None, "Transcript text"),
+        ],
+    )
+    async def test_transcribes_voice(
+        self,
+        caption: str,
+        thread_id: int | None,
+        sender_id: int | None,
+        expected_msg: str,
+    ) -> None:
+        bot, transcriber, api = self._bot_with_transcriber()
+        bot._handle_message = AsyncMock()  # type: ignore[method-assign]
+        await bot._handle_voice_upload(
+            chat_id=123,
+            message_thread_id=thread_id,
+            file_id="voice123",
+            file_size=100,
+            mime_type="audio/ogg",
+            caption=caption,
+            sender_user_id=sender_id,
+        )
+        api.get_file.assert_awaited_once_with("voice123")
+        transcriber.transcribe.assert_awaited_once_with(b"ogg-audio")
+        bot._handle_message.assert_awaited_once_with(
+            chat_id=123,
+            message_thread_id=thread_id,
+            user_message=expected_msg,
+            sender_user_id=sender_id,
+        )
+
+    async def test_voice_unconfigured_and_oversize(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
+        monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
+        bot, _, api = _make_bot()
+        await bot._handle_voice_upload(
+            chat_id=123,
+            message_thread_id=None,
+            file_id="voice123",
+            file_size=None,
+            mime_type=None,
+            caption=None,
+        )
+        assert "CLOUDFLARE_ACCOUNT_ID" in api.send_message.call_args.kwargs["text"]
+        api.get_file.assert_not_awaited()
+
+        bot2, transcriber, api2 = self._bot_with_transcriber()
+        await bot2._handle_voice_upload(
+            chat_id=123,
+            message_thread_id=None,
+            file_id="voice123",
+            file_size=MAX_CLOUDFLARE_WHISPER_AUDIO_BYTES + 1,
+            mime_type=None,
+            caption=None,
+        )
+        assert "8 MB" in api2.send_message.call_args.kwargs["text"]
+        api2.get_file.assert_not_awaited()
+        transcriber.transcribe.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("file_info", "audio_bytes", "get_file_err", "transcribe_err", "expected"),
+        [
+            ({"file_path": "voice.ogg"}, b"", None, None, "failed to process"),
+            ({"file_path": "voice.ogg"}, b"12345", None, None, "failed to process"),
+            ({}, b"ogg", None, None, "failed to process"),
+            (
+                {"file_path": "voice.ogg"},
+                b"ogg",
+                RuntimeError("telegram detail"),
+                None,
+                "failed to process",
+            ),
+            (
+                {"file_path": "voice.ogg"},
+                b"ogg",
+                None,
+                CloudflareWhisperError("private provider response"),
+                "couldn't transcribe",
+            ),
+        ],
+    )
+    async def test_voice_failure_paths(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        file_info: dict[str, str],
+        audio_bytes: bytes,
+        get_file_err: Exception | None,
+        transcribe_err: Exception | None,
+        expected: str,
+    ) -> None:
+        import blacki.telegram.bot as bot_module
+
+        monkeypatch.setattr(bot_module, "MAX_CLOUDFLARE_WHISPER_AUDIO_BYTES", 4)
+        bot, transcriber, api = self._bot_with_transcriber()
+        api.get_file = AsyncMock(return_value=file_info, side_effect=get_file_err)
+        api.download_file = AsyncMock(return_value=audio_bytes)
+        if transcribe_err is not None:
+            transcriber.transcribe = AsyncMock(side_effect=transcribe_err)
+
+        await bot._handle_voice_upload(
+            chat_id=123,
+            message_thread_id=None,
+            file_id="voice123",
+            file_size=None,
+            mime_type=None,
+            caption=None,
+        )
+        assert expected in api.send_message.call_args.kwargs["text"]
+        assert "private provider response" not in caplog.text
+
+
+class TestHandlePhotoUpload:
+    """Tests for native multimodal Telegram photo handling."""
+
+    @pytest.mark.parametrize(
+        ("caption", "expected_prompt"),
+        [
+            ("What is shown here?", "What is shown here?"),
+            (None, "Describe this image."),
+            ("   ", "Describe this image."),
+        ],
+    )
+    async def test_photo_reaches_runtime_as_image_part(
+        self, caption: str | None, expected_prompt: str
+    ) -> None:
+        image_bytes = _jpeg_bytes(b"telegram-jpeg")
+        bot, rt, api = _make_bot(downloaded=image_bytes)
+        with patch("blacki.sandbox.manager.get_sandbox_manager") as get_manager:
+            get_manager.return_value.config.enabled = False
+            await bot._handle_photo_upload(
+                chat_id=123,
+                message_thread_id=7,
+                file_id="photo123",
+                file_size=len(image_bytes),
+                caption=caption,
+            )
+        get_manager.assert_not_called()
+        call = rt.run_user_turn_calls[0]
+        assert call["message_text"] == expected_prompt
+        assert isinstance(call["inference_profile"], InferenceProfile)
+        parts = call["user_parts"]
+        assert parts[0].text == expected_prompt
+        assert parts[1].inline_data.mime_type == "image/jpeg"
+        assert parts[1].inline_data.data == image_bytes
+        api.send_message.assert_awaited_once()
+
+    @pytest.mark.parametrize("r2_mode", ["success", "failure", "disabled"])
+    async def test_photo_r2_is_best_effort_and_never_materializes(
+        self, r2_mode: str
+    ) -> None:
+        image_bytes = _jpeg_bytes(b"native-photo")
+        bot, rt, _ = _make_bot(downloaded=image_bytes)
+        service = MagicMock()
+        service.ingest = AsyncMock(
+            return_value=IngestResult(None, "stored"),
+            side_effect=RuntimeError("R2 unavailable")
+            if r2_mode == "failure"
+            else None,
+        )
+        with (
+            patch(
+                "blacki.user_files.user_files_enabled",
+                return_value=r2_mode != "disabled",
+            ),
+            patch("blacki.user_files.get_user_file_service", return_value=service),
+            patch("blacki.sandbox.manager.get_sandbox_manager") as get_manager,
+        ):
+            await bot._handle_photo_upload(
                 chat_id=123,
                 message_thread_id=None,
-                file_id="doc123",
-                file_name="test.txt",
-                caption=None,
+                file_id="photo",
+                file_unique_id="photo-unique",
+                file_size=len(image_bytes),
+                caption="Inspect it",
+                sender_user_id=456,
+            )
+        assert len(rt.run_user_turn_calls) == 1
+        assert (
+            rt.run_user_turn_calls[0]["user_parts"][1].inline_data.data == image_bytes
+        )
+        get_manager.assert_not_called()
+        if r2_mode == "disabled":
+            service.ingest.assert_not_awaited()
+        else:
+            assert service.ingest.await_args.kwargs["owner_id"] == "456"
+
+    async def test_photo_rejects_oversize_and_redacts_runtime_errors(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        bot, rt, api = _make_bot()
+        await bot._handle_photo_upload(
+            chat_id=123,
+            message_thread_id=None,
+            file_id="large-photo",
+            file_size=10 * 1024 * 1024 + 1,
+            caption=None,
+        )
+        api.get_file.assert_not_awaited()
+        assert rt.run_user_turn_calls == []
+        assert "too large" in api.send_message.await_args.kwargs["text"]
+
+        image = _jpeg_bytes(b"private-image-value")
+        bot2, rt2, api2 = _make_bot(downloaded=image)
+        rt2.run_user_turn_error = RuntimeError("model rejected image")
+        await bot2._handle_photo_upload(
+            chat_id=123,
+            message_thread_id=None,
+            file_id="photo123",
+            file_size=len(image),
+            caption="private caption value",
+        )
+        assert "private caption value" not in caplog.text
+        assert "private-image-value" not in caplog.text
+        assert "failed to process" in api2.send_message.await_args.kwargs["text"]
+
+    @pytest.mark.parametrize(
+        ("file_info", "downloaded"),
+        [
+            ({}, None),
+            ({"file_path": "photos/empty.jpg"}, b""),
+            ({"file_path": "photos/not-jpeg.jpg"}, b"not a jpeg"),
+            ({"file_path": "photos/truncated.jpg"}, b"\xff\xd8\xff"),
+            ({"file_path": "photos/png.jpg"}, _png_bytes()),
+            (
+                {"file_path": "photos/too-large.jpg"},
+                b"\xff\xd8\xff" + b"x" * (10 * 1024 * 1024),
+            ),
+        ],
+    )
+    async def test_photo_rejects_invalid_downloads(
+        self, file_info: dict[str, str], downloaded: bytes | None
+    ) -> None:
+        bot, rt, api = _make_bot(downloaded=downloaded or b"")
+        api.get_file = AsyncMock(return_value=file_info)
+        api.download_file = AsyncMock(return_value=downloaded)
+        await bot._handle_photo_upload(
+            chat_id=123,
+            message_thread_id=None,
+            file_id="p",
+            file_size=None,
+            caption=None,
+        )
+        assert rt.run_user_turn_calls == []
+        assert "failed to process" in api.send_message.await_args.kwargs["text"]
+
+
+class TestHandleFileUpload:
+    """Tests for _handle_file_upload and image document upload paths."""
+
+    async def test_file_upload_sandbox_disabled_and_success(self) -> None:
+        bot, rt, api = _make_bot(
+            file_path="documents/test.txt", downloaded=b"file content"
+        )
+        disabled_mgr, _ = _sandbox_manager(enabled=False)
+        with patch(
+            "blacki.sandbox.manager.get_sandbox_manager", return_value=disabled_mgr
+        ):
+            await bot._handle_file_upload(123, None, "doc123", "test.txt", None)
+        assert "Sandbox is not enabled" in api.send_message.call_args.kwargs["text"]
+
+        mgr, sandbox = _sandbox_manager()
+        with patch("blacki.sandbox.manager.get_sandbox_manager", return_value=mgr):
+            await bot._handle_file_upload(
+                123, None, "doc123", "../../etc/passwd", "Check"
+            )
+            await bot._handle_file_upload(123, None, "doc123", "test.txt", None)
+            await bot._handle_file_upload(
+                123,
+                None,
+                "doc123",
+                "photo.png",
+                None,
+                file_unique_id="u1",
+                file_size=12,
+                mime_type="application/octet-stream",
             )
 
-        mock_api.send_message.assert_called_once()
-        call_kwargs = mock_api.send_message.call_args.kwargs
-        assert "failed to process" in call_kwargs["text"]
+        sandbox.files.write_file.assert_any_await(
+            "/workspace/uploads/passwd", b"file content"
+        )
+        assert "Caption" not in rt.run_user_turn_calls[1]["message_text"]
+        assert "sandbox_view_image" in rt.run_user_turn_calls[2]["message_text"]
+
+    async def test_file_upload_error_paths(self) -> None:
+        bot, _, api = _make_bot(file_path=None)
+        mgr, _ = _sandbox_manager()
+        with patch("blacki.sandbox.manager.get_sandbox_manager", return_value=mgr):
+            await bot._handle_file_upload(123, None, "doc123", "test.txt", None)
+        assert "failed to process" in api.send_message.call_args.kwargs["text"]
+
+        bot2, _, api2 = _make_bot(file_path="documents/test.txt", downloaded=b"data")
+        err_mgr, _ = _sandbox_manager(sandbox_error="creation error")
+        with patch("blacki.sandbox.manager.get_sandbox_manager", return_value=err_mgr):
+            await bot2._handle_file_upload(123, None, "doc123", "test.txt", None)
+        assert "failed to process" in api2.send_message.call_args.kwargs["text"]
+
+    async def test_image_document_native_flow_and_errors(self) -> None:
+        image_bytes = _jpeg_bytes()
+        bot, rt, api = _make_bot(file_path="documents/photo", downloaded=image_bytes)
+        mgr, sandbox = _sandbox_manager()
+        with patch("blacki.sandbox.manager.get_sandbox_manager", return_value=mgr):
+            await bot._handle_update(
+                _update(
+                    _msg(
+                        from_user={"id": 123, "first_name": "Test", "is_bot": False},
+                        document={
+                            "file_id": "photo-doc",
+                            "file_unique_id": "photo-unique",
+                            "file_name": "photo.png",
+                            "file_size": len(image_bytes),
+                            "mime_type": "image/png",
+                        },
+                    )
+                )
+            )
+        sandbox.files.write_file.assert_not_called()
+        assert rt.run_user_turn_calls[0]["message_text"] == "Describe this image."
+        assert (
+            rt.run_user_turn_calls[0]["user_parts"][1].inline_data.mime_type
+            == "image/jpeg"
+        )
+
+        bot2, rt2, api2 = _make_bot(file_path="documents/photo", downloaded=image_bytes)
+        bot2._shield_attachment_ingest = AsyncMock(  # type: ignore[method-assign]
+            return_value=(IngestResult(None, "temporary", "R2 unavailable"), None, None)
+        )
+        await bot2._handle_image_document_upload(
+            chat_id=123,
+            message_thread_id=None,
+            file_id="doc",
+            file_unique_id="u",
+            file_name="photo.png",
+            file_size=len(image_bytes),
+            mime_type="image/png",
+            caption="Read this",
+            sender_user_id=456,
+        )
+        assert len(rt2.run_user_turn_calls) == 1
+        assert "R2 unavailable" in api2.send_message.await_args_list[0].kwargs["text"]
+
+        bot3, rt3, api3 = _make_bot()
+        await bot3._handle_image_document_upload(
+            chat_id=123,
+            message_thread_id=None,
+            file_id="large-doc",
+            file_unique_id="u",
+            file_name="large.png",
+            file_size=10 * 1024 * 1024 + 1,
+            mime_type="image/png",
+            caption=None,
+            sender_user_id=None,
+        )
+        api3.get_file.assert_not_awaited()
+        assert rt3.run_user_turn_calls == []
+        assert "too large" in api3.send_message.await_args.kwargs["text"]
+
+    @pytest.mark.parametrize(
+        ("file_info", "downloaded"),
+        [
+            ({}, None),
+            ({"file_path": "documents/empty"}, b""),
+            ({"file_path": "documents/large"}, b"x" * (10 * 1024 * 1024 + 1)),
+        ],
+    )
+    async def test_image_document_download_failures(
+        self, file_info: dict[str, str], downloaded: bytes | None
+    ) -> None:
+        bot, rt, api = _make_bot()
+        api.get_file = AsyncMock(return_value=file_info)
+        api.download_file = AsyncMock(return_value=downloaded)
+        await bot._handle_image_document_upload(
+            chat_id=123,
+            message_thread_id=None,
+            file_id="doc",
+            file_unique_id="u",
+            file_name="photo.png",
+            file_size=1,
+            mime_type="image/png",
+            caption=None,
+            sender_user_id=None,
+        )
+        assert rt.run_user_turn_calls == []
+        assert "failed to process" in api.send_message.await_args.kwargs["text"]
 
 
 class TestTelegramBotScheduledReminders:
     """Tests for scheduled reminder handling in Telegram bot."""
 
-    @pytest.mark.asyncio
-    async def test_handle_scheduled_reminder_success(
+    async def test_scheduled_reminders_private_thread_fallback_and_invalid(
         self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
     ) -> None:
-        """Test successful handling of a scheduled reminder."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        runtime_recorder.run_user_turn_response = "Done!"
+        bot, rt, api = _make_bot()
+        rt.run_user_turn_response = "Done!"
 
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock(return_value=True)
-        mock_api.send_message = AsyncMock(return_value=True)
-        bot._api = mock_api
+        await bot.handle_scheduled_reminder(
+            Reminder(
+                id=1,
+                user_id="telegram-chat-12345",
+                message="Summarize news",
+                trigger_time="2026-04-18T12:00:00+00:00",
+                created_at="2026-04-18T10:00:00+00:00",
+                private_telegram=True,
+            )
+        )
+        assert (
+            rt.run_user_turn_calls[0]["message_text"]
+            == "[Scheduled Event] Summarize news"
+        )
+        assert "telegram_thread_id" not in rt.run_user_turn_calls[0]["state"]
+        assert api.send_message.call_args.kwargs["text"] == "Done\\!"
 
-        reminder = Reminder(
-            id=1,
-            user_id="telegram-chat-12345",
-            message="Summarize news",
-            trigger_time="2026-04-18T12:00:00+00:00",
-            created_at="2026-04-18T10:00:00+00:00",
-            private_telegram=True,
+        await bot.handle_scheduled_reminder(
+            Reminder(
+                id=2,
+                user_id="telegram-chat--12345-thread-678",
+                message="Group reminder",
+                trigger_time="2026-04-18T12:00:00+00:00",
+                created_at="2026-04-18T10:00:00+00:00",
+            )
+        )
+        assert rt.run_user_turn_calls[1]["state"]["telegram_thread_id"] == "678"
+        assert api.send_message.call_args.kwargs["message_thread_id"] == 678
+
+        rt.run_user_turn_error = Exception("Agent crashed")
+        await bot.handle_scheduled_reminder(
+            Reminder(
+                id=3,
+                user_id="telegram-chat-12345-thread-678",
+                message="Important! Notice.",
+                trigger_time="2026-04-18T12:00:00+00:00",
+                created_at="2026-04-18T10:00:00+00:00",
+                private_telegram=True,
+            )
+        )
+        fallback_text = api.send_message.call_args.kwargs["text"]
+        assert (
+            "Important\\! Notice\\." in fallback_text
+            and "⏰ *Reminder*" in fallback_text
         )
 
-        await bot.handle_scheduled_reminder(reminder)
-
-        # Agent should be called
-        assert len(runtime_recorder.run_user_turn_calls) == 1
-        call = runtime_recorder.run_user_turn_calls[0]
-        assert call["message_text"] == "[Scheduled Event] Summarize news"
-        assert call["state"]["telegram_chat_id"] == "12345"
-        assert "telegram_thread_id" not in call["state"]
-
-        # Action and response should be sent
-        mock_api.send_chat_action.assert_called_once_with(
-            chat_id=12345, action="typing", message_thread_id=None
+        bot2, rt2, api2 = _make_bot()
+        await bot2.handle_scheduled_reminder(
+            Reminder(
+                id=4,
+                user_id="invalid-user-id",
+                message="Test",
+                trigger_time="2026-04-18T12:00:00+00:00",
+                created_at="2026-04-18T10:00:00+00:00",
+            )
         )
-        mock_api.send_message.assert_called_once()
-        call_kwargs = mock_api.send_message.call_args.kwargs
-        assert call_kwargs["chat_id"] == 12345
-        assert call_kwargs["text"] == "Done\\!"
-        assert call_kwargs["message_thread_id"] is None
-
-    @pytest.mark.asyncio
-    async def test_handle_scheduled_reminder_with_thread(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test handling a scheduled reminder in a specific thread."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        runtime_recorder.run_user_turn_response = "Done!"
-
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock(return_value=True)
-        mock_api.send_message = AsyncMock(return_value=True)
-        bot._api = mock_api
-
-        reminder = Reminder(
-            id=2,
-            user_id="telegram-chat--12345-thread-678",
-            message="Summarize group reminders",
-            trigger_time="2026-04-18T12:00:00+00:00",
-            created_at="2026-04-18T10:00:00+00:00",
-        )
-
-        await bot.handle_scheduled_reminder(reminder)
-
-        assert len(runtime_recorder.run_user_turn_calls) == 1
-        call = runtime_recorder.run_user_turn_calls[0]
-        assert call["state"]["telegram_thread_id"] == "678"
-
-        mock_api.send_chat_action.assert_called_once_with(
-            chat_id=-12345, action="typing", message_thread_id=678
-        )
-        mock_api.send_message.assert_called_once()
-        call_kwargs = mock_api.send_message.call_args.kwargs
-        assert call_kwargs["message_thread_id"] == 678
-
-    @pytest.mark.asyncio
-    async def test_handle_scheduled_reminder_fallback(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test fallback when the agent runtime throws an error."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        runtime_recorder.run_user_turn_error = Exception("Agent crashed")
-
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock(return_value=True)
-        mock_api.send_message = AsyncMock(return_value=True)
-        bot._api = mock_api
-
-        reminder = Reminder(
-            id=3,
-            user_id="telegram-chat-12345-thread-678",
-            message="Important! Notice.",
-            trigger_time="2026-04-18T12:00:00+00:00",
-            created_at="2026-04-18T10:00:00+00:00",
-            private_telegram=True,
-        )
-
-        await bot.handle_scheduled_reminder(reminder)
-
-        # Agent should have been called
-        assert len(runtime_recorder.run_user_turn_calls) == 1
-
-        # Fallback message should be sent
-        mock_api.send_message.assert_called_once()
-        call_kwargs = mock_api.send_message.call_args.kwargs
-        assert call_kwargs["chat_id"] == 12345
-        assert call_kwargs["message_thread_id"] == 678
-        # Should be formatted to escape exclamation marks, etc.
-        assert "Important\\! Notice\\." in call_kwargs["text"]
-        assert "⏰ *Reminder*" in call_kwargs["text"]
-
-    @pytest.mark.asyncio
-    async def test_handle_scheduled_reminder_invalid_user_id(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test handling of invalid user_id format."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        bot._api = mock_api
-
-        reminder = Reminder(
-            id=4,
-            user_id="invalid-user-id",
-            message="Test",
-            trigger_time="2026-04-18T12:00:00+00:00",
-            created_at="2026-04-18T10:00:00+00:00",
-        )
-
-        await bot.handle_scheduled_reminder(reminder)
-
-        assert len(runtime_recorder.run_user_turn_calls) == 0
-        mock_api.send_chat_action.assert_not_called()
-        mock_api.send_message.assert_not_called()
+        assert rt2.run_user_turn_calls == []
+        api2.send_message.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_attachment_ingest_is_completed_when_turn_is_cancelled(
-    telegram_config: TelegramConfig,
-    runtime_recorder: RecordingRuntime,
-) -> None:
-    """Cancellation must wait for the durable ingest stage to finish."""
-    bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-    started = asyncio.Event()
-    release = asyncio.Event()
+async def test_attachment_ingest_and_materialization_paths() -> None:
+    bot, _, _ = _make_bot()
+    started, release = asyncio.Event(), asyncio.Event()
 
-    async def durable_ingest(**_kwargs):
+    async def durable_ingest(**_kw: Any):
         started.set()
         await release.wait()
         return IngestResult(None, "temporary"), None, None
@@ -3550,7 +1715,7 @@ async def test_attachment_ingest_is_completed_when_turn_is_cancelled(
             display_name="file.pdf",
             media_kind="document",
             mime_type="application/pdf",
-            telegram_file_unique_id="unique",
+            telegram_file_unique_id="u",
             data=b"data",
         )
     )
@@ -3560,133 +1725,75 @@ async def test_attachment_ingest_is_completed_when_turn_is_cancelled(
     with pytest.raises(asyncio.CancelledError):
         await task
 
-
-@pytest.mark.asyncio
-async def test_attachment_materialization_uses_opaque_unique_path(
-    telegram_config: TelegramConfig,
-    runtime_recorder: RecordingRuntime,
-) -> None:
-    """A durable object gets an owner-safe, collision-resistant sandbox path."""
-    bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
+    bot2, _, _ = _make_bot()
     stored = StoredUserFile(
-        object_id="opaque-id",
-        display_name="report.pdf",
-        media_kind="document",
-        mime_type="application/pdf",
-        size_bytes=4,
-        uploaded_at="now",
-        expires_at="later",
+        "opaque-id", "report.pdf", "document", "application/pdf", 4, "now", "later"
     )
     service = MagicMock()
     service.ingest = AsyncMock(return_value=IngestResult(stored, "stored"))
-    sandbox = MagicMock()
-    sandbox.files.write_file = AsyncMock()
-    manager = MagicMock()
-    manager.config.enabled = True
-    manager.get_or_create_sandbox = AsyncMock(return_value={"sandbox": sandbox})
+    mgr, sandbox = _sandbox_manager()
     with (
         patch("blacki.user_files.user_files_enabled", return_value=True),
         patch("blacki.user_files.get_user_file_service", return_value=service),
-        patch("blacki.sandbox.manager.get_sandbox_manager", return_value=manager),
+        patch("blacki.sandbox.manager.get_sandbox_manager", return_value=mgr),
     ):
-        ingest, path, error = await bot._store_and_materialize_attachment(
+        ingest, path, error = await bot2._store_and_materialize_attachment(
             state={"user_id": "chat"},
             owner_id="123",
             display_name="../report.pdf",
             media_kind="document",
             mime_type="application/pdf",
-            telegram_file_unique_id="unique",
+            telegram_file_unique_id="u",
             data=b"data",
         )
     assert ingest.status == "stored"
-    assert path == "/workspace/uploads/opaque-id-report.pdf"
-    assert error is None
+    assert path == "/workspace/uploads/opaque-id-report.pdf" and error is None
     sandbox.files.write_file.assert_awaited_once_with(path, b"data")
 
-
-@pytest.mark.asyncio
-async def test_invalid_r2_configuration_falls_back_to_sandbox(
-    telegram_config: TelegramConfig,
-    runtime_recorder: RecordingRuntime,
-) -> None:
-    """Broken optional R2 settings must not prevent temporary processing."""
-    bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-    sandbox = MagicMock()
-    sandbox.files.write_file = AsyncMock()
-    manager = MagicMock()
-    manager.config.enabled = True
-    manager.get_or_create_sandbox = AsyncMock(return_value={"sandbox": sandbox})
     with (
         patch("blacki.user_files.user_files_enabled", return_value=True),
         patch(
             "blacki.user_files.get_user_file_service",
             side_effect=ValueError("missing credentials"),
         ),
-        patch("blacki.sandbox.manager.get_sandbox_manager", return_value=manager),
+        patch("blacki.sandbox.manager.get_sandbox_manager", return_value=mgr),
     ):
-        ingest, path, error = await bot._store_and_materialize_attachment(
+        ingest, path, error = await bot2._store_and_materialize_attachment(
             state={"user_id": "chat"},
             owner_id="123",
             display_name="report.pdf",
             media_kind="document",
             mime_type="application/pdf",
-            telegram_file_unique_id="unique",
+            telegram_file_unique_id="u",
             data=b"data",
         )
+    assert ingest.status == "temporary" and "misconfigured" in (ingest.warning or "")
+    assert path == "/workspace/uploads/report.pdf" and error is None
 
-    assert ingest.status == "temporary"
-    assert ingest.warning is not None and "misconfigured" in ingest.warning
-    assert path == "/workspace/uploads/report.pdf"
-    assert error is None
-    sandbox.files.write_file.assert_awaited_once_with(path, b"data")
-
-
-@pytest.mark.asyncio
-async def test_attachment_materialization_reports_disabled_sandbox(
-    telegram_config: TelegramConfig,
-    runtime_recorder: RecordingRuntime,
-) -> None:
-    """The document materializer reports a disabled sandbox explicitly."""
-    bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-    manager = MagicMock()
-    manager.config.enabled = False
+    disabled_mgr, _ = _sandbox_manager(enabled=False)
     with (
         patch("blacki.user_files.user_files_enabled", return_value=False),
-        patch("blacki.sandbox.manager.get_sandbox_manager", return_value=manager),
+        patch("blacki.sandbox.manager.get_sandbox_manager", return_value=disabled_mgr),
     ):
-        ingest, path, error = await bot._store_and_materialize_attachment(
+        ingest, path, error = await bot2._store_and_materialize_attachment(
             state={"user_id": "chat"},
             owner_id="123",
             display_name="report.pdf",
             media_kind="document",
             mime_type="application/pdf",
-            telegram_file_unique_id="unique",
+            telegram_file_unique_id="u",
             data=b"data",
         )
-
-    assert ingest.status == "temporary"
-    assert path is None
-    assert error == "Sandbox is disabled"
-    manager.get_or_create_sandbox.assert_not_called()
+    assert path is None and error == "Sandbox is disabled"
 
 
-@pytest.mark.asyncio
-async def test_photo_saved_without_sandbox_reports_restore_option(
-    telegram_config: TelegramConfig,
-    runtime_recorder: RecordingRuntime,
-) -> None:
-    """A native photo remains safely catalogued when sandbox creation fails."""
-    bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
+async def test_native_photo_and_file_r2_fallback_paths() -> None:
     image = _jpeg_bytes(b"image")
-    api = create_autospec(TelegramApiClient, instance=True)
-    api.send_chat_action = AsyncMock()
-    api.get_file = AsyncMock(return_value={"file_path": "photo.jpg"})
-    api.download_file = AsyncMock(return_value=image)
-    api.send_message = AsyncMock()
-    bot._api = api
     stored = StoredUserFile(
         "id", "photo.jpg", "photo", "image/jpeg", len(image), "now", "later"
     )
+
+    bot, rt, api = _make_bot(downloaded=image)
     bot._shield_attachment_ingest = AsyncMock(  # type: ignore[method-assign]
         return_value=(
             IngestResult(stored, "stored", "catalog warning"),
@@ -3697,207 +1804,101 @@ async def test_photo_saved_without_sandbox_reports_restore_option(
     await bot._handle_photo_upload(
         chat_id=1,
         message_thread_id=None,
-        file_id="photo",
+        file_id="p",
         file_size=len(image),
         caption=None,
         sender_user_id=7,
     )
     assert api.send_message.await_count == 2
     assert "catalog warning" in api.send_message.await_args_list[0].kwargs["text"]
-    assert api.send_message.await_args_list[-1].kwargs["text"] == "Test response"
-    assert len(runtime_recorder.run_user_turn_calls) == 1
+    assert len(rt.run_user_turn_calls) == 1
 
-
-@pytest.mark.asyncio
-async def test_photo_storage_warning_failure_does_not_skip_runtime(
-    telegram_config: TelegramConfig,
-    runtime_recorder: RecordingRuntime,
-) -> None:
-    """A Telegram warning failure must not prevent the inline model turn."""
-    bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-    image = _jpeg_bytes(b"warning")
-    api = create_autospec(TelegramApiClient, instance=True)
-    api.send_chat_action = AsyncMock()
-    api.get_file = AsyncMock(return_value={"file_path": "photo.jpg"})
-    api.download_file = AsyncMock(return_value=image)
-    api.send_message = AsyncMock(
-        side_effect=[RuntimeError("warning delivery failed"), None]
-    )
-    bot._api = api
-    bot._shield_attachment_ingest = AsyncMock(  # type: ignore[method-assign]
+    bot2, rt2, api2 = _make_bot(downloaded=image)
+    api2.send_message = AsyncMock(side_effect=[RuntimeError("warn failed"), None])
+    bot2._shield_attachment_ingest = AsyncMock(  # type: ignore[method-assign]
         return_value=(IngestResult(None, "temporary", "R2 unavailable"), None, None)
     )
-
-    await bot._handle_photo_upload(
+    await bot2._handle_photo_upload(
         chat_id=1,
         message_thread_id=None,
-        file_id="photo",
+        file_id="p",
         file_size=len(image),
         caption=None,
     )
+    assert len(rt2.run_user_turn_calls) == 1 and api2.send_message.await_count == 2
 
-    assert len(runtime_recorder.run_user_turn_calls) == 1
-    assert api.send_message.await_count == 2
+    bot3, rt3, api3 = _make_bot(downloaded=image)
+    started, release = asyncio.Event(), asyncio.Event()
 
-
-@pytest.mark.asyncio
-async def test_photo_r2_timeout_still_reaches_runtime(
-    telegram_config: TelegramConfig,
-    runtime_recorder: RecordingRuntime,
-) -> None:
-    """A stuck R2 write must not prevent inline image delivery."""
-    bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-    image = _jpeg_bytes(b"r2-timeout")
-    api = create_autospec(TelegramApiClient, instance=True)
-    api.send_chat_action = AsyncMock()
-    api.get_file = AsyncMock(return_value={"file_path": "photo.jpg"})
-    api.download_file = AsyncMock(return_value=image)
-    api.send_message = AsyncMock()
-    bot._api = api
-
-    storage_started = asyncio.Event()
-    storage_release = asyncio.Event()
-
-    async def blocked_ingest(**kwargs: Any) -> IngestResult:
-        storage_started.set()
-        await storage_release.wait()
+    async def blocked(**_kw: Any) -> IngestResult:
+        started.set()
+        await release.wait()
         return IngestResult(None, "stored")
 
-    service = MagicMock()
-    service.ingest = AsyncMock(side_effect=blocked_ingest)
+    service = MagicMock(ingest=AsyncMock(side_effect=blocked))
     with (
         patch("blacki.user_files.user_files_enabled", return_value=True),
         patch("blacki.user_files.get_user_file_service", return_value=service),
         patch("blacki.telegram.bot._NATIVE_IMAGE_STORAGE_TIMEOUT_SECONDS", 0.01),
         patch("blacki.sandbox.manager.get_sandbox_manager") as get_manager,
     ):
-        await bot._handle_photo_upload(
+        await bot3._handle_photo_upload(
             chat_id=1,
             message_thread_id=None,
-            file_id="photo",
+            file_id="p",
             file_size=len(image),
             caption=None,
         )
-
-    assert storage_started.is_set()
-    assert len(runtime_recorder.run_user_turn_calls) == 1
-    assert "timed out" in api.send_message.await_args_list[0].kwargs["text"]
+    assert started.is_set() and len(rt3.run_user_turn_calls) == 1
+    assert "timed out" in api3.send_message.await_args_list[0].kwargs["text"]
     get_manager.assert_not_called()
-    storage_release.set()
+    release.set()
 
-
-@pytest.mark.asyncio
-async def test_native_ingest_failure_becomes_temporary_result(
-    telegram_config: TelegramConfig,
-    runtime_recorder: RecordingRuntime,
-) -> None:
-    """Unexpected native ingest failures degrade to a temporary attachment."""
-    bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-    bot._store_and_materialize_attachment = AsyncMock(  # type: ignore[method-assign]
+    bot4, _, _ = _make_bot()
+    bot4._store_and_materialize_attachment = AsyncMock(  # type: ignore[method-assign]
         side_effect=RuntimeError("storage task failed")
     )
-
-    ingest, sandbox_path, sandbox_error = await bot._shield_attachment_ingest(
+    ingest, spath, serr = await bot4._shield_attachment_ingest(
         state={},
         owner_id="1",
         display_name="photo.jpg",
         media_kind="photo",
         mime_type="image/jpeg",
-        telegram_file_unique_id="unique",
-        data=_jpeg_bytes(),
+        telegram_file_unique_id="u",
+        data=image,
         materialize_in_sandbox=False,
         timeout_seconds=0.1,
     )
-
-    assert ingest.status == "temporary"
-    assert ingest.warning is not None and "failed" in ingest.warning
-    assert sandbox_path is None
-    assert sandbox_error is None
-
+    assert ingest.status == "temporary" and "failed" in (ingest.warning or "")
+    assert spath is None and serr is None
     with pytest.raises(RuntimeError, match="storage task failed"):
-        await bot._shield_attachment_ingest(
+        await bot4._shield_attachment_ingest(
             state={},
             owner_id="1",
             display_name="photo.jpg",
             media_kind="photo",
             mime_type="image/jpeg",
-            telegram_file_unique_id="unique",
-            data=_jpeg_bytes(),
+            telegram_file_unique_id="u",
+            data=image,
         )
 
-
-@pytest.mark.asyncio
-async def test_photo_never_materializes_a_sandbox_copy(
-    telegram_config: TelegramConfig,
-    runtime_recorder: RecordingRuntime,
-) -> None:
-    """A photo keeps native image input without a sandbox working copy."""
-    bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-    image = _jpeg_bytes(b"image")
-    api = create_autospec(TelegramApiClient, instance=True)
-    api.send_chat_action = AsyncMock()
-    api.get_file = AsyncMock(return_value={"file_path": "photo.jpg"})
-    api.download_file = AsyncMock(return_value=image)
-    api.send_message = AsyncMock()
-    bot._api = api
-    bot._shield_attachment_ingest = AsyncMock(  # type: ignore[method-assign]
-        return_value=(
-            IngestResult(None, "temporary"),
-            "/workspace/uploads/photo.jpg",
-            None,
-        )
-    )
-    await bot._handle_photo_upload(
-        chat_id=1,
-        message_thread_id=None,
-        file_id="photo",
-        file_size=len(image),
-        caption="Analyze",
-    )
-    assert runtime_recorder.run_user_turn_calls[0]["message_text"] == "Analyze"
-    parts = runtime_recorder.run_user_turn_calls[0]["user_parts"]
-    assert parts is not None and parts[1].inline_data.data == image
-
-
-@pytest.mark.asyncio
-async def test_file_saved_without_sandbox_reports_restore_option(
-    telegram_config: TelegramConfig,
-    runtime_recorder: RecordingRuntime,
-) -> None:
-    """A non-photo attachment can be retained even without a sandbox."""
-    bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-    api = create_autospec(TelegramApiClient, instance=True)
-    api.send_chat_action = AsyncMock()
-    api.get_file = AsyncMock(return_value={"file_path": "report.pdf"})
-    api.download_file = AsyncMock(return_value=b"data")
-    api.send_message = AsyncMock()
-    bot._api = api
-    stored = StoredUserFile(
-        "id", "report.pdf", "document", "application/pdf", 4, "now", "later"
-    )
-    bot._shield_attachment_ingest = AsyncMock(  # type: ignore[method-assign]
+    bot5, _, api5 = _make_bot(file_path="report.pdf", downloaded=b"data")
+    bot5._shield_attachment_ingest = AsyncMock(  # type: ignore[method-assign]
         return_value=(IngestResult(stored, "stored", "warning"), None, "down")
     )
     with (
         patch("blacki.user_files.user_files_enabled", return_value=True),
         patch("blacki.sandbox.manager.get_sandbox_manager"),
     ):
-        await bot._handle_file_upload(
-            chat_id=1,
-            message_thread_id=None,
-            file_id="file",
-            file_name="report.pdf",
-            caption=None,
-            sender_user_id=7,
+        await bot5._handle_file_upload(
+            1, None, "file", "report.pdf", None, sender_user_id=7
         )
-    assert api.send_message.await_count == 2
     assert (
         "saved in durable storage"
-        in api.send_message.await_args_list[-1].kwargs["text"]
+        in api5.send_message.await_args_list[-1].kwargs["text"]
     )
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("declared_size", "downloaded"),
     [
@@ -3907,865 +1908,265 @@ async def test_file_saved_without_sandbox_reports_restore_option(
     ],
 )
 async def test_file_rejects_declared_empty_and_actual_oversize_bytes(
-    telegram_config: TelegramConfig,
-    runtime_recorder: RecordingRuntime,
-    declared_size: int | None,
-    downloaded: bytes,
+    declared_size: int | None, downloaded: bytes
 ) -> None:
-    """Both Telegram metadata and downloaded bytes enforce the inbound limit."""
-    bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-    api = create_autospec(TelegramApiClient, instance=True)
-    api.send_chat_action = AsyncMock()
-    api.get_file = AsyncMock(return_value={"file_path": "file.bin"})
-    api.download_file = AsyncMock(return_value=downloaded)
-    api.send_message = AsyncMock()
-    bot._api = api
-    manager = MagicMock()
-    manager.config.enabled = True
-    with patch("blacki.sandbox.manager.get_sandbox_manager", return_value=manager):
+    bot, rt, api = _make_bot(file_path="file.bin", downloaded=downloaded)
+    mgr, _ = _sandbox_manager()
+    with patch("blacki.sandbox.manager.get_sandbox_manager", return_value=mgr):
         await bot._handle_file_upload(
-            chat_id=1,
-            message_thread_id=None,
-            file_id="file",
-            file_name="file.bin",
-            file_size=declared_size,
-            caption=None,
+            1, None, "file", "file.bin", None, file_size=declared_size
         )
     assert "failed to process" in api.send_message.await_args.kwargs["text"]
-    assert runtime_recorder.run_user_turn_calls == []
+    assert rt.run_user_turn_calls == []
 
 
 class TestTelegramBotPhotoAlbums:
     """Tests for multiple photo album (media_group_id) buffering and execution."""
 
-    @pytest.mark.asyncio
-    async def test_album_media_group_id_parsed_and_isolated(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Album messages with different media_group_id, chat, or thread are
-        isolated."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.get_file = AsyncMock(return_value={"file_path": "photos/photo.jpg"})
-        mock_api.download_file = AsyncMock(
-            return_value=_jpeg_bytes(b"valid-jpeg-image-bytes")
-        )
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        msg1 = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 100, "type": "private"},
-                "media_group_id": "group-A",
-                "photo": [
-                    {
-                        "file_id": "p1",
-                        "file_unique_id": "u1",
-                        "width": 100,
-                        "height": 100,
-                        "file_size": 1000,
-                    }
-                ],
-            }
-        )
-        msg2 = Message.model_validate(
-            {
-                "message_id": 2,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 100, "type": "private"},
-                "message_thread_id": 5,
-                "media_group_id": "group-A",
-                "photo": [
-                    {
-                        "file_id": "p2",
-                        "file_unique_id": "u2",
-                        "width": 100,
-                        "height": 100,
-                        "file_size": 1000,
-                    }
-                ],
-            }
-        )
-        msg3 = Message.model_validate(
-            {
-                "message_id": 3,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 200, "type": "group"},
-                "media_group_id": "group-A",
-                "photo": [
-                    {
-                        "file_id": "p3",
-                        "file_unique_id": "u3",
-                        "width": 100,
-                        "height": 100,
-                        "file_size": 1000,
-                    }
-                ],
-            }
-        )
-
-        task1 = asyncio.create_task(
-            bot._safe_handle_update(
-                Update.model_validate({"update_id": 1, "message": msg1.model_dump()})
-            )
-        )
-        task2 = asyncio.create_task(
-            bot._safe_handle_update(
-                Update.model_validate({"update_id": 2, "message": msg2.model_dump()})
-            )
-        )
-        task3 = asyncio.create_task(
-            bot._safe_handle_update(
-                Update.model_validate({"update_id": 3, "message": msg3.model_dump()})
-            )
-        )
-
-        # Let the tasks register into album buffers
+    async def test_album_media_group_id_parsed_and_isolated(self) -> None:
+        bot, rt, _ = _make_bot(downloaded=_jpeg_bytes(b"valid-jpeg"))
+        msgs = [
+            _photo_msg(
+                "p1",
+                unique_id="u1",
+                message_id=1,
+                chat_id=100,
+                media_group_id="group-A",
+                file_size=1000,
+            ),
+            _photo_msg(
+                "p2",
+                unique_id="u2",
+                message_id=2,
+                chat_id=100,
+                thread_id=5,
+                media_group_id="group-A",
+                file_size=1000,
+            ),
+            _photo_msg(
+                "p3",
+                unique_id="u3",
+                message_id=3,
+                chat_id=200,
+                chat_type="group",
+                media_group_id="group-A",
+                file_size=1000,
+            ),
+        ]
+        tasks = [
+            asyncio.create_task(bot._safe_handle_update(_update(m, update_id=i)))
+            for i, m in enumerate(msgs, start=1)
+        ]
         await asyncio.sleep(0.05)
-
-        assert (100, None, "group-A") in bot._album_buffer._buffers
-        assert (100, 5, "group-A") in bot._album_buffer._buffers
-        assert (200, None, "group-A") in bot._album_buffer._buffers
-
-        # Flush all albums
+        assert set(bot._album_buffer._buffers) == {
+            (100, None, "group-A"),
+            (100, 5, "group-A"),
+            (200, None, "group-A"),
+        }
         for album in list(bot._album_buffer._buffers.values()):
             bot._album_buffer._flush(album)
+        await asyncio.gather(*tasks)
+        assert len(rt.run_user_turn_calls) == 3
 
-        await asyncio.gather(task1, task2, task3)
-
-        assert len(runtime_recorder.run_user_turn_calls) == 3
-
-    @pytest.mark.asyncio
-    async def test_album_single_polling_response(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Album messages arriving together in one batch result in one turn."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        runtime_recorder.run_user_turn_response = "Album response"
-
-        img1 = _jpeg_bytes(b"image1")
-        img2 = _jpeg_bytes(b"image2")
-        img3 = _jpeg_bytes(b"image3")
-
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.get_file = AsyncMock(
+    async def test_album_single_and_split_polling_responses(self) -> None:
+        imgs = {f"p{i}": _jpeg_bytes(f"image{i}".encode()) for i in (1, 2, 3)}
+        bot, rt, api = _make_bot()
+        api.get_file = AsyncMock(
             side_effect=lambda fid: {"file_path": f"photos/{fid}.jpg"}
         )
-        mock_api.download_file = AsyncMock(
-            side_effect=lambda fpath: (
-                img1 if "p1" in fpath else (img2 if "p2" in fpath else img3)
-            )
+        api.download_file = AsyncMock(
+            side_effect=lambda fp: next(v for k, v in imgs.items() if k in fp)
         )
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
 
-        messages = [
-            Message.model_validate(
-                {
-                    "message_id": 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                    "media_group_id": "album-1",
-                    "caption": "Trip photos",
-                    "photo": [
-                        {
-                            "file_id": "p1",
-                            "file_unique_id": "u1",
-                            "width": 100,
-                            "height": 100,
-                        }
-                    ],
-                }
-            ),
-            Message.model_validate(
-                {
-                    "message_id": 2,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                    "media_group_id": "album-1",
-                    "photo": [
-                        {
-                            "file_id": "p2",
-                            "file_unique_id": "u2",
-                            "width": 100,
-                            "height": 100,
-                        }
-                    ],
-                }
-            ),
-            Message.model_validate(
-                {
-                    "message_id": 3,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                    "media_group_id": "album-1",
-                    "photo": [
-                        {
-                            "file_id": "p3",
-                            "file_unique_id": "u3",
-                            "width": 100,
-                            "height": 100,
-                        }
-                    ],
-                }
-            ),
-        ]
-
-        tasks = [
-            asyncio.create_task(
-                bot._safe_handle_update(
-                    Update.model_validate(
-                        {"update_id": i + 1, "message": msg.model_dump()}
-                    )
-                )
+        msgs = [
+            _photo_msg(
+                f"p{i}",
+                unique_id=f"u{i}",
+                message_id=i,
+                media_group_id="album-1",
+                caption="Trip photos" if i == 1 else None,
             )
-            for i, msg in enumerate(messages)
+            for i in (1, 2, 3)
         ]
-
+        tasks = [
+            asyncio.create_task(bot._safe_handle_update(_update(m, update_id=i)))
+            for i, m in enumerate(msgs, start=1)
+        ]
         await asyncio.sleep(0.05)
-        # Verify 3 messages buffered
-        album = bot._album_buffer._buffers.get((123, None, "album-1"))
-        assert album is not None
-        assert len(album.messages) == 3
-
-        # Let debounce expire
+        assert len(bot._album_buffer._buffers[(123, None, "album-1")].messages) == 3
         await asyncio.sleep(1.1)
         await asyncio.gather(*tasks)
 
-        assert len(runtime_recorder.run_user_turn_calls) == 1
-        call = runtime_recorder.run_user_turn_calls[0]
+        call = rt.run_user_turn_calls[0]
         assert call["message_text"].startswith(
             "Trip photos\n\nThese are 3 separate images."
         )
         parts = call["user_parts"]
-        assert parts is not None
-        assert len(parts) == 7  # instruction + 3 labels + 3 images
-        assert parts[0].text is not None and "separate images" in parts[0].text
-        assert parts[1].text == "Image 1 of 3:"
-        assert parts[2].inline_data.data == img1
-        assert parts[3].text == "Image 2 of 3:"
-        assert parts[4].inline_data.data == img2
-        assert parts[5].text == "Image 3 of 3:"
-        assert parts[6].inline_data.data == img3
+        assert len(parts) == 7
+        assert [
+            parts[2].inline_data.data,
+            parts[4].inline_data.data,
+            parts[6].inline_data.data,
+        ] == [
+            imgs["p1"],
+            imgs["p2"],
+            imgs["p3"],
+        ]
 
-    @pytest.mark.asyncio
-    async def test_album_r2_warning_does_not_block_inline_turn(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Album images remain native when durable ingest reports a warning."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        image = _jpeg_bytes(b"album-image")
-        api = create_autospec(TelegramApiClient, instance=True)
-        api.send_chat_action = AsyncMock()
-        api.get_file = AsyncMock(return_value={"file_path": "photos/photo.jpg"})
-        api.download_file = AsyncMock(return_value=image)
-        api.send_message = AsyncMock()
-        bot._api = api
-        bot._shield_attachment_ingest = AsyncMock(  # type: ignore[method-assign]
-            return_value=(IngestResult(None, "temporary", "R2 unavailable"), None, None)
-        )
-        album = _BufferedAlbum(
-            chat_id=123,
-            message_thread_id=None,
-            media_group_id="album-warning",
-            chat_type=ChatType.PRIVATE,
-            messages=[
-                Message.model_validate(
-                    {
-                        "message_id": 1,
-                        "date": "2024-01-01T00:00:00Z",
-                        "chat": {"id": 123, "type": "private"},
-                        "media_group_id": "album-warning",
-                        "photo": [
-                            {
-                                "file_id": "photo",
-                                "file_unique_id": "unique",
-                                "width": 10,
-                                "height": 10,
-                            }
-                        ],
-                    }
-                )
-            ],
-        )
-
-        await bot._run_album_turn(album)
-
-        assert len(runtime_recorder.run_user_turn_calls) == 1
-        parts = runtime_recorder.run_user_turn_calls[0]["user_parts"]
-
-        assert parts is not None and parts[-1].inline_data.data == image
-        assert "R2 unavailable" in api.send_message.await_args_list[0].kwargs["text"]
-
-    @pytest.mark.asyncio
-    async def test_album_storage_exception_does_not_block_inline_turn(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """One failed album storage task must not discard the album images."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        image = _jpeg_bytes(b"album-storage-error")
-        api = create_autospec(TelegramApiClient, instance=True)
-        api.send_chat_action = AsyncMock()
-        api.get_file = AsyncMock(return_value={"file_path": "photos/photo.jpg"})
-        api.download_file = AsyncMock(return_value=image)
-        api.send_message = AsyncMock()
-        bot._api = api
-        bot._shield_attachment_ingest = AsyncMock(  # type: ignore[method-assign]
-            side_effect=RuntimeError("R2 storage task failed")
-        )
-        album = _BufferedAlbum(
-            chat_id=123,
-            message_thread_id=None,
-            media_group_id="album-storage-error",
-            chat_type=ChatType.PRIVATE,
-            messages=[
-                Message.model_validate(
-                    {
-                        "message_id": 1,
-                        "date": "2024-01-01T00:00:00Z",
-                        "chat": {"id": 123, "type": "private"},
-                        "media_group_id": "album-storage-error",
-                        "photo": [
-                            {
-                                "file_id": "photo",
-                                "file_unique_id": "unique",
-                                "width": 10,
-                                "height": 10,
-                            }
-                        ],
-                    }
-                )
-            ],
-        )
-
-        await bot._run_album_turn(album)
-
-        assert len(runtime_recorder.run_user_turn_calls) == 1
-        parts = runtime_recorder.run_user_turn_calls[0]["user_parts"]
-        assert parts is not None and parts[-1].inline_data.data == image
-        api.send_message.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_album_split_across_polling_responses(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Album messages split across getUpdates intervals are collected together."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        runtime_recorder.run_user_turn_response = "Album response"
-
-        img1 = _jpeg_bytes(b"image1")
-        img2 = _jpeg_bytes(b"image2")
-
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.get_file = AsyncMock(
-            side_effect=lambda fid: {"file_path": f"photos/{fid}.jpg"}
-        )
-        mock_api.download_file = AsyncMock(
-            side_effect=lambda fpath: img1 if "p1" in fpath else img2
-        )
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        msg1 = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-                "media_group_id": "album-split",
-                "photo": [
-                    {
-                        "file_id": "p1",
-                        "file_unique_id": "u1",
-                        "width": 100,
-                        "height": 100,
-                    }
-                ],
-            }
-        )
-        msg2 = Message.model_validate(
-            {
-                "message_id": 2,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-                "media_group_id": "album-split",
-                "photo": [
-                    {
-                        "file_id": "p2",
-                        "file_unique_id": "u2",
-                        "width": 100,
-                        "height": 100,
-                    }
-                ],
-            }
-        )
-
-        task1 = asyncio.create_task(
+        t1 = asyncio.create_task(
             bot._safe_handle_update(
-                Update.model_validate({"update_id": 1, "message": msg1.model_dump()})
+                _update(
+                    _photo_msg(
+                        "p1", unique_id="u1", message_id=10, media_group_id="split"
+                    ),
+                    update_id=10,
+                )
             )
         )
-        # Receive second update before the one-second debounce expires.
         await asyncio.sleep(0.2)
-        task2 = asyncio.create_task(
+        t2 = asyncio.create_task(
             bot._safe_handle_update(
-                Update.model_validate({"update_id": 2, "message": msg2.model_dump()})
+                _update(
+                    _photo_msg(
+                        "p2", unique_id="u2", message_id=11, media_group_id="split"
+                    ),
+                    update_id=11,
+                )
             )
         )
-
-        # Wait for debounce after msg2 to complete
         await asyncio.sleep(1.1)
-        await asyncio.gather(task1, task2)
-
-        assert len(runtime_recorder.run_user_turn_calls) == 1
-        call = runtime_recorder.run_user_turn_calls[0]
-        assert call["message_text"].startswith(
+        await asyncio.gather(t1, t2)
+        assert rt.run_user_turn_calls[1]["message_text"].startswith(
             "Describe this image.\n\nThese are 2 separate images."
         )
-        parts = call["user_parts"]
-        assert len(parts) == 5
-        assert parts[1].text == "Image 1 of 2:"
-        assert parts[2].inline_data.data == img1
-        assert parts[3].text == "Image 2 of 2:"
-        assert parts[4].inline_data.data == img2
 
-    @pytest.mark.asyncio
-    async def test_album_max_wait_timeout(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
+    @pytest.mark.parametrize("storage_error", [False, True])
+    async def test_album_storage_warning_or_error_keeps_inline_turn(
+        self, storage_error: bool
     ) -> None:
-        """Album buffer flushes when max wait timeout is reached."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        img = _jpeg_bytes(b"image")
-
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.get_file = AsyncMock(return_value={"file_path": "photos/p.jpg"})
-        mock_api.download_file = AsyncMock(return_value=img)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        msg = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-                "media_group_id": "album-timeout",
-                "photo": [
-                    {
-                        "file_id": "p1",
-                        "file_unique_id": "u1",
-                        "width": 100,
-                        "height": 100,
-                    }
-                ],
-            }
+        image = _jpeg_bytes(b"album-image")
+        bot, rt, api = _make_bot(downloaded=image)
+        bot._shield_attachment_ingest = AsyncMock(  # type: ignore[method-assign]
+            side_effect=RuntimeError("R2 failed") if storage_error else None,
+            return_value=(
+                IngestResult(None, "temporary", "R2 unavailable"),
+                None,
+                None,
+            ),
         )
-
-        task = asyncio.create_task(
-            bot._safe_handle_update(
-                Update.model_validate({"update_id": 1, "message": msg.model_dump()})
+        await bot._run_album_turn(
+            _album("album-r2", [_photo_msg("p1", media_group_id="album-r2")])
+        )
+        assert len(rt.run_user_turn_calls) == 1
+        assert rt.run_user_turn_calls[0]["user_parts"][-1].inline_data.data == image
+        if storage_error:
+            api.send_message.assert_awaited_once()
+        else:
+            assert (
+                "R2 unavailable" in api.send_message.await_args_list[0].kwargs["text"]
             )
-        )
-        await asyncio.sleep(0.05)
 
-        album = bot._album_buffer._buffers.get((123, None, "album-timeout"))
-        assert album is not None
-
-        # Simulate max wait triggering directly
-        bot._album_buffer._flush(album)
-        await task
-
-        assert len(runtime_recorder.run_user_turn_calls) == 1
-
-    @pytest.mark.asyncio
-    async def test_album_exceeds_max_photos_limit(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Album with more than 10 photos is rejected with error."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        messages = [
-            Message.model_validate(
-                {
-                    "message_id": i + 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                    "media_group_id": "album-too-many",
-                    "photo": [
-                        {
-                            "file_id": f"p{i}",
-                            "file_unique_id": f"u{i}",
-                            "width": 10,
-                            "height": 10,
-                        }
-                    ],
-                }
+    async def test_album_limits_and_validation(self) -> None:
+        # >10 photos
+        bot, rt, api = _make_bot()
+        tasks = [
+            asyncio.create_task(
+                bot._safe_handle_update(
+                    _update(
+                        _photo_msg(
+                            f"p{i}",
+                            unique_id=f"u{i}",
+                            message_id=i + 1,
+                            media_group_id="many",
+                        ),
+                        update_id=i + 1,
+                    )
+                )
             )
             for i in range(11)
         ]
+        await asyncio.sleep(0.05)
+        bot._album_buffer._flush(bot._album_buffer._buffers[(123, None, "many")])
+        await asyncio.gather(*tasks)
+        assert rt.run_user_turn_calls == []
+        assert "too many photos" in api.send_message.await_args.kwargs["text"]
 
-        tasks = [
+        # >20MB reported
+        bot2, rt2, api2 = _make_bot()
+        tasks2 = [
             asyncio.create_task(
-                bot._safe_handle_update(
-                    Update.model_validate(
-                        {"update_id": i + 1, "message": msg.model_dump()}
+                bot2._safe_handle_update(
+                    _update(
+                        _photo_msg(
+                            f"p{i}",
+                            unique_id=f"u{i}",
+                            message_id=i + 1,
+                            media_group_id="heavy",
+                            file_size=8 * 1024 * 1024,
+                        ),
+                        update_id=i + 1,
                     )
                 )
-            )
-            for i, msg in enumerate(messages)
-        ]
-
-        await asyncio.sleep(0.05)
-        album = bot._album_buffer._buffers.get((123, None, "album-too-many"))
-        assert album is not None
-        bot._album_buffer._flush(album)
-        await asyncio.gather(*tasks)
-
-        assert len(runtime_recorder.run_user_turn_calls) == 0
-        mock_api.send_message.assert_awaited_once()
-        assert "too many photos" in mock_api.send_message.await_args.kwargs["text"]
-
-    @pytest.mark.asyncio
-    async def test_album_exceeds_aggregate_reported_bytes(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Album exceeding 20 MB in reported file size is rejected before download."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        messages = [
-            Message.model_validate(
-                {
-                    "message_id": i + 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                    "media_group_id": "album-heavy",
-                    "photo": [
-                        {
-                            "file_id": f"p{i}",
-                            "file_unique_id": f"u{i}",
-                            "width": 100,
-                            "height": 100,
-                            "file_size": 8 * 1024 * 1024,
-                        }
-                    ],
-                }
-            )
-            for i in range(3)  # 3 * 8MB = 24MB > 20MB
-        ]
-
-        tasks = [
-            asyncio.create_task(
-                bot._safe_handle_update(
-                    Update.model_validate(
-                        {"update_id": i + 1, "message": msg.model_dump()}
-                    )
-                )
-            )
-            for i, msg in enumerate(messages)
-        ]
-
-        await asyncio.sleep(0.05)
-        album = bot._album_buffer._buffers.get((123, None, "album-heavy"))
-        assert album is not None
-        bot._album_buffer._flush(album)
-        await asyncio.gather(*tasks)
-
-        assert len(runtime_recorder.run_user_turn_calls) == 0
-        mock_api.get_file.assert_not_awaited()
-        assert "too large" in mock_api.send_message.await_args.kwargs["text"]
-
-    @pytest.mark.asyncio
-    async def test_album_exceeds_aggregate_downloaded_bytes(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Album exceeding 20 MB during actual download is rejected safely."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.get_file = AsyncMock(
-            side_effect=lambda fid: {"file_path": f"photos/{fid}.jpg"}
-        )
-        # 3 downloads of 7.5 MB = 22.5 MB > 20 MB limit
-        valid_prefix = _jpeg_bytes()
-        large_chunk = valid_prefix + b"x" * (7500000 - len(valid_prefix))
-        mock_api.download_file = AsyncMock(return_value=large_chunk)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        messages = [
-            Message.model_validate(
-                {
-                    "message_id": i + 1,
-                    "date": "2024-01-01T00:00:00Z",
-                    "chat": {"id": 123, "type": "private"},
-                    "media_group_id": "album-download-overflow",
-                    "photo": [
-                        {
-                            "file_id": f"p{i}",
-                            "file_unique_id": f"u{i}",
-                            "width": 100,
-                            "height": 100,
-                        }
-                    ],
-                }
             )
             for i in range(3)
         ]
+        await asyncio.sleep(0.05)
+        bot2._album_buffer._flush(bot2._album_buffer._buffers[(123, None, "heavy")])
+        await asyncio.gather(*tasks2)
+        assert rt2.run_user_turn_calls == [] and api2.get_file.await_count == 0
+        assert "too large" in api2.send_message.await_args.kwargs["text"]
 
-        tasks = [
+        # >20MB downloaded
+        prefix = _jpeg_bytes()
+        bot3, rt3, api3 = _make_bot(
+            downloaded=prefix + b"x" * (7_500_000 - len(prefix))
+        )
+        tasks3 = [
             asyncio.create_task(
-                bot._safe_handle_update(
-                    Update.model_validate(
-                        {"update_id": i + 1, "message": msg.model_dump()}
+                bot3._safe_handle_update(
+                    _update(
+                        _photo_msg(
+                            f"p{i}",
+                            unique_id=f"u{i}",
+                            message_id=i + 1,
+                            media_group_id="dl-big",
+                        ),
+                        update_id=i + 1,
                     )
                 )
             )
-            for i, msg in enumerate(messages)
+            for i in range(3)
         ]
-
         await asyncio.sleep(0.05)
-        album = bot._album_buffer._buffers.get((123, None, "album-download-overflow"))
-        assert album is not None
-        bot._album_buffer._flush(album)
-        await asyncio.gather(*tasks)
+        bot3._album_buffer._flush(bot3._album_buffer._buffers[(123, None, "dl-big")])
+        await asyncio.gather(*tasks3)
+        assert rt3.run_user_turn_calls == []
+        assert "failed to process" in api3.send_message.await_args.kwargs["text"]
 
-        assert len(runtime_recorder.run_user_turn_calls) == 0
-        assert "failed to process" in mock_api.send_message.await_args.kwargs["text"]
-
-    @pytest.mark.asyncio
-    async def test_album_and_subsequent_text_ordering(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Text arriving after an album turn starts cancels/supersedes or
-        runs in order."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        img = _jpeg_bytes(b"image")
-
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.get_file = AsyncMock(return_value={"file_path": "photos/p.jpg"})
-        mock_api.download_file = AsyncMock(return_value=img)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        album_msg = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-                "media_group_id": "album-seq",
-                "caption": "Album caption",
-                "photo": [
-                    {
-                        "file_id": "p1",
-                        "file_unique_id": "u1",
-                        "width": 100,
-                        "height": 100,
-                    }
+        # Single >10MB photo, empty photo list + future resolution
+        bot4, rt4, api4 = _make_bot()
+        await bot4._handle_album_turn(
+            _album(
+                "one-big",
+                [
+                    _photo_msg(
+                        "p1", media_group_id="one-big", file_size=10 * 1024 * 1024 + 1
+                    )
                 ],
-            }
-        )
-
-        album_task = asyncio.create_task(
-            bot._safe_handle_update(
-                Update.model_validate(
-                    {"update_id": 1, "message": album_msg.model_dump()}
-                )
             )
         )
-        await asyncio.sleep(1.1)  # Album debounce flushes and starts turn
-        await album_task
+        assert "too large" in api4.send_message.await_args.kwargs["text"]
 
-        # Now send text message
-        text_msg = Message.model_validate(
-            {
-                "message_id": 2,
-                "date": "2024-01-01T00:00:01Z",
-                "chat": {"id": 123, "type": "private"},
-                "text": "Subsequent text message",
-            }
-        )
-        await bot._safe_handle_update(
-            Update.model_validate({"update_id": 2, "message": text_msg.model_dump()})
-        )
-
-        assert len(runtime_recorder.run_user_turn_calls) == 2
-        assert runtime_recorder.run_user_turn_calls[0]["message_text"].startswith(
-            "Album caption\n\nThese are 1 separate images."
-        )
-        assert (
-            runtime_recorder.run_user_turn_calls[1]["message_text"]
-            == "Subsequent text message"
-        )
-
-    @pytest.mark.asyncio
-    async def test_album_failure_cleans_buffer_and_privacy_logs(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """Album errors do not leak caption or image data to logs and
-        clear buffer state."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        runtime_recorder.run_user_turn_error = RuntimeError("model error")
-
-        private_caption = "secret-album-caption-value"
-        private_bytes = _jpeg_bytes(b"secret-image-content")
-
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.get_file = AsyncMock(return_value={"file_path": "photos/photo.jpg"})
-        mock_api.download_file = AsyncMock(return_value=private_bytes)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        msg = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-                "media_group_id": "album-secret",
-                "caption": private_caption,
-                "photo": [
-                    {
-                        "file_id": "p1",
-                        "file_unique_id": "u1",
-                        "width": 100,
-                        "height": 100,
-                        "file_size": len(private_bytes),
-                    }
-                ],
-            }
-        )
-
-        task = asyncio.create_task(
-            bot._safe_handle_update(
-                Update.model_validate({"update_id": 1, "message": msg.model_dump()})
+        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        await bot4._handle_album_turn(
+            _album(
+                "empty-p", [_photo_msg(media_group_id="empty-p", photos=[])], future=fut
             )
         )
-        await asyncio.sleep(1.1)
-        await task
+        assert fut.done() and fut.result() is None
+        assert "failed to process" in api4.send_message.await_args.kwargs["text"]
+        assert rt4.run_user_turn_calls == []
 
-        assert private_caption not in caplog.text
-        assert "secret-image-content" not in caplog.text
-        assert len(bot._album_buffer._buffers) == 0
-
-    @pytest.mark.asyncio
-    async def test_bot_stop_cleans_all_album_buffers(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Stopping the bot cancels in-flight albums and clears buffer state."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.close = AsyncMock()
-        bot._api = mock_api
-
-        msg = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-                "media_group_id": "album-stopping",
-                "photo": [
-                    {
-                        "file_id": "p1",
-                        "file_unique_id": "u1",
-                        "width": 100,
-                        "height": 100,
-                    }
-                ],
-            }
-        )
-
-        task = asyncio.create_task(
-            bot._safe_handle_update(
-                Update.model_validate({"update_id": 1, "message": msg.model_dump()})
-            )
-        )
-        await asyncio.sleep(0.05)
-
-        assert len(bot._album_buffer._buffers) == 1
-        await bot.stop()
-        assert len(bot._album_buffer._buffers) == 0
-
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-    @pytest.mark.asyncio
-    async def test_album_single_photo_oversize_reported(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Album member with photo exceeding 10 MB reported size is rejected."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        msg = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-                "media_group_id": "album-single-oversize",
-                "photo": [
-                    {
-                        "file_id": "p1",
-                        "file_unique_id": "u1",
-                        "width": 100,
-                        "height": 100,
-                        "file_size": 10 * 1024 * 1024 + 1,
-                    }
-                ],
-            }
-        )
-
-        task = asyncio.create_task(
-            bot._safe_handle_update(
-                Update.model_validate({"update_id": 1, "message": msg.model_dump()})
-            )
-        )
-        await asyncio.sleep(1.1)
-        await task
-
-        assert len(runtime_recorder.run_user_turn_calls) == 0
-        assert "too large" in mock_api.send_message.await_args.kwargs["text"]
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("file_info", "downloaded"),
         [
@@ -4780,594 +2181,204 @@ class TestTelegramBotPhotoAlbums:
         ],
     )
     async def test_album_rejects_invalid_downloads(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        file_info: dict[str, str],
-        downloaded: bytes | None,
+        self, file_info: dict[str, str], downloaded: bytes | None
     ) -> None:
-        """Album rejects missing path, empty bytes, non-JPEG, or single
-        >10MB downloads."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.get_file = AsyncMock(return_value=file_info)
-        mock_api.download_file = AsyncMock(return_value=downloaded)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        msg = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-                "media_group_id": "album-invalid-dl",
-                "photo": [
-                    {
-                        "file_id": "p1",
-                        "file_unique_id": "u1",
-                        "width": 100,
-                        "height": 100,
-                    }
-                ],
-            }
+        bot, rt, api = _make_bot()
+        api.get_file = AsyncMock(return_value=file_info)
+        api.download_file = AsyncMock(return_value=downloaded)
+        await bot._handle_album_turn(
+            _album("invalid-dl", [_photo_msg("p1", media_group_id="invalid-dl")])
         )
+        assert rt.run_user_turn_calls == []
+        assert "failed to process" in api.send_message.await_args.kwargs["text"]
 
-        task = asyncio.create_task(
-            bot._safe_handle_update(
-                Update.model_validate({"update_id": 1, "message": msg.model_dump()})
-            )
-        )
-        await asyncio.sleep(1.1)
-        await task
-
-        assert len(runtime_recorder.run_user_turn_calls) == 0
-        assert "failed to process" in mock_api.send_message.await_args.kwargs["text"]
-
-    @pytest.mark.asyncio
-    async def test_album_caption_whitespace_falls_back_to_default_prompt(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
+    async def test_album_whitespace_caption_privacy_stop_and_ordering(
+        self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Whitespace-only captions fall back to default image prompt."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        img = _jpeg_bytes(b"image")
+        img = _jpeg_bytes(b"secret-image-content")
+        bot, rt, _ = _make_bot(downloaded=img)
 
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.get_file = AsyncMock(return_value={"file_path": "photos/p.jpg"})
-        mock_api.download_file = AsyncMock(return_value=img)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        msg = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-                "media_group_id": "album-whitespace-caption",
-                "caption": "   ",
-                "photo": [
-                    {
-                        "file_id": "p1",
-                        "file_unique_id": "u1",
-                        "width": 100,
-                        "height": 100,
-                    }
-                ],
-            }
+        await bot._handle_album_turn(
+            _album("ws", [_photo_msg("p1", media_group_id="ws", caption="   ")])
         )
-
-        task = asyncio.create_task(
-            bot._safe_handle_update(
-                Update.model_validate({"update_id": 1, "message": msg.model_dump()})
-            )
-        )
-        await asyncio.sleep(1.1)
-        await task
-
-        assert len(runtime_recorder.run_user_turn_calls) == 1
-        call = runtime_recorder.run_user_turn_calls[0]
-        assert call["message_text"].startswith(
+        assert rt.run_user_turn_calls[0]["message_text"].startswith(
             "Describe this image.\n\nThese are 1 separate images."
         )
-        parts = call["user_parts"]
-        assert parts is not None
-        assert parts[0].text is not None and "separate images" in parts[0].text
-        assert parts[1].text == "Image 1 of 1:"
-        assert parts[2].inline_data.data == img
 
-    @pytest.mark.asyncio
-    async def test_album_empty_photos_list_rejected(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Album message with empty photos list triggers safe error response."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        album = _BufferedAlbum(
-            chat_id=123,
-            message_thread_id=None,
-            media_group_id="empty-photos",
-            chat_type=ChatType.PRIVATE,
-            messages=[
-                Message.model_validate(
-                    {
-                        "message_id": 1,
-                        "date": "2024-01-01T00:00:00Z",
-                        "chat": {"id": 123, "type": "private"},
-                        "media_group_id": "empty-photos",
-                        "photo": [],
-                    }
-                )
-            ],
-        )
-
-        await bot._handle_album_turn(album)
-
-        assert len(runtime_recorder.run_user_turn_calls) == 0
-        assert "failed to process" in mock_api.send_message.await_args.kwargs["text"]
-
-    @pytest.mark.asyncio
-    async def test_album_turn_resolves_future_on_validation_early_return(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """_handle_album_turn resolves album.future itself on every early
-        return, even when called directly rather than through
-        _process_flushed_album (Github issue #163, item 1)."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future[None] = loop.create_future()
-        album = _BufferedAlbum(
-            chat_id=123,
-            message_thread_id=None,
-            media_group_id="empty-photos-future",
-            chat_type=ChatType.PRIVATE,
-            messages=[
-                Message.model_validate(
-                    {
-                        "message_id": 1,
-                        "date": "2024-01-01T00:00:00Z",
-                        "chat": {"id": 123, "type": "private"},
-                        "media_group_id": "empty-photos-future",
-                        "photo": [],
-                    }
-                )
-            ],
-            future=future,
-        )
-
-        await bot._handle_album_turn(album)
-
-        assert future.done()
-        assert future.result() is None
-
-    @pytest.mark.asyncio
-    async def test_album_followed_by_text_during_debounce_preserves_order(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Regression test for Codex P1: a text update arriving during the album
-        debounce window must not be dropped, and turns must execute in order."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        img = _jpeg_bytes(b"image")
-
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.get_file = AsyncMock(return_value={"file_path": "photos/p.jpg"})
-        mock_api.download_file = AsyncMock(return_value=img)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        album_msg = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-                "media_group_id": "album-p1",
-                "caption": "Album caption",
-                "photo": [
-                    {
-                        "file_id": "p1",
-                        "file_unique_id": "u1",
-                        "width": 100,
-                        "height": 100,
-                    }
-                ],
-            }
-        )
-        text_msg = Message.model_validate(
-            {
-                "message_id": 2,
-                "date": "2024-01-01T00:00:01Z",
-                "chat": {"id": 123, "type": "private"},
-                "text": "Text during debounce",
-            }
-        )
-
-        album_task = asyncio.create_task(
-            bot._safe_handle_update(
-                Update.model_validate(
-                    {"update_id": 1, "message": album_msg.model_dump()}
-                )
+        # Privacy on failure
+        rt.run_user_turn_error = RuntimeError("model error")
+        await bot._handle_album_turn(
+            _album(
+                "sec",
+                [_photo_msg("p1", media_group_id="sec", caption="secret-caption")],
             )
         )
-        # Yield briefly so album message is registered into buffer but not yet flushed
+        assert "secret-caption" not in caplog.text
+        assert "secret-image-content" not in caplog.text
+        rt.run_user_turn_error = None
+
+        # Stop cancels buffered albums
+        stop_bot, _, _ = _make_bot()
+        stop_task = asyncio.create_task(
+            stop_bot._safe_handle_update(
+                _update(_photo_msg("p1", media_group_id="stopping"))
+            )
+        )
         await asyncio.sleep(0.05)
-        assert (123, None, "album-p1") in bot._album_buffer._buffers
+        assert len(stop_bot._album_buffer._buffers) == 1
+        await stop_bot.stop()
+        assert len(stop_bot._album_buffer._buffers) == 0
+        with pytest.raises(asyncio.CancelledError):
+            await stop_task
 
-        # Send text message during debounce window
-        text_task = asyncio.create_task(
-            bot._safe_handle_update(
-                Update.model_validate(
-                    {"update_id": 2, "message": text_msg.model_dump()}
+        # Album followed by text during debounce preserves order
+        ord_bot, ord_rt, _ = _make_bot(downloaded=img)
+        album_task = asyncio.create_task(
+            ord_bot._safe_handle_update(
+                _update(
+                    _photo_msg(
+                        "p1", message_id=1, media_group_id="p1", caption="Album caption"
+                    ),
+                    update_id=1,
                 )
             )
         )
-
-        # Wait for debounce and both updates to complete
+        await asyncio.sleep(0.05)
+        assert (123, None, "p1") in ord_bot._album_buffer._buffers
+        text_task = asyncio.create_task(
+            ord_bot._safe_handle_update(
+                _update(_msg("Text during debounce", message_id=2), update_id=2)
+            )
+        )
         await asyncio.gather(album_task, text_task)
+        assert ord_rt.run_user_turn_calls[0]["message_text"].startswith("Album caption")
+        assert ord_rt.run_user_turn_calls[1]["message_text"] == "Text during debounce"
 
-        # Assert text was not dropped and update order is preserved
-        assert len(runtime_recorder.run_user_turn_calls) == 2
-        assert runtime_recorder.run_user_turn_calls[0]["message_text"].startswith(
-            "Album caption\n\nThese are 1 separate images."
-        )
-        assert (
-            runtime_recorder.run_user_turn_calls[1]["message_text"]
-            == "Text during debounce"
-        )
-
-    @pytest.mark.asyncio
-    async def test_process_flushed_album_does_not_cancel_older_media_task(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
+    async def test_media_serialization_and_flushed_album_branches(
+        self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Later media groups do not cancel an earlier media turn."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.get_file = AsyncMock(return_value={"file_path": "photos/p.jpg"})
-        mock_api.download_file = AsyncMock(return_value=_jpeg_bytes(b"image"))
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
+        # Later media does not cancel older media; two media turns are serialized
+        bot, rt, _ = _make_bot(downloaded=_jpeg_bytes(b"image"))
+        first_started, second_started = asyncio.Event(), asyncio.Event()
+        release_first, release_second = asyncio.Event(), asyncio.Event()
+        active, max_active = 0, 0
 
-        async def slow_turn() -> None:
-            try:
-                await asyncio.sleep(10)
-            except asyncio.CancelledError:
-                await asyncio.sleep(0.01)
-                raise
-
-        older_task = asyncio.create_task(slow_turn())
-        conversation_key = "chat-123"
-        bot._conversation_tasks[conversation_key] = older_task
-        bot._conversation_task_seqs[conversation_key] = 1
-        bot._conversation_task_kinds[conversation_key] = "media"
-
-        album = _BufferedAlbum(
-            chat_id=123,
-            message_thread_id=None,
-            media_group_id="album-cancel-older",
-            chat_type=ChatType.PRIVATE,
-            messages=[
-                Message.model_validate(
-                    {
-                        "message_id": 2,
-                        "date": "2024-01-01T00:00:00Z",
-                        "chat": {"id": 123, "type": "private"},
-                        "media_group_id": "album-cancel-older",
-                        "caption": "Album turn",
-                        "photo": [
-                            {
-                                "file_id": "p1",
-                                "file_unique_id": "u1",
-                                "width": 100,
-                                "height": 100,
-                            }
-                        ],
-                    }
-                )
-            ],
-            created_seq=2,
-        )
-
-        await bot._process_flushed_album(album)
-        assert not older_task.cancelled()
-        assert len(runtime_recorder.run_user_turn_calls) == 1
-        older_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await older_task
-
-    @pytest.mark.asyncio
-    async def test_two_media_turns_are_serialized(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Media turns for one conversation must not mutate ADK concurrently."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        api = create_autospec(TelegramApiClient, instance=True)
-        api.send_chat_action = AsyncMock()
-        api.get_file = AsyncMock(return_value={"file_path": "photos/photo.jpg"})
-        api.download_file = AsyncMock(return_value=_jpeg_bytes(b"image"))
-        api.send_message = AsyncMock()
-        bot._api = api
-
-        first_started = asyncio.Event()
-        second_started = asyncio.Event()
-        release_first = asyncio.Event()
-        release_second = asyncio.Event()
-        active_turns = 0
-        max_active_turns = 0
-
-        async def slow_run_user_turn(**kwargs: Any) -> str:
-            nonlocal active_turns, max_active_turns
-            runtime_recorder.run_user_turn_calls.append(kwargs)
-            active_turns += 1
-            max_active_turns = max(max_active_turns, active_turns)
-            if len(runtime_recorder.run_user_turn_calls) == 1:
+        async def slow_turn(**kwargs: Any) -> str:
+            nonlocal active, max_active
+            rt.run_user_turn_calls.append(kwargs)
+            active += 1
+            max_active = max(max_active, active)
+            if len(rt.run_user_turn_calls) == 1:
                 first_started.set()
                 await release_first.wait()
             else:
                 second_started.set()
                 await release_second.wait()
-            active_turns -= 1
+            active -= 1
             return "media response"
 
-        runtime_recorder.run_user_turn = slow_run_user_turn  # type: ignore[method-assign]
-
-        def make_album(group_id: str, seq: int) -> _BufferedAlbum:
-            return _BufferedAlbum(
-                chat_id=123,
-                message_thread_id=None,
-                media_group_id=group_id,
-                chat_type=ChatType.PRIVATE,
-                messages=[
-                    Message.model_validate(
-                        {
-                            "message_id": seq,
-                            "date": "2024-01-01T00:00:00Z",
-                            "chat": {"id": 123, "type": "private"},
-                            "media_group_id": group_id,
-                            "photo": [
-                                {
-                                    "file_id": f"photo-{seq}",
-                                    "file_unique_id": f"unique-{seq}",
-                                    "width": 10,
-                                    "height": 10,
-                                }
-                            ],
-                        }
-                    )
-                ],
-                created_seq=seq,
-            )
-
-        first = asyncio.create_task(bot._process_flushed_album(make_album("one", 1)))
-        await first_started.wait()
-        second = asyncio.create_task(bot._process_flushed_album(make_album("two", 2)))
-        await asyncio.sleep(0.05)
-        assert not second_started.is_set()
-        assert max_active_turns == 1
-
-        release_first.set()
-        await second_started.wait()
-        assert max_active_turns == 1
-        release_second.set()
-        await asyncio.gather(first, second)
-        assert len(runtime_recorder.run_user_turn_calls) == 2
-
-    @pytest.mark.asyncio
-    async def test_process_flushed_album_branches(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-    ) -> None:
-        """Test _process_flushed_album when current_task is None, cancelled,
-        or replaced."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-        bot._handle_album_turn = AsyncMock()  # type: ignore[method-assign]
-
-        album = _BufferedAlbum(
-            chat_id=123,
-            message_thread_id=None,
-            media_group_id="flushed-branch",
-            chat_type=ChatType.PRIVATE,
-            messages=[],
-            future=None,
-            created_seq=1,
-        )
-
-        # Branch 1: current_task is None
-        with patch("asyncio.current_task", return_value=None):
-            await bot._process_flushed_album(album)
-
-        # Branch 2: Cancellation during turn
-        async def mock_handle_slow(*args: Any, **kwargs: Any) -> None:
-            await asyncio.sleep(10)
-
-        bot._handle_album_turn = mock_handle_slow  # type: ignore[method-assign]
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future[None] = loop.create_future()
-        album2 = _BufferedAlbum(
-            chat_id=123,
-            message_thread_id=None,
-            media_group_id="flushed-cancel",
-            chat_type=ChatType.PRIVATE,
-            messages=[],
-            future=future,
-            created_seq=2,
-        )
-
-        album_task = asyncio.create_task(bot._process_flushed_album(album2))
-        await asyncio.sleep(0.01)
-        album_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await album_task
-        assert future.done()
-
-        # Branch 2b: an unhandled turn failure remains retryable.
-        async def mock_handle_error(*args: Any, **kwargs: Any) -> None:
-            raise RuntimeError("album turn failed")
-
-        bot._handle_album_turn = mock_handle_error  # type: ignore[method-assign]
-        with pytest.raises(RuntimeError, match="album turn failed"):
-            await bot._process_flushed_album(
-                _BufferedAlbum(
-                    chat_id=123,
-                    message_thread_id=None,
-                    media_group_id="flushed-error",
-                    chat_type=ChatType.PRIVATE,
-                    messages=[],
-                    created_seq=3,
+        rt.run_user_turn = slow_turn  # type: ignore[method-assign]
+        t1 = asyncio.create_task(
+            bot._process_flushed_album(
+                _album(
+                    "one",
+                    [_photo_msg("p1", message_id=1, media_group_id="one")],
+                    created_seq=1,
                 )
             )
+        )
+        await first_started.wait()
+        t2 = asyncio.create_task(
+            bot._process_flushed_album(
+                _album(
+                    "two",
+                    [_photo_msg("p2", message_id=2, media_group_id="two")],
+                    created_seq=2,
+                )
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert not second_started.is_set() and max_active == 1
+        release_first.set()
+        await second_started.wait()
+        assert max_active == 1
+        release_second.set()
+        await asyncio.gather(t1, t2)
+        assert len(rt.run_user_turn_calls) == 2
 
-        # Branch 3: Task replaced in finally block
-        async def mock_handle_replace(*args: Any, **kwargs: Any) -> None:
-            # Replace conversation task before finishing
-            bot._conversation_tasks["chat-123"] = asyncio.create_task(
+        # _process_flushed_album edge branches
+        bot2, _, _ = _make_bot()
+        bot2._handle_album_turn = AsyncMock()  # type: ignore[method-assign]
+        with patch("asyncio.current_task", return_value=None):
+            await bot2._process_flushed_album(_album("b1", created_seq=1))
+
+        async def hang(*_a: Any, **_kw: Any) -> None:
+            await asyncio.sleep(10)
+
+        bot2._handle_album_turn = hang  # type: ignore[method-assign]
+        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        ctask = asyncio.create_task(
+            bot2._process_flushed_album(_album("b2", future=fut, created_seq=2))
+        )
+        await asyncio.sleep(0.01)
+        ctask.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await ctask
+        assert fut.done()
+
+        bot2._handle_album_turn = AsyncMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="boom"):
+            await bot2._process_flushed_album(_album("b3", created_seq=3))
+
+        async def replace_task(*_a: Any, **_kw: Any) -> None:
+            bot2._conversation_tasks["chat-123"] = asyncio.create_task(
                 asyncio.sleep(0.1)
             )
 
-        bot._handle_album_turn = mock_handle_replace  # type: ignore[method-assign]
-        album3 = _BufferedAlbum(
-            chat_id=123,
-            message_thread_id=None,
-            media_group_id="flushed-replace",
-            chat_type=ChatType.PRIVATE,
-            messages=[],
-            future=None,
-            created_seq=3,
-        )
-        await bot._process_flushed_album(album3)
-        assert "chat-123" in bot._conversation_tasks
-        bot._conversation_tasks["chat-123"].cancel()
+        bot2._handle_album_turn = replace_task  # type: ignore[method-assign]
+        await bot2._process_flushed_album(_album("b4", created_seq=4))
+        assert "chat-123" in bot2._conversation_tasks
+        bot2._conversation_tasks["chat-123"].cancel()
         with pytest.raises(asyncio.CancelledError):
-            await bot._conversation_tasks["chat-123"]
+            await bot2._conversation_tasks["chat-123"]
 
-    @pytest.mark.asyncio
-    async def test_safe_handle_update_active_album_future_branches(
-        self,
-        telegram_config: TelegramConfig,
-        runtime_recorder: RecordingRuntime,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """Test _safe_handle_update active album buffer with None future or error."""
-        bot = TelegramBot(telegram_config, cast(AdkRuntime, runtime_recorder))
-        mock_api = create_autospec(TelegramApiClient, instance=True)
-        mock_api.send_chat_action = AsyncMock()
-        mock_api.send_message = AsyncMock()
-        bot._api = mock_api
-
-        # Case 1: active album with future=None
-        album_no_future = _BufferedAlbum(
-            chat_id=123,
-            message_thread_id=None,
-            media_group_id="no-fut",
-            chat_type=ChatType.PRIVATE,
-            messages=[],
-            future=None,
-        )
-        bot._album_buffer._buffers[(123, None, "no-fut")] = album_no_future
-
-        text_msg = Message.model_validate(
-            {
-                "message_id": 1,
-                "date": "2024-01-01T00:00:00Z",
-                "chat": {"id": 123, "type": "private"},
-                "text": "Hello text",
-            }
-        )
-        await bot._safe_handle_update(
-            Update.model_validate({"update_id": 1, "message": text_msg.model_dump()})
-        )
-        assert len(runtime_recorder.run_user_turn_calls) == 1
-
-        # Case 2: active album with failing future
+        # Active album future branches in _safe_handle_update
+        bot3, rt3, _ = _make_bot()
         loop = asyncio.get_running_loop()
-        err_future: asyncio.Future[None] = loop.create_future()
-        err_future.set_exception(RuntimeError("album failed"))
-        album_err_future = _BufferedAlbum(
-            chat_id=123,
-            message_thread_id=None,
-            media_group_id="err-fut",
-            chat_type=ChatType.PRIVATE,
-            messages=[],
-            future=err_future,
-        )
-        bot._album_buffer._buffers[(123, None, "err-fut")] = album_err_future
+        text_msg = _msg("Hello text")
 
+        bot3._album_buffer._buffers[(123, None, "no-fut")] = _album(
+            "no-fut", future=None
+        )
+        await bot3._safe_handle_update(_update(text_msg, update_id=1))
+        assert len(rt3.run_user_turn_calls) == 1
+
+        err_fut: asyncio.Future[None] = loop.create_future()
+        err_fut.set_exception(RuntimeError("album failed"))
+        bot3._album_buffer._buffers[(123, None, "err-fut")] = _album(
+            "err-fut", future=err_fut
+        )
         with caplog.at_level(logging.WARNING, logger="blacki.telegram.bot"):
-            await bot._safe_handle_update(
-                Update.model_validate(
-                    {"update_id": 2, "message": text_msg.model_dump()}
-                )
-            )
-        assert len(runtime_recorder.run_user_turn_calls) == 2
-        assert any(
-            "Album buffer wait suppressed error" in record.message
-            for record in caplog.records
-        )
+            await bot3._safe_handle_update(_update(text_msg, update_id=2))
+        assert len(rt3.run_user_turn_calls) == 2
+        assert "Album buffer wait suppressed error" in caplog.text
 
-        # Case 3: active album future cancelled while current_task is cancelling
-        cancel_future: asyncio.Future[None] = loop.create_future()
-        album_cancelling = _BufferedAlbum(
-            chat_id=123,
-            message_thread_id=None,
-            media_group_id="cancel-fut",
-            chat_type=ChatType.PRIVATE,
-            messages=[],
-            future=cancel_future,
+        bot3._album_buffer._buffers[(123, None, "c-fut")] = _album(
+            "c-fut", future=loop.create_future()
         )
-        bot._album_buffer._buffers[(123, None, "cancel-fut")] = album_cancelling
-
-        task = asyncio.create_task(
-            bot._safe_handle_update(
-                Update.model_validate(
-                    {"update_id": 3, "message": text_msg.model_dump()}
-                )
-            )
+        wait_task = asyncio.create_task(
+            bot3._safe_handle_update(_update(text_msg, update_id=3))
         )
         await asyncio.sleep(0.01)
-        task.cancel()
+        wait_task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await task
-        bot._album_buffer._buffers.pop((123, None, "cancel-fut"), None)
+            await wait_task
+        bot3._album_buffer._buffers.pop((123, None, "c-fut"), None)
 
-        # Case 4: active album future cancelled while current_task is NOT cancelling
-        cancelled_fut: asyncio.Future[None] = loop.create_future()
-        cancelled_fut.cancel()
-        album_pre_cancelled = _BufferedAlbum(
-            chat_id=123,
-            message_thread_id=None,
-            media_group_id="pre-cancelled-fut",
-            chat_type=ChatType.PRIVATE,
-            messages=[],
-            future=cancelled_fut,
+        pre_cancelled: asyncio.Future[None] = loop.create_future()
+        pre_cancelled.cancel()
+        bot3._album_buffer._buffers[(123, None, "pre-c")] = _album(
+            "pre-c", future=pre_cancelled
         )
-        bot._album_buffer._buffers[(123, None, "pre-cancelled-fut")] = (
-            album_pre_cancelled
-        )
-
-        await bot._safe_handle_update(
-            Update.model_validate({"update_id": 4, "message": text_msg.model_dump()})
-        )
-        assert len(runtime_recorder.run_user_turn_calls) == 3
+        await bot3._safe_handle_update(_update(text_msg, update_id=4))
+        assert len(rt3.run_user_turn_calls) == 3

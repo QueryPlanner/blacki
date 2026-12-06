@@ -123,7 +123,6 @@ class OpenAIResponsesLlm(BaseLlm):
         stream: bool = False,
     ) -> AsyncGenerator[LlmResponse, None]:
         """Generate one model turn through OpenAI's Responses API."""
-
         self._maybe_append_user_content(llm_request)
 
         model = normalize_model_id(llm_request.model or self.model)
@@ -134,20 +133,16 @@ class OpenAIResponsesLlm(BaseLlm):
             replay_reasoning=downgrade_key not in self._reasoning_downgraded,
         )
         timeout_seconds = (
-            request.timeout_seconds
-            if request.timeout_seconds is not None
-            else self._timeout_seconds
+            self._timeout_seconds
+            if request.timeout_seconds is None
+            else request.timeout_seconds
         )
         max_retries = (
-            request.max_retries
-            if request.max_retries is not None
-            else self._max_retries
+            self._max_retries if request.max_retries is None else request.max_retries
         )
         client = self._create_client(timeout_seconds, max_retries)
         try:
             if stream:
-                # aclosing ends the inner stream when the consumer stops early,
-                # before the client is closed below.
                 async with aclosing(
                     self._stream(
                         client,
@@ -333,13 +328,16 @@ def _provider_error(exc: openai.APIError) -> ProviderError:
     return ProviderError(code=exc.code)
 
 
+_STATUS_ERROR_TYPES: dict[int, type[ProviderError]] = {
+    401: ProviderAuthenticationError,
+    403: ProviderPermissionError,
+    429: ProviderRateLimitError,
+}
+
+
 def _status_error_type(status: int) -> type[ProviderError]:
-    if status == 401:
-        return ProviderAuthenticationError
-    if status == 403:
-        return ProviderPermissionError
-    if status == 429:
-        return ProviderRateLimitError
+    if status in _STATUS_ERROR_TYPES:
+        return _STATUS_ERROR_TYPES[status]
     if 400 <= status < 500:
         return ProviderRequestError
     if 500 <= status < 600:
@@ -348,36 +346,18 @@ def _status_error_type(status: int) -> type[ProviderError]:
 
 
 def _downgrade_key(llm_request: LlmRequest, model: str) -> str:
-    """Return the key that scopes a reasoning downgrade to one session (D7).
-
-    Blacki's override plugin labels each OpenAI request with its session. Without
-    that label, the normalized model id is the key, so all unlabelled requests to
-    the model share one downgrade.
-    """
-
-    labels = llm_request.config.labels or {}
-    session_key = labels.get(SESSION_LABEL_KEY)
-    if session_key:
-        return f"session:{session_key}"
-    return f"model:{model}"
+    """Return the key that scopes a reasoning downgrade to one session (D7)."""
+    session_key = (llm_request.config.labels or {}).get(SESSION_LABEL_KEY)
+    return f"session:{session_key}" if session_key else f"model:{model}"
 
 
 def _rejects_reasoning(exc: openai.BadRequestError, request: ResponsesRequest) -> bool:
-    """Return whether a 400 is OpenAI rejecting a replayed reasoning item.
-
-    The request must hold a reasoning item, and either the error code or the
-    ``param`` (for example ``input[3]``) must point at one. Without a reasoning
-    item, dropping reasoning would leave the request unchanged.
-    """
-
+    """Return whether a 400 is OpenAI rejecting a replayed reasoning item."""
     if not any(item.get("type") == _REASONING for item in request.input):
         return False
     if exc.code == _INVALID_ENCRYPTED_CONTENT:
         return True
-    param = exc.param
-    if not isinstance(param, str):
-        return False
-    match = _INPUT_INDEX_PARAM.match(param)
+    match = _INPUT_INDEX_PARAM.match(exc.param) if isinstance(exc.param, str) else None
     if match is None:
         return False
     index = int(match.group(1))

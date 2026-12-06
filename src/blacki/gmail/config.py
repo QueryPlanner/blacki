@@ -22,39 +22,35 @@ GMAIL_DEFAULT_REDIRECT_URI = "http://127.0.0.1:8080/integrations/gmail/callback"
 GMAIL_STATE_TTL_SECONDS = 600
 GMAIL_MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 TOKEN_EXPIRY_GRACE_SECONDS = 60.0
+_MAX_ATTACHMENT_ERR = "GMAIL_MAX_ATTACHMENT_BYTES must be a positive integer"
 _TELEGRAM_GMAIL_USER_PATTERN = re.compile(
     r"^telegram-chat-(?P<chat_id>[1-9][0-9]*)(?:-thread-[0-9]+)?$"
 )
 
 
-def resolve_gmail_redirect_uri(
-    environ: Mapping[str, str] | None = None,
-) -> str:
+def resolve_gmail_redirect_uri(environ: Mapping[str, str] | None = None) -> str:
     """Resolve the Gmail callback, deriving its host from Google Health when set."""
-    values = environ if environ is not None else os.environ
-    explicit = values.get("GMAIL_REDIRECT_URI", "").strip()
-    if explicit:
+    values = os.environ if environ is None else environ
+    if explicit := values.get("GMAIL_REDIRECT_URI", "").strip():
         _validate_redirect_uri(explicit)
         return explicit
-
     health_uri = values.get("GOOGLE_HEALTH_REDIRECT_URI", "").strip()
     health_path = "/integrations/google-health/callback"
     if health_uri and health_path in health_uri:
         derived = health_uri.replace(health_path, "/integrations/gmail/callback", 1)
         _validate_redirect_uri(derived)
         return derived
-
     return GMAIL_DEFAULT_REDIRECT_URI
 
 
 def canonical_gmail_user_id(user_id: object) -> str | None:
     """Return the topic-independent private Telegram identity, if valid."""
-    if not isinstance(user_id, str):
-        return None
-    match = _TELEGRAM_GMAIL_USER_PATTERN.fullmatch(user_id)
-    if match is None:
-        return None
-    return f"telegram-chat-{match.group('chat_id')}"
+    match = (
+        _TELEGRAM_GMAIL_USER_PATTERN.fullmatch(user_id)
+        if isinstance(user_id, str)
+        else None
+    )
+    return f"telegram-chat-{match.group('chat_id')}" if match else None
 
 
 def gmail_user_id_for_chat(chat_id: int) -> str:
@@ -62,6 +58,15 @@ def gmail_user_id_for_chat(chat_id: int) -> str:
     if not isinstance(chat_id, int) or isinstance(chat_id, bool) or chat_id <= 0:
         raise GmailConfigurationError("Gmail requires a private Telegram chat ID")
     return f"telegram-chat-{chat_id}"
+
+
+def is_sha256(value: object) -> bool:
+    """Return True when value is a 64-character lowercase hex SHA-256 digest."""
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(c in "0123456789abcdef" for c in value)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,9 +86,7 @@ class GmailConfig:
             or not isinstance(self.max_attachment_bytes, int)
             or self.max_attachment_bytes <= 0
         ):
-            raise GmailConfigurationError(
-                "GMAIL_MAX_ATTACHMENT_BYTES must be a positive integer"
-            )
+            raise GmailConfigurationError(_MAX_ATTACHMENT_ERR)
 
     @classmethod
     def from_environment(
@@ -91,36 +94,31 @@ class GmailConfig:
         environ: Mapping[str, str] | None = None,
     ) -> GmailConfig | None:
         """Build Gmail settings whenever shared Google values are present."""
-        values = environ if environ is not None else os.environ
-        client_id = values.get("GOOGLE_HEALTH_CLIENT_ID", "").strip()
-        client_secret = values.get("GOOGLE_HEALTH_CLIENT_SECRET", "").strip()
-        encryption_key = values.get("GOOGLE_HEALTH_TOKEN_ENCRYPTION_KEY", "").strip()
-        if not any((client_id, client_secret, encryption_key)):
-            return None
-
-        missing = [
-            name
-            for name, value in (
-                ("GOOGLE_HEALTH_CLIENT_ID", client_id),
-                ("GOOGLE_HEALTH_CLIENT_SECRET", client_secret),
-                ("GOOGLE_HEALTH_TOKEN_ENCRYPTION_KEY", encryption_key),
+        values = os.environ if environ is None else environ
+        required = {
+            name: values.get(name, "").strip()
+            for name in (
+                "GOOGLE_HEALTH_CLIENT_ID",
+                "GOOGLE_HEALTH_CLIENT_SECRET",
+                "GOOGLE_HEALTH_TOKEN_ENCRYPTION_KEY",
             )
-            if not value
-        ]
-        if missing:
+        }
+        if not any(required.values()):
+            return None
+        if missing := [name for name, val in required.items() if not val]:
             raise GmailConfigurationError(
                 "Gmail configuration is incomplete: " + ", ".join(missing)
             )
-
         redirect_uri = resolve_gmail_redirect_uri(values)
         max_attachment_bytes = _max_attachment_bytes(values)
+        encryption_key = required["GOOGLE_HEALTH_TOKEN_ENCRYPTION_KEY"]
         try:
             TokenCipher(encryption_key)
         except TokenEncryptionError as exc:
             raise GmailConfigurationError(str(exc)) from exc
         return cls(
-            client_id=client_id,
-            client_secret=client_secret,
+            client_id=required["GOOGLE_HEALTH_CLIENT_ID"],
+            client_secret=required["GOOGLE_HEALTH_CLIENT_SECRET"],
             redirect_uri=redirect_uri,
             token_encryption_key=encryption_key,
             max_attachment_bytes=max_attachment_bytes,
@@ -147,9 +145,9 @@ class GmailConfig:
 
 def _validate_redirect_uri(redirect_uri: str) -> None:
     parsed = urlsplit(redirect_uri)
-    if parsed.scheme == "https" and parsed.netloc:
-        return
-    if parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"}:
+    if (parsed.scheme == "https" and parsed.netloc) or (
+        parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"}
+    ):
         return
     raise GmailConfigurationError(
         "GMAIL_REDIRECT_URI must use HTTPS, except for localhost development"
@@ -161,13 +159,6 @@ def _max_attachment_bytes(values: Mapping[str, str]) -> int:
     if not raw_value:
         return GMAIL_MAX_ATTACHMENT_BYTES
     try:
-        value = int(raw_value)
+        return int(raw_value)
     except ValueError as exc:
-        raise GmailConfigurationError(
-            "GMAIL_MAX_ATTACHMENT_BYTES must be a positive integer"
-        ) from exc
-    if value <= 0:
-        raise GmailConfigurationError(
-            "GMAIL_MAX_ATTACHMENT_BYTES must be a positive integer"
-        )
-    return value
+        raise GmailConfigurationError(_MAX_ATTACHMENT_ERR) from exc

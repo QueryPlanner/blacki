@@ -1,10 +1,12 @@
 """Unit tests for reminder scheduler."""
 
 from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import blacki.reminders.scheduler as scheduler_module
 from blacki.reminders.scheduler import (
     ReminderScheduler,
     _is_stale_reminder,
@@ -13,486 +15,184 @@ from blacki.reminders.scheduler import (
 )
 from blacki.reminders.storage import Reminder
 
+NOON = datetime(2026, 4, 18, 12, 0, 0, tzinfo=UTC)
+
+
+def _rem(**overrides: Any) -> Reminder:
+    return Reminder(
+        **{
+            "id": 1,
+            "user_id": "telegram-chat-123456",
+            "message": "Test",
+            "trigger_time": "2026-04-18T12:00:00+00:00",
+            "created_at": "2026-04-18T10:00:00+00:00",
+            **overrides,
+        }
+    )
+
+
+@pytest.fixture
+def mock_storage() -> MagicMock:
+    storage = MagicMock()
+    storage.initialize = AsyncMock()
+    storage.get_due_reminders = AsyncMock(return_value=[])
+    storage.mark_sent = AsyncMock()
+    storage.reschedule_reminder = AsyncMock()
+    storage.add_reminder = AsyncMock(return_value=1)
+    storage.get_user_reminders = AsyncMock(return_value=[])
+    storage.delete_reminder = AsyncMock(return_value=True)
+    return storage
+
+
+@pytest.fixture
+def scheduler(mock_storage: MagicMock) -> ReminderScheduler:
+    with patch("blacki.reminders.scheduler.get_storage", return_value=mock_storage):
+        sched = ReminderScheduler()
+        sched.storage = mock_storage
+        return sched
+
 
 class TestReminderScheduler:
-    """Tests for ReminderScheduler."""
-
-    @pytest.fixture
-    def mock_storage(self) -> MagicMock:
-        """Create a mock ReminderStorage."""
-        storage = MagicMock()
-        storage.initialize = AsyncMock()
-        storage.get_due_reminders = AsyncMock(return_value=[])
-        storage.mark_sent = AsyncMock()
-        storage.reschedule_reminder = AsyncMock()
-        storage.add_reminder = AsyncMock(return_value=1)
-        storage.get_user_reminders = AsyncMock(return_value=[])
-        storage.delete_reminder = AsyncMock(return_value=True)
-        return storage
-
-    @pytest.fixture
-    def mock_callback(self) -> AsyncMock:
-        """Create a mock callback."""
-        return AsyncMock()
-
-    def _create_scheduler(self, mock_storage: MagicMock) -> ReminderScheduler:
-        """Create a scheduler with mocked storage."""
-        with patch("blacki.reminders.scheduler.get_storage", return_value=mock_storage):
-            scheduler = ReminderScheduler()
-            scheduler.storage = mock_storage
-            return scheduler
-
-    @pytest.mark.asyncio
-    async def test_start_initializes_storage(self, mock_storage: MagicMock) -> None:
-        """Should initialize storage on start."""
-        scheduler = self._create_scheduler(mock_storage)
-
+    async def test_start_stop_idempotent(
+        self, scheduler: ReminderScheduler, mock_storage: MagicMock
+    ) -> None:
+        await scheduler.stop()  # no-op when not running
         await scheduler.start()
-
+        await scheduler.start()  # idempotent
         mock_storage.initialize.assert_called_once()
         assert scheduler._running is True
-
         await scheduler.stop()
-
-    @pytest.mark.asyncio
-    async def test_stop_shuts_down_scheduler(self, mock_storage: MagicMock) -> None:
-        """Should shut down scheduler on stop."""
-        scheduler = self._create_scheduler(mock_storage)
-
-        await scheduler.start()
-        await scheduler.stop()
-
         assert scheduler._running is False
 
-    @pytest.mark.asyncio
-    async def test_schedule_reminder(self, mock_storage: MagicMock) -> None:
-        """Should schedule a new reminder."""
-        mock_storage.add_reminder = AsyncMock(return_value=42)
-
-        scheduler = self._create_scheduler(mock_storage)
-
-        trigger_time = datetime(2026, 4, 18, 12, 0, 0, tzinfo=UTC)
-        result = await scheduler.schedule_reminder(
-            user_id="user1",
-            message="Test reminder",
-            trigger_time=trigger_time,
-        )
-
-        assert result == 42
+    async def test_crud_delegates(
+        self, scheduler: ReminderScheduler, mock_storage: MagicMock
+    ) -> None:
+        mock_storage.add_reminder.return_value = 42
+        mock_storage.get_user_reminders.return_value = [_rem(user_id="user1")]
+        assert await scheduler.schedule_reminder("user1", "Test", NOON) == 42
         mock_storage.add_reminder.assert_called_once()
+        assert [r.message for r in await scheduler.get_user_reminders("user1")] == [
+            "Test"
+        ]
+        assert await scheduler.delete_reminder(42, "user1") is True
 
-    @pytest.mark.asyncio
-    async def test_get_user_reminders(self, mock_storage: MagicMock) -> None:
-        """Should get reminders for a user."""
-        mock_storage.get_user_reminders = AsyncMock(
-            return_value=[
-                Reminder(
-                    id=1,
-                    user_id="user1",
-                    message="Test",
-                    trigger_time="2026-04-18T12:00:00+00:00",
-                    created_at="2026-04-18T10:00:00+00:00",
-                )
-            ]
-        )
-
-        scheduler = self._create_scheduler(mock_storage)
-
-        result = await scheduler.get_user_reminders("user1")
-
-        assert len(result) == 1
-        assert result[0].message == "Test"
-
-    @pytest.mark.asyncio
-    async def test_delete_reminder(self, mock_storage: MagicMock) -> None:
-        """Should delete a reminder."""
-        mock_storage.delete_reminder = AsyncMock(return_value=True)
-
-        scheduler = self._create_scheduler(mock_storage)
-
-        result = await scheduler.delete_reminder(42, "user1")
-
-        assert result is True
-
-    @pytest.mark.asyncio
-    async def test_send_reminder(
-        self, mock_storage: MagicMock, mock_callback: MagicMock
-    ) -> None:
-        """Should send a reminder via Telegram."""
-        reminder = Reminder(
-            id=1,
-            user_id="telegram-chat-123456",
-            message="Test reminder",
-            trigger_time="2026-04-18T12:00:00+00:00",
-            created_at="2026-04-18T10:00:00+00:00",
-        )
-
-        scheduler = self._create_scheduler(mock_storage)
-        scheduler.set_callback(mock_callback)
-
-        await scheduler._send_reminder(reminder)
-
-        mock_callback.assert_called_once_with(reminder)
-
-    @pytest.mark.asyncio
-    async def test_send_reminder_marks_sent(
-        self, mock_storage: MagicMock, mock_callback: MagicMock
-    ) -> None:
-        """Should mark reminder as sent after delivery."""
-        reminder = Reminder(
-            id=1,
-            user_id="telegram-chat-123456",
-            message="Test",
-            trigger_time="2026-04-18T12:00:00+00:00",
-            created_at="2026-04-18T10:00:00+00:00",
-        )
-
-        scheduler = self._create_scheduler(mock_storage)
-        scheduler.set_callback(mock_callback)
-
-        await scheduler._send_reminder(reminder)
-
-        mock_storage.mark_sent.assert_called_once_with(1)
-
-    @pytest.mark.asyncio
-    async def test_send_recurring_reminder_reschedules(
-        self, mock_storage: MagicMock, mock_callback: MagicMock
-    ) -> None:
-        """Should reschedule recurring reminder after delivery."""
-        reminder = Reminder(
-            id=1,
-            user_id="telegram-chat-123456",
-            message="Test",
-            trigger_time="2026-04-18T12:00:00+00:00",
-            recurrence_rule="*/15 * * * *",
-            timezone_name="UTC",
-            created_at="2026-04-18T10:00:00+00:00",
-        )
-
-        scheduler = self._create_scheduler(mock_storage)
-        scheduler.set_callback(mock_callback)
-
-        await scheduler._send_reminder(reminder)
-
-        mock_storage.reschedule_reminder.assert_called_once()
-
-    def test_callback_raises_if_not_set(self, mock_storage: MagicMock) -> None:
-        """Should raise RuntimeError if callback not set."""
-        scheduler = self._create_scheduler(mock_storage)
-
+    def test_callback_raises_if_not_set(self, scheduler: ReminderScheduler) -> None:
         with pytest.raises(RuntimeError, match="Callback not set"):
             _ = scheduler.callback
 
-    @pytest.mark.asyncio
-    async def test_start_returns_early_if_already_running(
-        self, mock_storage: MagicMock
+    async def test_send_one_time_and_recurring_and_error(
+        self, scheduler: ReminderScheduler, mock_storage: MagicMock
     ) -> None:
-        """Should return early if scheduler already running."""
-        scheduler = self._create_scheduler(mock_storage)
+        cb = AsyncMock()
+        scheduler.set_callback(cb)
 
-        await scheduler.start()
-        await scheduler.start()
-
-        mock_storage.initialize.assert_called_once()
-
-        await scheduler.stop()
-
-    @pytest.mark.asyncio
-    async def test_stop_returns_early_if_not_running(
-        self, mock_storage: MagicMock
-    ) -> None:
-        """Should return early if scheduler not running."""
-        scheduler = self._create_scheduler(mock_storage)
-
-        await scheduler.stop()
-
-        mock_storage.mark_sent.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_send_reminder_skips_if_no_id(
-        self, mock_storage: MagicMock, mock_callback: MagicMock
-    ) -> None:
-        """Should skip reminder if it has no ID."""
-        reminder = Reminder(
-            user_id="telegram-chat-123456",
-            message="Test",
-            trigger_time="2026-04-18T12:00:00+00:00",
-            created_at="2026-04-18T10:00:00+00:00",
-        )
-
-        scheduler = self._create_scheduler(mock_storage)
-        scheduler.set_callback(mock_callback)
-
-        await scheduler._send_reminder(reminder)
-
-        mock_callback.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_send_reminder_handles_exception(
-        self, mock_storage: MagicMock, mock_callback: MagicMock
-    ) -> None:
-        """Should handle exception during send."""
-        reminder = Reminder(
-            id=1,
-            user_id="telegram-chat-123456",
-            message="Test",
-            trigger_time="2026-04-18T12:00:00+00:00",
-            created_at="2026-04-18T10:00:00+00:00",
-        )
-
-        mock_callback.side_effect = Exception("Callback error")
-
-        scheduler = self._create_scheduler(mock_storage)
-        scheduler.set_callback(mock_callback)
-
-        await scheduler._send_reminder(reminder)
-
+        one_time = _rem()
+        await scheduler._send_reminder(one_time)
+        cb.assert_called_once_with(one_time)
         mock_storage.mark_sent.assert_called_once_with(1)
 
-    @pytest.mark.asyncio
-    async def test_handle_stale_reminder_skips_if_no_id(
-        self, mock_storage: MagicMock
+        recurring = _rem(recurrence_rule="*/15 * * * *", timezone_name="UTC")
+        await scheduler._send_reminder(recurring)
+        mock_storage.reschedule_reminder.assert_called_once()
+
+        mock_storage.mark_sent.reset_mock()
+        cb.side_effect = Exception("Callback error")
+        await scheduler._send_reminder(one_time)
+        mock_storage.mark_sent.assert_called_once_with(1)
+
+    async def test_no_id_guards(
+        self, scheduler: ReminderScheduler, mock_storage: MagicMock
     ) -> None:
-        """Should skip stale reminder if it has no ID."""
-        reminder = Reminder(
-            user_id="telegram-chat-123456",
-            message="Test",
-            trigger_time="2026-04-18T12:00:00+00:00",
-            created_at="2026-04-18T10:00:00+00:00",
-        )
+        cb = AsyncMock()
+        scheduler.set_callback(cb)
+        no_id = _rem(id=None)
+        await scheduler._send_reminder(no_id)
+        cb.assert_not_called()
 
-        scheduler = self._create_scheduler(mock_storage)
-        current_time = datetime(2026, 4, 18, 12, 0, 0, tzinfo=UTC)
-
-        await scheduler._handle_stale_reminder(reminder, current_time)
-
+        await scheduler._handle_stale_reminder(no_id, NOON)
         mock_storage.mark_sent.assert_not_called()
 
-    @pytest.mark.asyncio
-    async def test_complete_reminder_raises_if_no_id(
-        self, mock_storage: MagicMock
-    ) -> None:
-        """Should raise ValueError if reminder has no ID."""
-        reminder = Reminder(
-            user_id="telegram-chat-123456",
-            message="Test",
-            trigger_time="2026-04-18T12:00:00+00:00",
-            created_at="2026-04-18T10:00:00+00:00",
-        )
-
-        scheduler = self._create_scheduler(mock_storage)
-
         with pytest.raises(ValueError, match="must have an ID"):
-            await scheduler._complete_reminder_delivery(reminder)
-
-    @pytest.mark.asyncio
-    async def test_reschedule_reminder_raises_if_no_id(
-        self, mock_storage: MagicMock
-    ) -> None:
-        """Should raise ValueError if reminder has no ID for reschedule."""
-        reminder = Reminder(
-            user_id="telegram-chat-123456",
-            message="Test",
-            trigger_time="2026-04-18T12:00:00+00:00",
-            recurrence_rule="*/15 * * * *",
-            timezone_name="UTC",
-            created_at="2026-04-18T10:00:00+00:00",
-        )
-
-        scheduler = self._create_scheduler(mock_storage)
-
+            await scheduler._complete_reminder_delivery(no_id)
         with pytest.raises(ValueError, match="must have an ID"):
-            await scheduler._reschedule_recurring_reminder(reminder)
+            await scheduler._reschedule_recurring_reminder(
+                _rem(id=None, recurrence_rule="*/15 * * * *", timezone_name="UTC")
+            )
 
-    @pytest.mark.asyncio
-    async def test_check_and_send_handles_exception(
-        self, mock_storage: MagicMock
+    async def test_check_and_send_handles_exception_and_empty(
+        self, scheduler: ReminderScheduler, mock_storage: MagicMock
     ) -> None:
-        """Should handle exception during check."""
+        await scheduler._check_and_send_reminders()
+        mock_storage.mark_sent.assert_not_called()
+
         mock_storage.get_due_reminders.side_effect = Exception("DB error")
-
-        scheduler = self._create_scheduler(mock_storage)
-
         await scheduler._check_and_send_reminders()
 
-    @pytest.mark.asyncio
-    async def test_check_and_send_handles_stale_reminders(
-        self, mock_storage: MagicMock, mock_callback: MagicMock
+    @pytest.mark.parametrize(
+        ("reminders", "expect_cb", "expect_sent"),
+        [
+            ([_rem(id=1, trigger_time="2026-04-18T10:00:00+00:00"), _rem(id=2)], 1, 2),
+            ([_rem(id=1, trigger_time="2026-04-18T10:00:00+00:00")], 0, 1),
+            ([_rem(id=1)], 1, 1),
+        ],
+    )
+    async def test_check_and_send_stale_and_fresh(
+        self,
+        scheduler: ReminderScheduler,
+        mock_storage: MagicMock,
+        reminders: list[Reminder],
+        expect_cb: int,
+        expect_sent: int,
     ) -> None:
-        """Should handle stale reminders."""
-        stale_reminder = Reminder(
-            id=1,
-            user_id="telegram-chat-123456",
-            message="Stale",
-            trigger_time="2026-04-18T10:00:00+00:00",
-            created_at="2026-04-18T09:00:00+00:00",
-        )
-        fresh_reminder = Reminder(
-            id=2,
-            user_id="telegram-chat-123456",
-            message="Fresh",
-            trigger_time="2026-04-18T12:00:00+00:00",
-            created_at="2026-04-18T11:00:00+00:00",
-        )
-
-        mock_storage.get_due_reminders = AsyncMock(
-            return_value=[stale_reminder, fresh_reminder]
-        )
-
-        scheduler = self._create_scheduler(mock_storage)
-        scheduler.set_callback(mock_callback)
-
-        with patch(
-            "blacki.reminders.scheduler.now_utc",
-            return_value=datetime(2026, 4, 18, 12, 0, 0, tzinfo=UTC),
-        ):
+        cb = AsyncMock()
+        scheduler.set_callback(cb)
+        mock_storage.get_due_reminders.return_value = reminders
+        with patch("blacki.reminders.scheduler.now_utc", return_value=NOON):
             await scheduler._check_and_send_reminders()
-
-        mock_callback.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_check_and_send_no_reminders(self, mock_storage: MagicMock) -> None:
-        """Should handle case when no reminders are due."""
-        mock_storage.get_due_reminders = AsyncMock(return_value=[])
-
-        scheduler = self._create_scheduler(mock_storage)
-
-        await scheduler._check_and_send_reminders()
-
-        mock_storage.mark_sent.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_check_and_send_only_stale_reminders(
-        self, mock_storage: MagicMock
-    ) -> None:
-        """Should handle case when only stale reminders are due."""
-        stale_reminder = Reminder(
-            id=1,
-            user_id="telegram-chat-123456",
-            message="Stale",
-            trigger_time="2026-04-18T10:00:00+00:00",
-            created_at="2026-04-18T09:00:00+00:00",
-        )
-
-        mock_storage.get_due_reminders = AsyncMock(return_value=[stale_reminder])
-
-        scheduler = self._create_scheduler(mock_storage)
-
-        with patch(
-            "blacki.reminders.scheduler.now_utc",
-            return_value=datetime(2026, 4, 18, 12, 0, 0, tzinfo=UTC),
-        ):
-            await scheduler._check_and_send_reminders()
-
-        mock_storage.mark_sent.assert_called_once_with(1)
-
-    @pytest.mark.asyncio
-    async def test_check_and_send_only_fresh_reminders(
-        self, mock_storage: MagicMock, mock_callback: MagicMock
-    ) -> None:
-        """Should handle case when only fresh reminders are due."""
-        fresh_reminder = Reminder(
-            id=1,
-            user_id="telegram-chat-123456",
-            message="Fresh",
-            trigger_time="2026-04-18T12:00:00+00:00",
-            created_at="2026-04-18T11:00:00+00:00",
-        )
-
-        mock_storage.get_due_reminders = AsyncMock(return_value=[fresh_reminder])
-
-        scheduler = self._create_scheduler(mock_storage)
-        scheduler.set_callback(mock_callback)
-
-        with patch(
-            "blacki.reminders.scheduler.now_utc",
-            return_value=datetime(2026, 4, 18, 12, 0, 0, tzinfo=UTC),
-        ):
-            await scheduler._check_and_send_reminders()
-
-        mock_callback.assert_called_once()
+        assert cb.call_count == expect_cb
+        assert mock_storage.mark_sent.call_count == expect_sent
 
 
-class TestParseStoredTriggerTime:
-    """Tests for _parse_stored_trigger_time function."""
-
-    def test_parses_iso_string_with_z_suffix(self) -> None:
-        """Should parse ISO string with Z suffix."""
-        result = _parse_stored_trigger_time("2026-04-18T12:00:00Z")
-
-        assert result.year == 2026
-        assert result.month == 4
-        assert result.day == 18
-        assert result.hour == 12
-        assert result.tzinfo == UTC
-
-    def test_parses_iso_string_with_offset(self) -> None:
-        """Should parse ISO string with offset."""
-        result = _parse_stored_trigger_time("2026-04-18T12:00:00+00:00")
-
-        assert result.hour == 12
-        assert result.tzinfo == UTC
-
-    def test_converts_to_utc(self) -> None:
-        """Should convert non-UTC times to UTC."""
-        result = _parse_stored_trigger_time("2026-04-18T18:00:00+05:30")
-
-        assert result.hour == 12
-        assert result.minute == 30
-
-    def test_handles_naive_datetime(self) -> None:
-        """Should treat naive datetime as UTC."""
-        result = _parse_stored_trigger_time("2026-04-18T12:00:00")
-
-        assert result.tzinfo == UTC
+@pytest.mark.parametrize(
+    ("raw", "hour", "minute"),
+    [
+        ("2026-04-18T12:00:00Z", 12, 0),
+        ("2026-04-18T12:00:00+00:00", 12, 0),
+        ("2026-04-18T18:00:00+05:30", 12, 30),
+        ("2026-04-18T12:00:00", 12, 0),
+    ],
+)
+def test_parse_stored_trigger_time(raw: str, hour: int, minute: int) -> None:
+    res = _parse_stored_trigger_time(raw)
+    assert (res.year, res.month, res.day, res.hour, res.minute, res.tzinfo) == (
+        2026,
+        4,
+        18,
+        hour,
+        minute,
+        UTC,
+    )
 
 
-class TestIsStaleReminder:
-    """Tests for _is_stale_reminder function."""
-
-    def test_returns_false_for_future_reminder(self) -> None:
-        """Should return False for future reminder."""
-        current_time = datetime(2026, 4, 18, 12, 0, 0, tzinfo=UTC)
-        trigger_time = "2026-04-18T12:00:30+00:00"
-
-        result = _is_stale_reminder(trigger_time, current_time)
-
-        assert result is False
-
-    def test_returns_false_for_recent_reminder(self) -> None:
-        """Should return False for reminder within grace period."""
-        current_time = datetime(2026, 4, 18, 12, 5, 0, tzinfo=UTC)
-        trigger_time = "2026-04-18T12:00:00+00:00"
-
-        result = _is_stale_reminder(trigger_time, current_time)
-
-        assert result is False
-
-    def test_returns_true_for_stale_reminder(self) -> None:
-        """Should return True for reminder older than grace period."""
-        current_time = datetime(2026, 4, 18, 12, 30, 0, tzinfo=UTC)
-        trigger_time = "2026-04-18T12:00:00+00:00"
-
-        result = _is_stale_reminder(trigger_time, current_time)
-
-        assert result is True
+@pytest.mark.parametrize(
+    ("trigger", "now_min", "expected"),
+    [
+        ("2026-04-18T12:00:30+00:00", 0, False),
+        ("2026-04-18T12:00:00+00:00", 5, False),
+        ("2026-04-18T12:00:00+00:00", 30, True),
+    ],
+)
+def test_is_stale_reminder(trigger: str, now_min: int, expected: bool) -> None:
+    assert (
+        _is_stale_reminder(trigger, datetime(2026, 4, 18, 12, now_min, tzinfo=UTC))
+        is expected
+    )
 
 
-class TestGetScheduler:
-    """Tests for get_scheduler function."""
-
-    def test_returns_singleton(self) -> None:
-        """Should return the same scheduler instance."""
-        import blacki.reminders.scheduler as scheduler_module
-
-        scheduler_module._scheduler = None
-
-        mock_storage = MagicMock()
-
-        with patch("blacki.reminders.scheduler.get_storage", return_value=mock_storage):
-            scheduler1 = get_scheduler()
-            scheduler2 = get_scheduler()
-
-            assert scheduler1 is scheduler2
-
+def test_get_scheduler_singleton() -> None:
+    scheduler_module._scheduler = None
+    try:
+        with patch("blacki.reminders.scheduler.get_storage", return_value=MagicMock()):
+            assert get_scheduler() is get_scheduler()
+    finally:
         scheduler_module._scheduler = None

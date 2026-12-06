@@ -48,6 +48,14 @@ async def _get_shared_brave_search_client() -> httpx.AsyncClient:
 
 
 BRAVE_SEARCH_API_URL = "https://api.search.brave.com/res/v1/web/search"
+_STATUS_ERRORS = {
+    401: "Invalid BRAVE_SEARCH_API_KEY. Check your API key.",
+    429: "Brave Search API rate limit exceeded. Try again later.",
+}
+
+
+def _error_result(query: str, error: str) -> dict[str, Any]:
+    return {"status": "error", "error": error, "query": query, "results": []}
 
 
 async def brave_search(
@@ -74,32 +82,20 @@ async def brave_search(
 
     api_key = os.environ.get("BRAVE_SEARCH_API_KEY", "").strip()
     if not api_key:
-        return {
-            "status": "error",
-            "error": (
-                "BRAVE_SEARCH_API_KEY is not set. Get a free API key at "
-                "https://brave.com/search/api/ and add it to your environment."
-            ),
-            "query": query,
-            "results": [],
-        }
-
+        return _error_result(
+            query,
+            "BRAVE_SEARCH_API_KEY is not set. Get a free API key at "
+            "https://brave.com/search/api/ and add it to your environment.",
+        )
     if not query.strip():
-        return {
-            "status": "error",
-            "error": "Search query must be a non-empty string.",
-            "query": query,
-            "results": [],
-        }
+        return _error_result(query, "Search query must be a non-empty string.")
 
     count = min(max(1, count), 20)
-
     headers = {
         "Accept": "application/json",
         "Accept-Encoding": "gzip",
         "X-Subscription-Token": api_key,
     }
-
     params: dict[str, str | int] = {
         "q": query.strip(),
         "count": count,
@@ -110,53 +106,24 @@ async def brave_search(
     try:
         client = await _get_shared_brave_search_client()
         response = await client.get(
-            BRAVE_SEARCH_API_URL,
-            headers=headers,
-            params=params,
+            BRAVE_SEARCH_API_URL, headers=headers, params=params
         )
-
-        if response.status_code == 401:
-            return {
-                "status": "error",
-                "error": "Invalid BRAVE_SEARCH_API_KEY. Check your API key.",
-                "query": query,
-                "results": [],
-            }
-
-        if response.status_code == 429:
-            return {
-                "status": "error",
-                "error": "Brave Search API rate limit exceeded. Try again later.",
-                "query": query,
-                "results": [],
-            }
-
+        if response.status_code in _STATUS_ERRORS:
+            return _error_result(query, _STATUS_ERRORS[response.status_code])
         response.raise_for_status()
-
-        data = response.json()
-        web_results = data.get("web", {}).get("results", [])
-
-        results: list[dict[str, str]] = []
-        for item in web_results[:count]:
-            results.append(
+        web_results = response.json().get("web", {}).get("results", [])
+        return {
+            "status": "success",
+            "query": query,
+            "results": [
                 {
                     "title": item.get("title", ""),
                     "url": item.get("url", ""),
                     "description": item.get("description", ""),
                 }
-            )
-
-        return {
-            "status": "success",
-            "query": query,
-            "results": results,
+                for item in web_results[:count]
+            ],
         }
-
     except (httpx.HTTPError, httpx.TimeoutException, httpx.RequestError):
         logger.exception("Brave Search API error")
-        return {
-            "status": "error",
-            "error": "Brave Search API request failed.",
-            "query": query,
-            "results": [],
-        }
+        return _error_result(query, "Brave Search API request failed.")

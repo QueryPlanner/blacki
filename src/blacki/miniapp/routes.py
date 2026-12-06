@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import mimetypes
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from importlib import resources
 from pathlib import PurePosixPath
 from typing import Any
@@ -38,17 +38,20 @@ _HEADERS: Mapping[str, str] = {
     "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
     "Cross-Origin-Resource-Policy": "same-origin",
 }
-_PROXY_HEADERS = (
-    "x-forwarded-for",
-    "x-forwarded-host",
-    "x-forwarded-proto",
-    "forwarded",
-    "x-real-ip",
-    "cf-connecting-ip",
-    "true-client-ip",
-    "tailscale-user-login",
-    "tailscale-user-name",
+_PROXY_HEADERS = frozenset(
+    [
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "forwarded",
+        "x-real-ip",
+        "cf-connecting-ip",
+        "true-client-ip",
+        "tailscale-user-login",
+        "tailscale-user-name",
+    ]
 )
+_Loader = Callable[[MiniAppUser, str], Awaitable[dict[str, Any]]]
 
 
 class SessionRequest(BaseModel):
@@ -84,7 +87,7 @@ def _asset(name: str) -> Response:
     except OSError:
         return _json({"error": "not found"}, 404)
     media = mimetypes.guess_type(name)[0] or "application/octet-stream"
-    if media.startswith("text/") or media in {"application/javascript"}:
+    if media.startswith("text/") or media == "application/javascript":
         media += "; charset=utf-8"
     return _secure(Response(body, media_type=media))
 
@@ -96,14 +99,13 @@ async def _authorized(user_id: int) -> bool:
 def _is_strict_loopback(request: Request) -> bool:
     """True only for a direct local request that no proxy or tunnel touched."""
     client = request.scope.get("client")
-    host_header = (request.headers.get("host") or "").rsplit(":", 1)[0].strip("[]")
-    if (
-        not client
-        or client[0] not in LOOPBACK_HOSTS
-        or host_header not in LOOPBACK_HOSTS
-    ):
-        return False
-    return not any(h in request.headers for h in _PROXY_HEADERS)
+    host = (request.headers.get("host") or "").rsplit(":", 1)[0].strip("[]")
+    return bool(
+        client
+        and client[0] in LOOPBACK_HOSTS
+        and host in LOOPBACK_HOSTS
+        and not any(h in request.headers for h in _PROXY_HEADERS)
+    )
 
 
 def create_miniapp_app(config: MiniAppConfig, bot_token: str | None) -> FastAPI:
@@ -113,13 +115,22 @@ def create_miniapp_app(config: MiniAppConfig, bot_token: str | None) -> FastAPI:
 
     async def current_user(authorization: str | None) -> MiniAppUser:
         token = (authorization or "").removeprefix("Bearer ").strip()
-        user_id = sessions.resolve(token)
-        if user_id is None:
+        if (user_id := sessions.resolve(token)) is None:
             raise HTTPException(401, "sign in again")
-        # Re-check access every request so a rotated access code revokes sessions.
         if not await _authorized(user_id):
             raise HTTPException(403, "no access")
         return MiniAppUser(user_id)
+
+    async def load_item(
+        auth: str | None, ident: str, loader: _Loader, missing_msg: str
+    ) -> Response:
+        user = await current_user(auth)
+        if len(ident) > 40:
+            raise HTTPException(404, missing_msg)
+        try:
+            return _json(await loader(user, ident))
+        except LookupError as exc:
+            raise HTTPException(404, missing_msg) from exc
 
     @app.exception_handler(HTTPException)
     async def _http_error(_: Request, exc: HTTPException) -> Response:
@@ -143,61 +154,52 @@ def create_miniapp_app(config: MiniAppConfig, bot_token: str | None) -> FastAPI:
         if body.dev:
             if not config.dev_shortcut_enabled or not _is_strict_loopback(request):
                 raise HTTPException(403, "the local test sign-in is off")
-            user_id = int(config.dev_telegram_user_id or 0)
-            # The dev identity gets no bypass: it must pass the same access check.
-            if not await _authorized(user_id):
-                raise HTTPException(403, "no access")
-            logger.warning("Mini App local test sign-in used for a configured user")
-            return _json({"token": sessions.issue(user_id), "dev": True})
-        if not bot_token:
-            raise HTTPException(503, "Telegram isn't configured")
-        try:
-            user_id = verify_init_data(
-                body.init_data,
-                bot_token,
-                max_age_seconds=config.init_data_max_age_seconds,
-            )
-        except InitDataError as exc:
-            raise HTTPException(401, str(exc)) from exc
+            user_id, denied = int(config.dev_telegram_user_id or 0), "no access"
+        else:
+            if not bot_token:
+                raise HTTPException(503, "Telegram isn't configured")
+            try:
+                user_id = verify_init_data(
+                    body.init_data,
+                    bot_token,
+                    max_age_seconds=config.init_data_max_age_seconds,
+                )
+            except InitDataError as exc:
+                raise HTTPException(401, str(exc)) from exc
+            denied = "this Telegram account doesn't have access to Blacki"
         if not await _authorized(user_id):
-            raise HTTPException(
-                403, "this Telegram account doesn't have access to Blacki"
-            )
-        return _json({"token": sessions.issue(user_id), "dev": False})
+            raise HTTPException(403, denied)
+        if body.dev:
+            logger.warning("Mini App local test sign-in used for a configured user")
+        return _json({"token": sessions.issue(user_id), "dev": body.dev})
 
     @app.get("/miniapp/api/nav")
     async def nav(authorization: str | None = Header(default=None)) -> Response:
-        user = await current_user(authorization)
-        service = get_miniapp_service()
+        user, svc = await current_user(authorization), get_miniapp_service()
         prefs = {
-            "theme": await service.store.get_pref(user.chat_user_id, "theme"),
-            "targets": await service.store.get_pref(user.chat_user_id, "targets") or {},
+            "theme": await svc.store.get_pref(user.chat_user_id, "theme"),
+            "targets": await svc.store.get_pref(user.chat_user_id, "targets") or {},
         }
-        return _json({"pages": await service.nav(user), "prefs": prefs})
+        return _json({"pages": await svc.nav(user), "prefs": prefs})
 
     @app.get("/miniapp/api/page/{page_id}")
     async def load_page(
         page_id: str, authorization: str | None = Header(default=None)
     ) -> Response:
-        user = await current_user(authorization)
-        if len(page_id) > 40:
-            raise HTTPException(404, "page not found")
-        try:
-            return _json(await get_miniapp_service().load(user, page_id))
-        except LookupError as exc:
-            raise HTTPException(404, "page not found") from exc
+        return await load_item(
+            authorization, page_id, get_miniapp_service().load, "page not found"
+        )
 
     @app.get("/miniapp/api/card/{card_id}")
     async def load_card(
         card_id: str, authorization: str | None = Header(default=None)
     ) -> Response:
-        user = await current_user(authorization)
-        if len(card_id) > 40:
-            raise HTTPException(404, "card not found")
-        try:
-            return _json(await get_miniapp_service().load_card(user, card_id))
-        except LookupError as exc:
-            raise HTTPException(404, "card not found or expired") from exc
+        return await load_item(
+            authorization,
+            card_id,
+            get_miniapp_service().load_card,
+            "card not found or expired",
+        )
 
     @app.post("/miniapp/api/action")
     async def action(
@@ -205,18 +207,14 @@ def create_miniapp_app(config: MiniAppConfig, bot_token: str | None) -> FastAPI:
     ) -> Response:
         user = await current_user(authorization)
         try:
-            result = await get_miniapp_service().run_action(user, body.model_dump())
+            return _json(
+                await get_miniapp_service().run_action(user, body.model_dump())
+            )  # noqa: E501
         except ActionError as exc:
             return _json({"status": "error", "message": str(exc)}, 400)
         except Exception:
             logger.exception("Mini App action %s failed", body.action)
-            return _json(
-                {
-                    "status": "error",
-                    "message": "that didn't work; reload the page to see what was saved",  # noqa: E501
-                },
-                500,
-            )
-        return _json(result)
+            msg = "that didn't work; reload the page to see what was saved"
+            return _json({"status": "error", "message": msg}, 500)
 
     return app

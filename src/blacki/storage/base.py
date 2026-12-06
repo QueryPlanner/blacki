@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from abc import ABC, abstractmethod
-from contextlib import nullcontext
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager, nullcontext, suppress
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -133,6 +134,47 @@ class SqlStorage(ABC):
         async with self._conn.execute(query, params) as cursor:
             rows = await cursor.fetchall()
             return [dict(r) for r in rows]
+
+    @asynccontextmanager
+    async def _transaction(self, begin_sql: str = "BEGIN") -> AsyncIterator[None]:
+        """Run a locked SQLite transaction, rolling back on any failure."""
+        async with self._lock:
+            await self._conn.execute(begin_sql)
+            try:
+                yield
+            except BaseException:
+                with suppress(Exception):
+                    await self._conn.execute("ROLLBACK")
+                raise
+            await self._conn.execute("COMMIT")
+
+    async def _execute_write(
+        self,
+        query: str,
+        params: tuple[Any, ...] = (),
+        *,
+        use_lock: bool = True,
+    ) -> int:
+        """Execute a write query and return affected rowcount."""
+        async with (
+            self._lock if use_lock else nullcontext(),
+            self._conn.execute(query, params) as cursor,
+        ):
+            return cursor.rowcount
+
+    async def _ensure_columns(
+        self,
+        table: str,
+        columns: Mapping[str, str],
+    ) -> None:
+        """Add missing columns to an existing SQLite table."""
+        async with self._conn.execute(f"PRAGMA table_info({table})") as cursor:
+            existing = {str(row[1]) for row in await cursor.fetchall()}
+        for name, definition in columns.items():
+            if name not in existing:
+                await self._conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {name} {definition}"
+                )
 
     @property
     def conn(self) -> aiosqlite.Connection:

@@ -11,11 +11,7 @@ from typing import Any
 
 from blacki.utils.timezone import now_utc
 
-from .client import (
-    GoogleHealthApiError,
-    GoogleHealthAuthError,
-    GoogleHealthClient,
-)
+from .client import GoogleHealthApiError, GoogleHealthAuthError, GoogleHealthClient
 from .config import (
     GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION,
     GOOGLE_HEALTH_SCOPES,
@@ -42,6 +38,18 @@ SYNC_DATA_TYPES = (
     "weight",
     "body-fat",
 )
+
+_STATUS_MESSAGES = {
+    "not_connected": (
+        "Google Health is not connected. Use /connect_health to authorize it."
+    ),
+    "reauthorization_required": (
+        "Google Health needs authorization again. Use /connect_health to reconnect."
+    ),
+    "rate_limited": (
+        "A health refresh was requested recently. Please try again later."
+    ),
+}
 
 
 class GoogleHealthOAuthError(ValueError):
@@ -101,11 +109,7 @@ class GoogleHealthService:
         return self.config.authorization_url(state)
 
     async def complete_authorization(
-        self,
-        *,
-        state: str,
-        code: str | None,
-        error: str | None,
+        self, *, state: str, code: str | None, error: str | None
     ) -> OAuthCompletion:
         """Validate state, exchange code, resolve identity, and store credentials."""
         if not state:
@@ -144,8 +148,9 @@ class GoogleHealthService:
 
     async def connection_status(self, telegram_user_id: str) -> dict[str, Any]:
         """Return a safe connection status without account IDs or token material."""
-        user_id = _canonical_user_id(telegram_user_id)
-        connection = await self.storage.get_connection(user_id)
+        connection = await self.storage.get_connection(
+            _canonical_user_id(telegram_user_id)
+        )
         if connection is None:
             return {"status": "not_connected"}
         result: dict[str, Any] = {
@@ -159,8 +164,9 @@ class GoogleHealthService:
     async def disconnect(self, telegram_user_id: str) -> bool:
         """Revoke the remote token best-effort, then delete local health data."""
         user_id = _canonical_user_id(telegram_user_id)
-        connection = await self.storage.get_connection(user_id)
-        refresh_token = self._decrypt_existing_token(connection)
+        refresh_token = self._decrypt_existing_token(
+            await self.storage.get_connection(user_id)
+        )
         if refresh_token is not None:
             try:
                 await self.client.revoke_token(refresh_token)
@@ -171,12 +177,6 @@ class GoogleHealthService:
     async def _sync_result(
         self, *, status: str, telegram_user_id: str, **fields: Any
     ) -> SyncResult:
-        """Build a ``SyncResult`` carrying durable meal-sync counts.
-
-        Every caller reports these counts regardless of provider outcome, so
-        Telegram can show pending/synced/failed meal exports even when the
-        health-data sync itself failed or the account needs reauthorization.
-        """
         counts = await self.storage.nutrition.counts(telegram_user_id)
         return SyncResult(
             status=status,
@@ -188,7 +188,6 @@ class GoogleHealthService:
     async def _require_reauthorization(
         self, user_id: str, error_code: str
     ) -> SyncResult:
-        """Pause a connection until the user authorizes Google Health again."""
         await self.storage.mark_reauthorization_required(user_id, error_code)
         return await self._sync_result(
             status="reauthorization_required", telegram_user_id=user_id
@@ -200,8 +199,7 @@ class GoogleHealthService:
         """Perform one rate-limited on-demand synchronization."""
         user_id = _canonical_user_id(telegram_user_id)
         allowed, next_allowed_at = await self.storage.claim_manual_refresh(
-            user_id,
-            cooldown_seconds=self.config.manual_refresh_cooldown_seconds,
+            user_id, cooldown_seconds=self.config.manual_refresh_cooldown_seconds
         )
         if not allowed:
             status = await self.connection_status(user_id)
@@ -328,10 +326,9 @@ class GoogleHealthService:
 
     async def sync_all(self) -> list[SyncResult]:
         """Synchronize every active connection for the background scheduler."""
-        connections = await self.storage.list_active_connections()
         return [
-            await self.sync_user(connection.telegram_user_id)
-            for connection in connections
+            await self.sync_user(c.telegram_user_id)
+            for c in await self.storage.list_active_connections()
         ]
 
     async def summary(self, telegram_user_id: str, *, days: int = 7) -> dict[str, Any]:
@@ -360,12 +357,12 @@ async def summarize_stored_health(
     connection = await storage.get_connection(user_id)
     if connection is None:
         return {"status": "not_connected"}
-    status: dict[str, Any] = {"status": connection.status}
-    if connection.last_synced_at is not None:
-        status["last_synced_at"] = connection.last_synced_at
-    if connection.last_sync_error:
-        status["last_sync_error"] = connection.last_sync_error
     if connection.status != "connected":
+        status: dict[str, Any] = {"status": connection.status}
+        if connection.last_synced_at is not None:
+            status["last_synced_at"] = connection.last_synced_at
+        if connection.last_sync_error:
+            status["last_sync_error"] = connection.last_sync_error
         return status
 
     start_date, end_date = _date_window(days)
@@ -384,14 +381,8 @@ async def summarize_stored_health(
 def format_health_summary(summary: dict[str, Any]) -> str:
     """Render a concise, non-diagnostic Telegram summary."""
     status = summary.get("status")
-    if status == "not_connected":
-        return "Google Health is not connected. Use /connect_health to authorize it."
-    if status == "reauthorization_required":
-        return (
-            "Google Health needs authorization again. Use /connect_health to reconnect."
-        )
-    if status == "rate_limited":
-        return "A health refresh was requested recently. Please try again later."
+    if status in _STATUS_MESSAGES:
+        return _STATUS_MESSAGES[status]
     if status != "success":
         return (
             "I couldn't read your Google Health data right now. Please try again later."
@@ -431,10 +422,9 @@ def format_health_summary(summary: dict[str, Any]) -> str:
 
     lines = ["📊 Google Health summary"]
     for day in days:
-        if not isinstance(day, dict):
-            continue
-        date_value = day.get("date")
-        if not isinstance(date_value, str):
+        if not isinstance(day, dict) or not isinstance(
+            date_value := day.get("date"), str
+        ):
             continue
         fields = [date_value]
         if isinstance(day.get("steps"), int):
@@ -447,20 +437,16 @@ def format_health_summary(summary: dict[str, Any]) -> str:
             fields.append(f"{day['active_zone_minutes']} zone min")
         if isinstance(day.get("resting_heart_rate_bpm"), int):
             fields.append(f"resting HR {day['resting_heart_rate_bpm']} bpm")
-        sleep_minutes = _sleep_minutes_in_day(day)
-        if sleep_minutes is not None:
+        if (sleep_minutes := _sleep_minutes_in_day(day)) is not None:
             fields.append(f"sleep {_format_minutes(sleep_minutes)}")
-        workouts = day.get("workouts")
-        if isinstance(workouts, list) and workouts:
+        if isinstance(workouts := day.get("workouts"), list) and workouts:
             fields.append(f"{len(workouts)} workout(s)")
         lines.append("• " + " · ".join(fields))
 
-    trends = summary.get("trends")
-    if isinstance(trends, dict):
-        trend_text = _format_trends(trends)
-        if trend_text:
-            lines.append("")
-            lines.append("7-day data averages: " + trend_text)
+    if isinstance(trends := summary.get("trends"), dict) and (
+        trend_text := _format_trends(trends)
+    ):
+        lines.extend(["", "7-day data averages: " + trend_text])
     lines.extend(
         [
             "",
@@ -541,19 +527,15 @@ def _format_minutes(minutes: int) -> str:
 
 
 def _format_trends(trends: dict[str, Any]) -> str:
-    parts: list[str] = []
-    labels = (
-        ("steps", "steps"),
-        ("active_minutes", "active min"),
-        ("sleep_minutes", "sleep min"),
-        ("resting_heart_rate_bpm", "resting HR"),
-    )
-    for key, label in labels:
-        item = trends.get(key)
-        if not isinstance(item, dict) or not isinstance(
-            item.get("average"), (int, float)
-        ):
-            continue
-        suffix = " bpm" if key == "resting_heart_rate_bpm" else ""
-        parts.append(f"{label} {item['average']}{suffix}")
+    parts = [
+        f"{label} {item['average']}{' bpm' if key == 'resting_heart_rate_bpm' else ''}"
+        for key, label in (
+            ("steps", "steps"),
+            ("active_minutes", "active min"),
+            ("sleep_minutes", "sleep min"),
+            ("resting_heart_rate_bpm", "resting HR"),
+        )
+        if isinstance(item := trends.get(key), dict)
+        and isinstance(item.get("average"), (int, float))
+    ]
     return ", ".join(parts)

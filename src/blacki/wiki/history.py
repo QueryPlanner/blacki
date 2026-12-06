@@ -7,7 +7,8 @@ import hashlib
 import json
 import re
 import sqlite3
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,13 @@ _MAX_MATCHES = 8
 _SESSION_PAGE_SIZE = 20
 _TRANSCRIPT_PAGE_CHARS = 8_000
 _TRANSCRIPT_PAGE_MESSAGES = 30
+
+
+@contextmanager
+def _connect_ro(path: Path) -> Iterator[sqlite3.Connection]:
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        yield db
 
 
 @dataclass(frozen=True)
@@ -53,8 +61,7 @@ def search_history(
     """
     prefix = f"telegram-chat-{owner}"
     locator = re.compile(re.escape(prefix) + r"(?:-thread-[0-9]+)?")
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        db.row_factory = sqlite3.Row
+    with _connect_ro(path) as db:
         fields = _event_fields(db)
         # Only interpolate the two schema-dependent, constant column lists.
         rows = db.execute(
@@ -204,8 +211,7 @@ def list_history(
 ) -> dict[str, Any]:
     """List private Telegram sessions, including older versions after a reset."""
     prefix = f"telegram-chat-{owner}"
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        db.row_factory = sqlite3.Row
+    with _connect_ro(path) as db:
         rows = db.execute(
             """
             SELECT s.id, s.user_id, s.state,
@@ -261,8 +267,7 @@ def read_history(
     locator = _session_locator(session_id, owner)
     if locator is None:
         return {"status": "not_found"}
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        db.row_factory = sqlite3.Row
+    with _connect_ro(path) as db:
         session = db.execute(
             "SELECT state FROM sessions WHERE app_name='blacki' AND user_id=? AND id=?",
             (locator[1], session_id),

@@ -46,7 +46,6 @@ async def storage(conn, lock):
 class TestSqlStorageExecute:
     """Tests for _execute method."""
 
-    @pytest.mark.asyncio
     async def test_execute_with_lock(self, storage) -> None:
         """Should execute query with lock by default."""
         rid = await storage._execute(
@@ -59,7 +58,6 @@ class TestSqlStorageExecute:
         assert row is not None
         assert row["value"] == "test_value"
 
-    @pytest.mark.asyncio
     async def test_execute_without_lock(self, storage) -> None:
         """Should execute query without lock when use_lock=False."""
         rid = await storage._execute(
@@ -74,7 +72,6 @@ class TestSqlStorageExecute:
         assert row is not None
         assert row["value"] == "test_value"
 
-    @pytest.mark.asyncio
     async def test_execute_raises_runtime_error_when_lastrowid_none(
         self, conn, lock
     ) -> None:
@@ -97,7 +94,6 @@ class TestSqlStorageExecute:
                 "INSERT INTO test_table (value) VALUES (?)", ("test",)
             )
 
-    @pytest.mark.asyncio
     async def test_execute_without_lock_raises_runtime_error_when_lastrowid_none(
         self, conn, lock
     ) -> None:
@@ -124,11 +120,50 @@ class TestSqlStorageExecute:
 
 
 class TestSqlStorageConn:
-    """Tests for conn property."""
+    """Tests for conn property and shared SQLite helpers."""
 
-    @pytest.mark.asyncio
     async def test_conn_returns_underlying_connection(self, storage, conn) -> None:
         """Should return the underlying connection."""
-        result = storage.conn
+        assert storage.is_initialized
+        await storage.initialize()
+        assert storage.conn is conn
 
-        assert result is conn
+    async def test_transaction_commits_and_rolls_back(self, storage) -> None:
+        async with storage._transaction():
+            await storage._execute(
+                "INSERT INTO test_table (value) VALUES (?)", ("ok",), use_lock=False
+            )
+        with pytest.raises(RuntimeError, match="boom"):
+            async with storage._transaction():
+                await storage._execute(
+                    "INSERT INTO test_table (value) VALUES (?)",
+                    ("bad",),
+                    use_lock=False,
+                )
+                raise RuntimeError("boom")
+        rows = await storage._fetch_all("SELECT value FROM test_table")
+        assert rows == [{"value": "ok"}]
+
+    async def test_execute_write_and_ensure_columns(self, storage) -> None:
+        rid = await storage._execute(
+            "INSERT INTO test_table (value) VALUES (?)", ("v1",)
+        )
+        assert (
+            await storage._execute_write(
+                "UPDATE test_table SET value = ? WHERE id = ?", ("v2", rid)
+            )
+            == 1
+        )
+        assert (
+            await storage._execute_write(
+                "DELETE FROM test_table WHERE id = ?", (rid,), use_lock=False
+            )
+            == 1
+        )
+        await storage._ensure_columns(
+            "test_table", {"value": "TEXT", "extra": "TEXT DEFAULT ''"}
+        )
+        await storage._ensure_columns("test_table", {"extra": "TEXT DEFAULT ''"})
+        async with storage.conn.execute("PRAGMA table_info(test_table)") as cursor:
+            cols = {row[1] for row in await cursor.fetchall()}
+        assert "extra" in cols

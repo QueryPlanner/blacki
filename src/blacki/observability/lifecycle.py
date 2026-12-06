@@ -12,13 +12,16 @@ from google.adk.tools import ToolContext
 from google.adk.tools.base_tool import BaseTool
 from google.genai import types
 
-from .costs import (
-    _attach_cost_metadata,
-    _begin_cost_capture,
-)
+from .costs import _attach_cost_metadata, _begin_cost_capture
 
 # Part fields that carry provider reasoning state rather than readable text.
 _REDACTED_PART_FIELDS = ("part_metadata", "thought_signature")
+_COST_LOG_KEYS = (
+    "cost_usd",
+    "upstream_cost_usd",
+    "estimated_cost_usd",
+    "cost_kind",
+)
 
 
 def begin_cost_capture(
@@ -29,9 +32,7 @@ def begin_cost_capture(
 ) -> None:
     """Start the cost capture associated with one ADK model callback."""
     _begin_cost_capture(
-        user_id=user_id,
-        session_id=session_id,
-        invocation_id=invocation_id,
+        user_id=user_id, session_id=session_id, invocation_id=invocation_id
     )
 
 
@@ -41,12 +42,7 @@ def attach_cost_metadata(response: LlmResponse) -> dict[str, Any] | None:
 
 
 def _content_for_log(content: types.Content) -> dict[str, Any]:
-    """Dump ``content`` for a debug log without encrypted reasoning.
-
-    ``part_metadata`` holds raw OpenAI output items, which include
-    ``encrypted_content``, and ``thought_signature`` is provider state. Neither
-    is written to logs (design D11). Readable text is kept.
-    """
+    """Dump ``content`` for a debug log without encrypted reasoning."""
     data: dict[str, Any] = content.model_dump(exclude_none=True, mode="json")
     for part in data.get("parts", []):
         for field in _REDACTED_PART_FIELDS:
@@ -55,78 +51,54 @@ def _content_for_log(content: types.Content) -> dict[str, Any]:
 
 
 class LoggingCallbacks:
-    """Provides comprehensive logging callbacks for ADK agent lifecycle events.
-
-    This class groups all agent lifecycle callback methods together and supports
-    logger injection following the strategy pattern. All callbacks are
-    non-intrusive and return None.
-
-    Attributes:
-        logger: Logger instance for recording agent lifecycle events.
-    """
+    """Provides non-intrusive logging callbacks for ADK agent lifecycle events."""
 
     def __init__(self, logger: logging.Logger | None = None) -> None:
-        """Initialize logging callbacks with optional logger.
+        self.logger = (
+            logger if logger is not None else logging.getLogger("blacki.callbacks")
+        )
 
-        Args:
-            logger: Optional logger instance. If not provided, creates one
-                   using Blacki's established lifecycle logger name.
-        """
-        if logger is None:
-            logger = logging.getLogger("blacki.callbacks")
-        self.logger = logger
+    def _log_context(self, context: CallbackContext | ToolContext) -> None:
+        self.logger.debug(f"State keys: {context.state.to_dict().keys()}")
+        if user_content := context.user_content:
+            self.logger.debug(f"User Content: {_content_for_log(user_content)}")
+
+    def _log_agent_event(self, label: str, callback_context: CallbackContext) -> None:
+        self.logger.info(
+            f"*** {label} agent '{callback_context.agent_name}' "
+            f"with invocation_id '{callback_context.invocation_id}' ***"
+        )
+        self._log_context(callback_context)
+
+    def _log_tool_event(
+        self,
+        phase: str,
+        tool: BaseTool,
+        args: dict[str, Any],
+        tool_context: ToolContext,
+    ) -> None:
+        self.logger.info(
+            f"*** {phase} invoking tool '{tool.name}' in agent "
+            f"'{tool_context.agent_name}' with invocation_id "
+            f"'{tool_context.invocation_id}' ***"
+        )
+        self._log_context(tool_context)
+        actions_data = tool_context.actions.model_dump(exclude_none=True, mode="json")
+        self.logger.debug(f"EventActions: {actions_data}")
+        self.logger.debug(f"args: {args}")
 
     def before_agent(self, callback_context: CallbackContext) -> None:
-        """Callback executed before agent processing begins.
-
-        Args:
-            callback_context (CallbackContext): Context containing agent name,
-                invocation ID, state, and user content.
-        """
-        self.logger.info(
-            f"*** Starting agent '{callback_context.agent_name}' "
-            f"with invocation_id '{callback_context.invocation_id}' ***"
-        )
-        self.logger.debug(f"State keys: {callback_context.state.to_dict().keys()}")
-
-        if user_content := callback_context.user_content:
-            content_data = _content_for_log(user_content)
-            self.logger.debug(f"User Content: {content_data}")
-
-        return None
+        """Callback executed before agent processing begins."""
+        self._log_agent_event("Starting", callback_context)
 
     def after_agent(self, callback_context: CallbackContext) -> None:
-        """Callback executed after agent processing completes.
-
-        Args:
-            callback_context (CallbackContext): Context containing agent name,
-                invocation ID, state, and user content.
-        """
-        self.logger.info(
-            f"*** Leaving agent '{callback_context.agent_name}' "
-            f"with invocation_id '{callback_context.invocation_id}' ***"
-        )
-        self.logger.debug(f"State keys: {callback_context.state.to_dict().keys()}")
-
-        if user_content := callback_context.user_content:
-            content_data = _content_for_log(user_content)
-            self.logger.debug(f"User Content: {content_data}")
-
-        return None
+        """Callback executed after agent processing completes."""
+        self._log_agent_event("Leaving", callback_context)
 
     def before_model(
-        self,
-        callback_context: CallbackContext,
-        llm_request: LlmRequest,
+        self, callback_context: CallbackContext, llm_request: LlmRequest
     ) -> None:
-        """Callback executed before LLM model invocation.
-
-        Args:
-            callback_context (CallbackContext): Context containing agent name,
-                invocation ID, state, and user content.
-            llm_request (LlmRequest): The request being sent to the LLM model
-                containing message contents.
-        """
+        """Callback executed before LLM model invocation."""
         self.logger.info(
             f"*** Before LLM call for agent '{callback_context.agent_name}' "
             f"with invocation_id '{callback_context.invocation_id}' ***"
@@ -137,91 +109,37 @@ class LoggingCallbacks:
             session_id=getattr(session, "id", None),
             invocation_id=getattr(callback_context, "invocation_id", None),
         )
-        self.logger.debug(f"State keys: {callback_context.state.to_dict().keys()}")
-
-        if user_content := callback_context.user_content:
-            content_data = _content_for_log(user_content)
-            self.logger.debug(f"User Content: {content_data}")
-
+        self._log_context(callback_context)
         self.logger.debug(f"LLM request contains {len(llm_request.contents)} messages:")
         for i, content in enumerate(llm_request.contents, start=1):
             self.logger.debug(f"Content {i}: {_content_for_log(content)}")
 
-        return None
-
     def after_model(
-        self,
-        callback_context: CallbackContext,
-        llm_response: LlmResponse,
+        self, callback_context: CallbackContext, llm_response: LlmResponse
     ) -> None:
-        """Callback executed after LLM model responds.
-
-        Args:
-            callback_context (CallbackContext): Context containing agent name,
-                invocation ID, state, and user content.
-            llm_response (LlmResponse): The response received from the LLM model.
-        """
+        """Callback executed after LLM model responds."""
         self.logger.info(
             f"*** After LLM call for agent '{callback_context.agent_name}' "
             f"with invocation_id '{callback_context.invocation_id}' ***"
         )
-        self.logger.debug(f"State keys: {callback_context.state.to_dict().keys()}")
-
-        if user_content := callback_context.user_content:
-            content_data = _content_for_log(user_content)
-            self.logger.debug(f"User Content: {content_data}")
-
+        self._log_context(callback_context)
         if llm_content := llm_response.content:
-            response_data = _content_for_log(llm_content)
-            self.logger.debug(f"LLM response: {response_data}")
-
-        cost_observation = attach_cost_metadata(llm_response)
-        if cost_observation:
+            self.logger.debug(f"LLM response: {_content_for_log(llm_content)}")
+        if cost_observation := attach_cost_metadata(llm_response):
             self.logger.debug(
                 "LLM cost captured: %s",
                 {
-                    key: cost_observation[key]
-                    for key in (
-                        "cost_usd",
-                        "upstream_cost_usd",
-                        "estimated_cost_usd",
-                        "cost_kind",
-                    )
-                    if key in cost_observation
+                    k: cost_observation[k]
+                    for k in _COST_LOG_KEYS
+                    if k in cost_observation
                 },
             )
 
-        return None
-
     def before_tool(
-        self,
-        tool: BaseTool,
-        args: dict[str, Any],
-        tool_context: ToolContext,
+        self, tool: BaseTool, args: dict[str, Any], tool_context: ToolContext
     ) -> None:
-        """Callback executed before tool invocation.
-
-        Args:
-            tool (BaseTool): The tool being invoked.
-            args (dict[str, Any]): Arguments being passed to the tool.
-            tool_context (ToolContext): Context containing agent name, invocation ID,
-                state, user content, and event actions.
-        """
-        self.logger.info(
-            f"*** Before invoking tool '{tool.name}' in agent "
-            f"'{tool_context.agent_name}' with invocation_id "
-            f"'{tool_context.invocation_id}' ***"
-        )
-        self.logger.debug(f"State keys: {tool_context.state.to_dict().keys()}")
-
-        if content := tool_context.user_content:
-            self.logger.debug(f"User Content: {_content_for_log(content)}")
-
-        actions_data = tool_context.actions.model_dump(exclude_none=True, mode="json")
-        self.logger.debug(f"EventActions: {actions_data}")
-        self.logger.debug(f"args: {args}")
-
-        return None
+        """Callback executed before tool invocation."""
+        self._log_tool_event("Before", tool, args, tool_context)
 
     def after_tool(
         self,
@@ -230,28 +148,6 @@ class LoggingCallbacks:
         tool_context: ToolContext,
         tool_response: dict[str, Any],
     ) -> None:
-        """Callback executed after tool invocation completes.
-
-        Args:
-            tool (BaseTool): The tool that was invoked.
-            args (dict[str, Any]): Arguments that were passed to the tool.
-            tool_context (ToolContext): Context containing agent name, invocation ID,
-                state, user content, and event actions.
-            tool_response (dict[str, Any]): The response returned by the tool.
-        """
-        self.logger.info(
-            f"*** After invoking tool '{tool.name}' in agent "
-            f"'{tool_context.agent_name}' with invocation_id "
-            f"'{tool_context.invocation_id}' ***"
-        )
-        self.logger.debug(f"State keys: {tool_context.state.to_dict().keys()}")
-
-        if content := tool_context.user_content:
-            self.logger.debug(f"User Content: {_content_for_log(content)}")
-
-        actions_data = tool_context.actions.model_dump(exclude_none=True, mode="json")
-        self.logger.debug(f"EventActions: {actions_data}")
-        self.logger.debug(f"args: {args}")
+        """Callback executed after tool invocation completes."""
+        self._log_tool_event("After", tool, args, tool_context)
         self.logger.debug(f"Tool response: {tool_response}")
-
-        return None

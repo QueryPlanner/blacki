@@ -482,20 +482,14 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             await close_container()
             _container = None
 
+        from .browser_takeover import reset_browser_takeover_service
+        from .telegram.progress_callbacks import close_shared_notify_client
         from .tools.brave_search import close_shared_brave_search_client
-
-        await close_shared_brave_search_client()
-
         from .tools.search import close_shared_exa_search_client
 
+        await close_shared_brave_search_client()
         await close_shared_exa_search_client()
-
-        from .telegram.progress_callbacks import close_shared_notify_client
-
         await close_shared_notify_client()
-
-        from .browser_takeover import reset_browser_takeover_service
-
         await reset_browser_takeover_service()
         _shutdown_tracer_provider()
 
@@ -514,10 +508,11 @@ app.include_router(create_dashboard_router(env))
 app.include_router(create_browser_takeover_router())
 
 
-@app.get(
-    "/integrations/google-health/callback",
-    response_class=HTMLResponse,
-)
+def _oauth_html(title: str, *, status_code: int = 200, body: str = "") -> HTMLResponse:
+    return HTMLResponse(f"<h1>{title}</h1>{body}", status_code=status_code)
+
+
+@app.get("/integrations/google-health/callback", response_class=HTMLResponse)
 async def google_health_callback(
     state: str | None = None,
     code: str | None = None,
@@ -525,25 +520,18 @@ async def google_health_callback(
 ) -> HTMLResponse:
     """Complete Google OAuth without returning provider data to the browser."""
     if _google_health_service is None:
-        return HTMLResponse(
-            "<h1>Google Health is not configured</h1>",
-            status_code=503,
-        )
+        return _oauth_html("Google Health is not configured", status_code=503)
 
     from .health.client import GoogleHealthApiError
     from .health.service import GoogleHealthOAuthError
 
+    fail = "Google Health authorization could not be completed"
     try:
         completion = await _google_health_service.complete_authorization(
-            state=state or "",
-            code=code,
-            error=error,
+            state=state or "", code=code, error=error
         )
     except GoogleHealthOAuthError:
-        return HTMLResponse(
-            "<h1>Google Health authorization could not be completed</h1>",
-            status_code=400,
-        )
+        return _oauth_html(fail, status_code=400)
     except GoogleHealthApiError as exc:
         logger.exception(
             "Google Health provider rejected OAuth completion: "
@@ -551,22 +539,15 @@ async def google_health_callback(
             exc.status_code,
             exc.error_code,
         )
-        return HTMLResponse(
-            "<h1>Google Health authorization could not be completed</h1>",
-            status_code=502,
-        )
+        return _oauth_html(fail, status_code=502)
     except Exception:
         logger.exception("Unexpected Google Health OAuth callback failure")
-        return HTMLResponse(
-            "<h1>Google Health authorization could not be completed</h1>",
-            status_code=500,
-        )
+        return _oauth_html(fail, status_code=500)
 
     if _telegram_bot is not None:
         try:
             await _telegram_bot.notify_health_connection(
-                completion.telegram_user_id,
-                connected=completion.connected,
+                completion.telegram_user_id, connected=completion.connected
             )
         except Exception:
             logger.exception("Failed to notify Telegram after Google Health OAuth")
@@ -579,13 +560,10 @@ async def google_health_callback(
         if completion.connected
         else "Google Health authorization cancelled"
     )
-    return HTMLResponse(f"<h1>{title}</h1><p>You can return to Telegram.</p>")
+    return _oauth_html(title, body="<p>You can return to Telegram.</p>")
 
 
-@app.get(
-    "/integrations/gmail/callback",
-    response_class=HTMLResponse,
-)
+@app.get("/integrations/gmail/callback", response_class=HTMLResponse)
 async def gmail_callback(
     state: str | None = None,
     code: str | None = None,
@@ -593,54 +571,41 @@ async def gmail_callback(
 ) -> HTMLResponse:
     """Complete user-bound Gmail OAuth without returning provider data."""
     if _gmail_oauth_service is None:
-        return HTMLResponse(
-            "<h1>Gmail is not configured</h1>",
-            status_code=503,
-        )
+        return _oauth_html("Gmail is not configured", status_code=503)
     if not state:
-        return HTMLResponse(
-            "<h1>Gmail authorization failed</h1><p>Missing OAuth state.</p>",
+        return _oauth_html(
+            "Gmail authorization failed",
             status_code=400,
+            body="<p>Missing OAuth state.</p>",
         )
 
     from .gmail import GmailApiError, GmailCredentialError, GmailOAuthError
 
     try:
         completion = await _gmail_oauth_service.complete_authorization(
-            state=state,
-            code=code,
-            error=error,
+            state=state, code=code, error=error
         )
-    except GmailOAuthError:
-        logger.warning("Gmail OAuth callback validation failed")
-        return HTMLResponse(
-            "<h1>Gmail authorization failed</h1>",
-            status_code=400,
+    except (GmailOAuthError, GmailCredentialError) as exc:
+        logger.warning(
+            "Gmail OAuth callback %svalidation failed",
+            "credential " if isinstance(exc, GmailCredentialError) else "",
         )
-    except GmailCredentialError:
-        logger.warning("Gmail OAuth callback credential validation failed")
-        return HTMLResponse(
-            "<h1>Gmail authorization failed</h1>",
-            status_code=400,
-        )
+        return _oauth_html("Gmail authorization failed", status_code=400)
     except GmailApiError:
         logger.exception("Gmail provider rejected OAuth completion")
-        return HTMLResponse(
-            "<h1>Gmail authorization could not be completed</h1>",
-            status_code=502,
+        return _oauth_html(
+            "Gmail authorization could not be completed", status_code=502
         )
     except Exception:
         logger.exception("Unexpected Gmail OAuth callback failure")
-        return HTMLResponse(
-            "<h1>Gmail authorization could not be completed</h1>",
-            status_code=500,
+        return _oauth_html(
+            "Gmail authorization could not be completed", status_code=500
         )
 
     if _telegram_bot is not None:
         try:
             await _telegram_bot.notify_gmail_connected(
-                completion.telegram_user_id,
-                connected=completion.connected,
+                completion.telegram_user_id, connected=completion.connected
             )
         except Exception:
             logger.exception("Failed to notify Telegram after Gmail OAuth")
@@ -648,7 +613,7 @@ async def gmail_callback(
     title = (
         "Gmail connected" if completion.connected else "Gmail authorization cancelled"
     )
-    return HTMLResponse(f"<h1>{title}</h1><p>You can return to Telegram.</p>")
+    return _oauth_html(title, body="<p>You can return to Telegram.</p>")
 
 
 @app.get("/live")
@@ -692,28 +657,7 @@ async def health() -> JSONResponse:
 
 
 def main() -> None:
-    """Run the FastAPI server.
-
-    Starts the ADK agent server. Features include:
-    - Environment variable loading and validation via Pydantic
-    - Custom OpenTelemetry setup for resource attributes
-    - Optional ADK web interface for interactive agent testing
-    - Session and memory persistence
-    - CORS configuration
-
-    Environment Variables:
-        AGENT_DIR: Path to agent source directory (default: auto-detect from __file__)
-        AGENT_NAME: Unique service identifier (required)
-        LOG_LEVEL: Logging verbosity (DEBUG, INFO, WARNING, ERROR, CRITICAL)
-        SERVE_WEB_INTERFACE: Whether to serve the web interface (true/false)
-        RELOAD_AGENTS: Whether to reload agents on file changes (true/false)
-        AGENT_ENGINE: Agent Engine instance for session and memory
-        SQLITE_PATH: Path to SQLite database (default: {AGENT_DIR}/.adk/tools.db)
-        OPENAI_API_KEY: Key for OpenAI model access
-        ALLOW_ORIGINS: JSON array string of allowed CORS origins
-        HOST: Server host (default: 127.0.0.1, set to 0.0.0.0 for containers)
-        PORT: Server port (default: 8080)
-    """
+    """Run the FastAPI server."""
     uvicorn.run(app, host=env.host, port=env.port)
 
 

@@ -10,6 +10,21 @@ from blacki.container import get_container
 from blacki.health.service import summarize_stored_health
 
 
+def _resolve_private_health(
+    tool_context: ToolContext, private_error: str
+) -> tuple[str, Any] | dict[str, Any]:
+    user_id = getattr(tool_context, "user_id", None)
+    if not isinstance(user_id, str) or not user_id:
+        return {"status": "error", "error": "Missing Telegram user identity"}
+    state = getattr(tool_context, "state", None)
+    if (state.get("telegram_chat_type") if state is not None else None) != "private":
+        return {"status": "error", "error": private_error}
+    try:
+        return user_id, get_container().google_health_storage
+    except RuntimeError:
+        return {"status": "error", "error": "Health storage is not initialized"}
+
+
 async def get_health_summary(
     tool_context: ToolContext,
     days: int = 7,
@@ -24,27 +39,15 @@ async def get_health_summary(
     search historical archive payloads or report values from those payloads.
     Use query_health_data for those values, even while imports are in progress.
     """
-    if days < 1 or days > 14:
+    if not 1 <= days <= 14:
         return {"status": "error", "error": "days must be between 1 and 14"}
-
-    user_id = getattr(tool_context, "user_id", None)
-    if not isinstance(user_id, str) or not user_id:
-        return {"status": "error", "error": "Missing Telegram user identity"}
-
-    state = getattr(tool_context, "state", None)
-    chat_type = state.get("telegram_chat_type") if state is not None else None
-    if chat_type != "private":
-        return {
-            "status": "error",
-            "error": (
-                "Google Health summaries are available only in private Telegram chats"
-            ),
-        }
-
-    try:
-        storage = get_container().google_health_storage
-    except RuntimeError:
-        return {"status": "error", "error": "Health storage is not initialized"}
+    resolved = _resolve_private_health(
+        tool_context,
+        "Google Health summaries are available only in private Telegram chats",
+    )
+    if isinstance(resolved, dict):
+        return resolved
+    user_id, storage = resolved
     return await summarize_stored_health(storage, user_id, days=days)
 
 
@@ -97,18 +100,12 @@ async def query_health_data(
     """
     from blacki.health.query import query_archive
 
-    user_id = tool_context.user_id
-    if not user_id:
-        return {"status": "error", "error": "Missing Telegram user identity"}
-    if tool_context.state.get("telegram_chat_type") != "private":
-        return {
-            "status": "error",
-            "error": "Health queries require a private Telegram chat",
-        }
-    try:
-        storage = get_container().google_health_storage
-    except RuntimeError:
-        return {"status": "error", "error": "Health storage is not initialized"}
+    resolved = _resolve_private_health(
+        tool_context, "Health queries require a private Telegram chat"
+    )
+    if isinstance(resolved, dict):
+        return resolved
+    user_id, storage = resolved
     return await query_archive(
         storage,
         user_id,

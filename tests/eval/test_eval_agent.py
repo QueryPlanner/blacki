@@ -38,7 +38,6 @@ def test_eval_agent_attaches_policy_callbacks() -> None:
     assert not result.canonical_after_tool_callbacks
 
 
-@pytest.mark.asyncio
 async def test_eval_container_requires_explicit_sqlite_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -56,7 +55,6 @@ async def test_eval_container_requires_explicit_sqlite_path(
         raise AssertionError("missing SQLITE_PATH should fail")
 
 
-@pytest.mark.asyncio
 async def test_eval_container_materializes_sender_as_invocation_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

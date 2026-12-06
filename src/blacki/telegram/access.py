@@ -24,7 +24,8 @@ class TelegramAccessStorage(SqlStorage):
     """Persist Telegram authorization and dashboard-only identity labels."""
 
     async def _create_tables(self) -> None:
-        await self._conn.executescript("""
+        await self._conn.executescript(
+            """
             CREATE TABLE IF NOT EXISTS telegram_access (
                 telegram_user_id INTEGER PRIMARY KEY,
                 source TEXT NOT NULL CHECK(source IN ('legacy', 'passphrase')),
@@ -38,23 +39,20 @@ class TelegramAccessStorage(SqlStorage):
                 username TEXT,
                 updated_at TEXT NOT NULL
             );
-        """)
+            """
+        )
 
     async def is_authorized(
         self, telegram_user_id: int, access_code_fingerprint: str
     ) -> bool:
         row = await self._fetch_one(
-            """
-            SELECT source, access_code_fingerprint
-            FROM telegram_access
-            WHERE telegram_user_id = ?
-            """,
+            "SELECT source, access_code_fingerprint FROM telegram_access"
+            " WHERE telegram_user_id = ?",
             (telegram_user_id,),
         )
         if row is None:
             return False
-        source = row["source"]
-        fingerprint = row["access_code_fingerprint"]
+        source, fingerprint = row["source"], row["access_code_fingerprint"]
         return source == "legacy" or (
             source == "passphrase"
             and isinstance(fingerprint, str)
@@ -63,13 +61,11 @@ class TelegramAccessStorage(SqlStorage):
 
     async def has_authorization_record(self, telegram_user_id: int) -> bool:
         """Return whether this user was previously granted any authorization."""
-        return (
-            await self._fetch_one(
-                "SELECT 1 FROM telegram_access WHERE telegram_user_id = ?",
-                (telegram_user_id,),
-            )
-            is not None
+        row = await self._fetch_one(
+            "SELECT 1 FROM telegram_access WHERE telegram_user_id = ?",
+            (telegram_user_id,),
         )
+        return row is not None
 
     async def grant(
         self,

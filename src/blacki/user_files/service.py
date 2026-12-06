@@ -160,6 +160,7 @@ class UserFileService:
         try:
             async with lock:
                 return await self._ingest_locked(
+                    object_store=self.object_store,
                     owner_id=owner_id,
                     display_name=safe_name,
                     media_kind=media_kind,
@@ -172,9 +173,20 @@ class UserFileService:
             if not lock.locked():
                 self._ingest_locks.pop(lock_key, None)
 
+    def _hmac_hex(self, value: str) -> str:
+        return hmac.new(
+            self.config.owner_hmac_secret.encode(), value.encode(), hashlib.sha256
+        ).hexdigest()
+
+    def _require_store(self) -> ObjectStore:
+        if self.object_store is None:
+            raise RuntimeError("R2 file storage is disabled")
+        return self.object_store
+
     async def _ingest_locked(
         self,
         *,
+        object_store: ObjectStore,
         owner_id: str,
         display_name: str,
         media_kind: str,
@@ -193,26 +205,14 @@ class UserFileService:
             )
             return IngestResult(self._public(existing, display_name), "duplicate")
 
-        object_id = hmac.new(
-            self.config.owner_hmac_secret.encode(),
-            f"{owner_id}:{digest}".encode(),
-            hashlib.sha256,
-        ).hexdigest()[:32]
-        owner_hash = hmac.new(
-            self.config.owner_hmac_secret.encode(),
-            owner_id.encode(),
-            hashlib.sha256,
-        ).hexdigest()
-        key = f"{self.config.normalized_prefix}/{owner_hash}/{object_id}"
+        object_id = self._hmac_hex(f"{owner_id}:{digest}")[:32]
+        key = f"{self.config.normalized_prefix}/{self._hmac_hex(owner_id)}/{object_id}"
         expires_at = (
-            now + timedelta(days=self.config.retention_days)
+            (now + timedelta(days=self.config.retention_days)).isoformat()
             if self.config.retention_days is not None
             else None
         )
         try:
-            object_store = self.object_store
-            if object_store is None:  # pragma: no cover - guarded by ingest()
-                raise RuntimeError("R2 file storage is disabled")
             await object_store.put_verified(key, data, digest, mime_type)
         except Exception:
             logger.exception("Failed to store Telegram attachment in R2")
@@ -234,7 +234,7 @@ class UserFileService:
             telegram_file_unique_id=telegram_file_unique_id,
             uploaded_at=now_iso,
             last_seen_at=now_iso,
-            expires_at=expires_at.isoformat() if expires_at is not None else None,
+            expires_at=expires_at,
         )
         try:
             await self.storage.add(record)
@@ -251,11 +251,10 @@ class UserFileService:
         self, owner_id: str, query: str, limit: int
     ) -> list[StoredUserFile]:
         """List available files for one authenticated owner."""
-        bounded_limit = max(1, min(limit, 50))
         now_iso = datetime.now(UTC).isoformat()
         await self.storage.cleanup_expired(now_iso)
         records = await self.storage.list_available(
-            owner_id, query, bounded_limit, now_iso
+            owner_id, query, max(1, min(limit, 50)), now_iso
         )
         return [self._public(record) for record in records]
 
@@ -263,29 +262,26 @@ class UserFileService:
         self, owner_id: str, object_id: str
     ) -> tuple[StoredUserFile, bytes]:
         """Resolve and verify one owner-scoped object."""
-        now_iso = datetime.now(UTC).isoformat()
-        record = await self.storage.get_available(owner_id, object_id, now_iso)
+        record = await self.storage.get_available(
+            owner_id, object_id, datetime.now(UTC).isoformat()
+        )
         if record is None:
             raise FileNotFoundError("No available file matches that object ID")
-        if self.object_store is None:
-            raise RuntimeError("R2 file storage is disabled")
-        data = await self.object_store.get(record.r2_key)
+        data = await self._require_store().get(record.r2_key)
         if len(data) != record.size_bytes:
             raise RuntimeError("Restored file size does not match the catalog")
-        digest = hashlib.sha256(data).hexdigest()
-        if not hmac.compare_digest(digest, record.sha256):
+        if not hmac.compare_digest(hashlib.sha256(data).hexdigest(), record.sha256):
             raise RuntimeError("Restored file checksum does not match the catalog")
         return self._public(record), data
 
     async def delete(self, owner_id: str, object_id: str) -> bool:
         """Delete one exact owner-scoped object and its catalog entry."""
-        now_iso = datetime.now(UTC).isoformat()
-        record = await self.storage.get_available(owner_id, object_id, now_iso)
+        record = await self.storage.get_available(
+            owner_id, object_id, datetime.now(UTC).isoformat()
+        )
         if record is None:
             return False
-        if self.object_store is None:
-            raise RuntimeError("R2 file storage is disabled")
-        await self.object_store.delete(record.r2_key)
+        await self._require_store().delete(record.r2_key)
         return await self.storage.delete(owner_id, object_id)
 
     @staticmethod

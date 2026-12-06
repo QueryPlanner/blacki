@@ -27,9 +27,7 @@ def _context() -> ToolContext:
 
 async def test_tool_returns_status_without_leaking_link() -> None:
     lease = BrowserTakeoverLease(
-        session_id="session",
-        takeover_url="https://private.test/browser#secret-link-token",
-        expires_in_seconds=300,
+        "session", "https://private.test/browser#secret-link-token", 300
     )
     service = SimpleNamespace(
         create=AsyncMock(return_value=lease),
@@ -42,80 +40,77 @@ async def test_tool_returns_status_without_leaking_link() -> None:
             return_value=service,
         ),
         patch(
-            "blacki.tools.browser_takeover._send_takeover_link",
-            new=AsyncMock(),
+            "blacki.tools.browser_takeover._send_takeover_link", new=AsyncMock()
         ) as send,
     ):
         result = await start_browser_takeover(
-            "https://accounts.example.test/login",
-            _context(),
+            "https://accounts.example.test/login", _context()
         )
-
-    assert result["status"] == "success"
-    assert result["message"] == "The user returned control of the browser."
+    assert result == {
+        "status": "success",
+        "message": "The user returned control of the browser.",
+    }
     assert "secret-link-token" not in repr(result)
     send.assert_awaited_once_with(lease.takeover_url, 300, _context().state)
     service.close.assert_awaited_once_with(lease)
 
 
-async def test_tool_handles_unavailable_create_expiry_and_delivery_failure() -> None:
-    with patch(
-        "blacki.tools.browser_takeover.get_browser_takeover_service",
-        return_value=None,
-    ):
-        assert (await start_browser_takeover("https://example.test", _context()))[
-            "status"
-        ] == "unavailable"
-
-    create_failure = SimpleNamespace(
-        create=AsyncMock(side_effect=BrowserTakeoverError("safe failure"))
-    )
-    with patch(
-        "blacki.tools.browser_takeover.get_browser_takeover_service",
-        return_value=create_failure,
-    ):
-        result = await start_browser_takeover("https://example.test", _context())
-    assert result == {"status": "error", "message": "safe failure"}
-
+@pytest.mark.parametrize(
+    (
+        "service_kind",
+        "send_error",
+        "expected_status",
+        "expected_message",
+        "expect_close",
+    ),
+    [
+        ("none", None, "unavailable", None, False),
+        ("create_err", None, "error", "safe failure", False),
+        ("expired", None, "expired", None, True),
+        ("delivery_err", RuntimeError("secret provider failure"), "error", None, True),
+    ],
+)
+async def test_tool_handles_error_and_expiry_paths(
+    service_kind: str,
+    send_error: Exception | None,
+    expected_status: str,
+    expected_message: str | None,
+    expect_close: bool,
+) -> None:
     lease = BrowserTakeoverLease("session", "https://private.test/#token", 300)
-    expired = SimpleNamespace(
-        create=AsyncMock(return_value=lease),
-        wait=AsyncMock(return_value=False),
-        close=AsyncMock(),
-    )
+    service_map: dict[str, object] = {
+        "none": None,
+        "create_err": SimpleNamespace(
+            create=AsyncMock(side_effect=BrowserTakeoverError("safe failure"))
+        ),
+        "expired": SimpleNamespace(
+            create=AsyncMock(return_value=lease),
+            wait=AsyncMock(return_value=False),
+            close=AsyncMock(),
+        ),
+        "delivery_err": SimpleNamespace(
+            create=AsyncMock(return_value=lease), wait=AsyncMock(), close=AsyncMock()
+        ),
+    }
+    service = service_map[service_kind]
     with (
         patch(
             "blacki.tools.browser_takeover.get_browser_takeover_service",
-            return_value=expired,
+            return_value=service,
         ),
         patch(
             "blacki.tools.browser_takeover._send_takeover_link",
-            new=AsyncMock(),
+            new=AsyncMock(side_effect=send_error),
         ),
     ):
         result = await start_browser_takeover("https://example.test", _context())
-    assert result["status"] == "expired"
-    expired.close.assert_awaited_once_with(lease)
-
-    delivery_failure = SimpleNamespace(
-        create=AsyncMock(return_value=lease),
-        wait=AsyncMock(),
-        close=AsyncMock(),
-    )
-    with (
-        patch(
-            "blacki.tools.browser_takeover.get_browser_takeover_service",
-            return_value=delivery_failure,
-        ),
-        patch(
-            "blacki.tools.browser_takeover._send_takeover_link",
-            new=AsyncMock(side_effect=RuntimeError("secret provider failure")),
-        ),
-    ):
-        result = await start_browser_takeover("https://example.test", _context())
-    assert result["status"] == "error"
+    assert result["status"] == expected_status
+    if expected_message is not None:
+        assert result["message"] == expected_message
     assert "secret provider failure" not in repr(result)
-    delivery_failure.close.assert_awaited_once_with(lease)
+    if expect_close:
+        assert isinstance(service, SimpleNamespace)
+        service.close.assert_awaited_once_with(lease)
 
 
 async def test_link_is_sent_directly_as_protected_telegram_content(
@@ -123,23 +118,19 @@ async def test_link_is_sent_directly_as_protected_telegram_content(
 ) -> None:
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "bot-token")
     api = AsyncMock()
-    context_manager = MagicMock()
-    context_manager.__aenter__ = AsyncMock(return_value=api)
-    context_manager.__aexit__ = AsyncMock(return_value=None)
-    with patch(
-        "blacki.tools.browser_takeover.TelegramApiClient",
-        return_value=context_manager,
-    ):
+    cm = MagicMock(
+        __aenter__=AsyncMock(return_value=api), __aexit__=AsyncMock(return_value=None)
+    )
+    with patch("blacki.tools.browser_takeover.TelegramApiClient", return_value=cm):
         await _send_takeover_link(
-            "https://private.test/browser#token",
-            300,
-            _context().state,
+            "https://private.test/browser#token", 300, _context().state
         )
-
     kwargs = api.send_message.await_args.kwargs
-    assert kwargs["chat_id"] == 42
-    assert kwargs["message_thread_id"] == 9
-    assert kwargs["protect_content"] is True
+    assert (
+        kwargs["chat_id"],
+        kwargs["message_thread_id"],
+        kwargs["protect_content"],
+    ) == (42, 9, True)
     assert "#token" not in kwargs["text"]
     assert kwargs["reply_markup"].inline_keyboard[0][0].url.endswith("#token")
 
@@ -148,10 +139,5 @@ async def test_link_delivery_requires_telegram_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
-
-    try:
+    with pytest.raises(BrowserTakeoverError, match="Telegram is not configured"):
         await _send_takeover_link("https://private.test/#token", 60, _context().state)
-    except BrowserTakeoverError as exc:
-        assert str(exc) == "Telegram is not configured"
-    else:
-        raise AssertionError("Expected missing Telegram configuration to fail")

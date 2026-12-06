@@ -28,14 +28,7 @@ AGENT_HOME_PAGE = "foryou"
 
 @dataclass(frozen=True)
 class Param:
-    """One setting of a component, function or action.
-
-    ``kind`` selects validation: text, rich, number, int, bool, enum, tone,
-    value (literal or expression), query (a Query statement), field (a field
-    of the ``of`` query), predicate (a row condition over the ``of`` query),
-    var (a ``$page_value``), action, children, child, texts (list of text),
-    page (a page id), sets (list of [kg, reps]).
-    """
+    """One setting of a component, function or action."""
 
     name: str
     kind: str
@@ -47,7 +40,7 @@ class Param:
     max_len: int = 160
     max_items: int = 12
     of: str = "data"
-    allowed: tuple[str, ...] = ()  # component types allowed for children
+    allowed: tuple[str, ...] = ()
     doc: str = ""
 
 
@@ -69,409 +62,333 @@ def _p(name: str, kind: str, **kw: Any) -> Param:
     return Param(name, kind, **kw)
 
 
-_CHILDREN = _p("children", "children", required=True, doc="parts to show")
+def _r(name: str, kind: str, **kw: Any) -> Param:
+    return Param(name, kind, required=True, **kw)
 
+
+def _t(name: str, max_len: int = 160) -> Param:
+    return Param(name, "text", required=True, max_len=max_len)
+
+
+def _i(name: str, default: int, mn: int, mx: int) -> Param:
+    return Param(name, "int", default=default, min=mn, max=mx)
+
+
+def _ch(name: str, allowed: str, max_items: int) -> Param:
+    return Param(
+        name, "children", required=True, allowed=(allowed,), max_items=max_items
+    )  # noqa: E501
+
+
+_CH = _r("children", "children", doc="parts to show")
+_DATA, _X, _Y = _r("data", "query"), _r("x", "field"), _r("y", "field")
+_VAR, _VAL, _UNIT = (
+    _r("var", "var"),
+    _r("value", "value"),
+    _p("unit", "text", max_len=10),
+)  # noqa: E501
+_FMT = _p(
+    "format", "enum", default="text", options=("text", "number", "date", "minutes")
+)  # noqa: E501
+_TONE = _p("tone", "enum", default="default", options=TONES)
+_CTONE = _p("tone", "enum", default="info", options=CALLOUT_TONES)
+_STYLE = _p("style", "enum", default="primary", options=("primary", "quiet"))
+_KIND = _p(
+    "kind", "enum", default="all", options=("all", "images", "documents", "audio")
+)  # noqa: E501
+_STEP = _p("step", "number", default=1)
+
+
+def _num(name: str) -> Param:
+    return _r(name, "number")
+
+
+_RAW_COMPONENTS: list[tuple[str, list[tuple[Any, ...]]]] = [
+    (
+        "Layout",
+        [
+            (
+                "Page",
+                "The whole page. Every page and card has one, as root.",
+                (_t("title", 60), _CH, _p("subtitle", "text", max_len=200)),
+                'root = Page("Recovery", [intro, chart], subtitle: "Last 14 nights")',
+            ),  # noqa: E501
+            (
+                "Section",
+                "A titled block of parts.",
+                (_t("title", 60), _CH),
+                'sleepBlock = Section("Sleep", [stages, avgSleep])',
+            ),  # noqa: E501
+            (
+                "Stack",
+                "Parts one under another.",
+                (_CH,),
+                "group = Stack([header, chart])",
+            ),  # noqa: E501
+            (
+                "Grid",
+                "Parts side by side; becomes one column on narrow screens.",
+                (_CH, _i("columns", 2, 1, 3)),
+                "stats = Grid([hrvStat, rhrStat], columns: 2)",
+            ),  # noqa: E501
+            (
+                "Tabs",
+                "Switch between views. Children must be Tab parts.",
+                (_ch("tabs", "Tab", 5),),
+                'views = Tabs([Tab("HRV", [hrvBars]), Tab("Heart", [rhrLine])])',
+            ),  # noqa: E501
+            ("Tab", "One tab inside Tabs.", (_t("label", 24), _CH)),
+        ],
+    ),
+    (
+        "Text",
+        [
+            (
+                "Header",
+                "A title with one optional sentence.",
+                (_t("title", 80), _p("text", "text", max_len=200)),
+                'intro = Header("Short nights and HRV", "Move the cutoff to explore.")',
+            ),  # noqa: E501
+            (
+                "Text",
+                "A paragraph. Only **bold** formatting is allowed.",
+                (_r("text", "rich", max_len=800),),
+                'why = Text("Deep sleep was **76 min**, a little under your average.")',
+            ),  # noqa: E501
+            (
+                "Callout",
+                "A short note that stands out.",
+                (_r("text", "rich", max_len=240), _CTONE),
+                'note = Callout("Two nights are missing.", tone: "warning")',
+            ),  # noqa: E501
+            (
+                "Empty",
+                "What to show when there is nothing yet.",
+                (
+                    _t("title", 60),
+                    _t("text", 200),
+                    _p("action", "child", allowed=("Button",)),
+                ),
+                'none = Empty("No water yet", "Tell Blacki how much you drank.")',
+            ),  # noqa: E501
+            (
+                "Steps",
+                "A numbered sequence: how something works, or what to do.",
+                (_r("items", "texts", max_items=8, max_len=200),),
+                'how = Steps(["Wind down at 23:00", "Lights out by 23:30", "Same wake time"])',  # noqa: E501
+            ),
+            (
+                "Compare",
+                "Two or three columns side by side. Children are Side parts.",
+                (_ch("sides", "Side", 3),),
+                'cmp = Compare([Side("Before", ["6:10 asleep"]), Side("After", ["7:20 asleep"])])',  # noqa: E501
+            ),
+            (
+                "Side",
+                "One column inside Compare.",
+                (_t("title", 40), _r("items", "texts", max_items=6, max_len=120)),
+            ),  # noqa: E501
+        ],
+    ),
+    (
+        "Data",
+        [
+            (
+                "Stat",
+                "One number or short value with a label.",
+                (_t("label", 60), _VAL, _UNIT, _TONE, _p("note", "text", max_len=120)),
+                'avgDeep = Stat("Average deep sleep", Avg(sleep.deep), unit: "min", tone: "hot")',  # noqa: E501
+            ),
+            (
+                "StatRow",
+                "Two to four Stat parts in a row.",
+                (_ch("stats", "Stat", 4),),
+                "row = StatRow([avgDeep, shortNights])",
+            ),  # noqa: E501
+            (
+                "KeyBars",
+                "A series as key-shaped bars. Rows matching highlight use the accent.",
+                (
+                    _DATA,
+                    _X,
+                    _Y,
+                    _p("highlight", "predicate"),
+                    _i("height", 180, 80, 320),
+                ),
+                'bars = KeyBars(sleep, "date", "asleep", highlight: asleep >= $cutoff)',
+            ),  # noqa: E501
+            (
+                "StackedBars",
+                "Bars split into parts. Children are Series parts.",
+                (_DATA, _X, _ch("series", "Series", 4)),
+                'stages = StackedBars(sleep, "date", [Series("deep", "Deep"), Series("rem", "REM")])',  # noqa: E501
+            ),
+            ("Series", "One part of StackedBars.", (_t("field", 40), _t("label", 24))),
+            (
+                "Line",
+                "A trend over time.",
+                (_DATA, _X, _Y, _p("min", "number"), _p("max", "number")),
+                'weight = Line(body, "date", "kg")',
+            ),  # noqa: E501
+            (
+                "Ring",
+                "Progress toward a goal, 0 to 100.",
+                (_VAL, _t("label", 80)),
+                'hit = Ring(Percent(food, protein >= $goal), "of days reached the goal")',  # noqa: E501
+            ),
+            (
+                "RangeBar",
+                "A value shown inside a normal or target band.",
+                (
+                    _t("label", 60),
+                    _VAL,
+                    _num("min"),
+                    _num("max"),
+                    _num("low"),
+                    _num("high"),
+                    _UNIT,
+                ),
+                'spo2Band = RangeBar("Blood oxygen", Latest(spo2.value), 85, 100, 95, 100, unit: "%")',  # noqa: E501
+            ),
+            (
+                "Table",
+                "Rows and columns for exact values. Children are Column parts.",
+                (_DATA, _ch("columns", "Column", 6), _i("limit", 7, 1, 50)),
+                'nights = Table(sleep, [Column("date", "Night", format: "date"), Column("asleep", "Asleep", format: "minutes")])',  # noqa: E501
+            ),
+            (
+                "Column",
+                "One column of a Table.",
+                (_t("field", 40), _t("label", 24), _FMT),
+            ),
+            (
+                "List",
+                "Records as rows with a key marker.",
+                (
+                    _DATA,
+                    _r("title", "field"),
+                    _p("value", "field"),
+                    _p("subtitle", "field"),
+                    _UNIT,
+                    _i("limit", 6, 1, 20),
+                ),
+                'recent = List(sessions, "date", value: "minutes", unit: "min")',
+            ),  # noqa: E501
+        ],
+    ),
+    (
+        "Inputs",
+        [
+            (
+                "Slider",
+                "Pick a number in a range. Changes a page value only.",
+                (_VAR, _t("label", 40), _num("min"), _num("max"), _STEP, _UNIT),
+                'cut = Slider($cutoff, "Short night under", 300, 480, step: 15, unit: "min")',  # noqa: E501
+            ),
+            (
+                "Choice",
+                "Pick one of a few options. Changes a page value only.",
+                (_VAR, _r("options", "texts", max_items=5, max_len=24)),
+                'view = Choice($view, ["Week", "Month"])',
+            ),  # noqa: E501
+            (
+                "Toggle",
+                "On or off. Changes a page value only.",
+                (_VAR, _t("label", 40)),
+                'weekends = Toggle($weekends, "Include weekends")',
+            ),  # noqa: E501
+            (
+                "Stepper",
+                "Nudge a number up or down. Changes a page value only.",
+                (_VAR, _t("label", 40), _STEP, _UNIT),
+                'glasses = Stepper($glasses, "Glasses of water", unit: "glasses")',
+            ),  # noqa: E501
+        ],
+    ),
+    (
+        "Actions",
+        [
+            (
+                "Button",
+                "Runs one action when tapped. Saving actions only run on this tap.",
+                (_t("label", 28), _r("action", "action"), _STYLE),
+                'save = Button("Save goal", @SaveTarget("protein_g", $goal))',
+            ),  # noqa: E501
+            (
+                "Link",
+                "A link to another page in the app.",
+                (_t("label", 40), _r("page", "page")),
+                'more = Link("See all sleep", "health")',
+            ),  # noqa: E501
+        ],
+    ),
+    (
+        "Widgets",
+        [
+            (
+                "OctaveWeek",
+                "The last 7 days as piano keys; tap a day for its numbers.",
+                (),
+                "week = OctaveWeek()",
+                "health.days",
+                {"days": "7"},
+            ),  # noqa: E501
+            (
+                "SleepStages",
+                "Nightly sleep split into stages; tap a night.",
+                (_i("nights", 14, 7, 30),),
+                "stages = SleepStages(nights: 14)",
+                "health.sleep",
+                {"days": "nights"},
+            ),  # noqa: E501
+            (
+                "MealLog",
+                "Logged meals grouped by day, with edit and delete (delete asks first).",  # noqa: E501
+                (_i("days", 3, 1, 14),),
+                "meals = MealLog(days: 3)",
+                "food.meals",
+                {"days": "days"},
+            ),  # noqa: E501
+            (
+                "SetLogger",
+                "Log sets with weight and rep steppers; Save writes the workout.",
+                (_t("exercise", 60), _r("sets", "sets", max_items=10)),
+                'squat = SetLogger("Back squat", [[60, 8], [70, 6], [75, 5]])',
+            ),  # noqa: E501
+            (
+                "RestTimer",
+                "A countdown between sets with an adjustable length.",
+                (_i("seconds", 90, 30, 300),),
+                "rest = RestTimer(seconds: 90)",
+            ),  # noqa: E501
+            (
+                "FileList",
+                "Your stored files with search and delete (asks first).",
+                (_KIND,),
+                'files = FileList(kind: "all")',
+                "files.list",
+            ),  # noqa: E501
+            (
+                "CardFeed",
+                "Cards Blacki made from your chats, newest first.",
+                (),
+                "feed = CardFeed()",
+                "cards.recent",
+            ),  # noqa: E501
+            (
+                "PinnedCards",
+                "Cards you pinned, shown on this page.",
+                (),
+                "pinned = PinnedCards()",
+                "cards.pinned",
+            ),  # noqa: E501
+        ],
+    ),
+]
 COMPONENTS: dict[str, ComponentSpec] = {
-    spec.name: spec
-    for spec in (
-        # ---- layout
-        ComponentSpec(
-            "Page",
-            "Layout",
-            "The whole page. Every page and card has one, as root.",
-            (
-                _p("title", "text", required=True, max_len=60),
-                _CHILDREN,
-                _p("subtitle", "text", max_len=200),
-            ),
-            'root = Page("Recovery", [intro, chart], subtitle: "Last 14 nights")',
-        ),
-        ComponentSpec(
-            "Section",
-            "Layout",
-            "A titled block of parts.",
-            (_p("title", "text", required=True, max_len=60), _CHILDREN),
-            'sleepBlock = Section("Sleep", [stages, avgSleep])',
-        ),
-        ComponentSpec(
-            "Stack",
-            "Layout",
-            "Parts one under another.",
-            (_CHILDREN,),
-            "group = Stack([header, chart])",
-        ),
-        ComponentSpec(
-            "Grid",
-            "Layout",
-            "Parts side by side; becomes one column on narrow screens.",
-            (_CHILDREN, _p("columns", "int", default=2, min=1, max=3)),
-            "stats = Grid([hrvStat, rhrStat], columns: 2)",
-        ),
-        ComponentSpec(
-            "Tabs",
-            "Layout",
-            "Switch between views. Children must be Tab parts.",
-            (_p("tabs", "children", required=True, allowed=("Tab",), max_items=5),),
-            'views = Tabs([Tab("HRV", [hrvBars]), Tab("Heart", [rhrLine])])',
-        ),
-        ComponentSpec(
-            "Tab",
-            "Layout",
-            "One tab inside Tabs.",
-            (_p("label", "text", required=True, max_len=24), _CHILDREN),
-        ),
-        # ---- text
-        ComponentSpec(
-            "Header",
-            "Text",
-            "A title with one optional sentence.",
-            (
-                _p("title", "text", required=True, max_len=80),
-                _p("text", "text", max_len=200),
-            ),
-            'intro = Header("Short nights and HRV", "Move the cutoff to explore.")',
-        ),
-        ComponentSpec(
-            "Text",
-            "Text",
-            "A paragraph. Only **bold** formatting is allowed.",
-            (_p("text", "rich", required=True, max_len=800),),
-            'why = Text("Deep sleep was **76 min**, a little under your average.")',
-        ),
-        ComponentSpec(
-            "Callout",
-            "Text",
-            "A short note that stands out.",
-            (
-                _p("text", "rich", required=True, max_len=240),
-                _p("tone", "enum", default="info", options=CALLOUT_TONES),
-            ),
-            'note = Callout("Two nights are missing.", tone: "warning")',
-        ),
-        ComponentSpec(
-            "Empty",
-            "Text",
-            "What to show when there is nothing yet.",
-            (
-                _p("title", "text", required=True, max_len=60),
-                _p("text", "text", required=True, max_len=200),
-                _p("action", "child", allowed=("Button",)),
-            ),
-            'none = Empty("No water yet", "Tell Blacki how much you drank.")',
-        ),
-        ComponentSpec(
-            "Steps",
-            "Text",
-            "A numbered sequence: how something works, or what to do.",
-            (_p("items", "texts", required=True, max_items=8, max_len=200),),
-            'how = Steps(["Wind down at 23:00", "Lights out by 23:30", "Same wake time"])',  # noqa: E501
-        ),
-        ComponentSpec(
-            "Compare",
-            "Text",
-            "Two or three columns side by side. Children are Side parts.",
-            (_p("sides", "children", required=True, allowed=("Side",), max_items=3),),
-            'cmp = Compare([Side("Before", ["6:10 asleep"]), Side("After", ["7:20 asleep"])])',  # noqa: E501
-        ),
-        ComponentSpec(
-            "Side",
-            "Text",
-            "One column inside Compare.",
-            (
-                _p("title", "text", required=True, max_len=40),
-                _p("items", "texts", required=True, max_items=6, max_len=120),
-            ),
-        ),
-        # ---- data
-        ComponentSpec(
-            "Stat",
-            "Data",
-            "One number or short value with a label.",
-            (
-                _p("label", "text", required=True, max_len=60),
-                _p("value", "value", required=True),
-                _p("unit", "text", max_len=10),
-                _p("tone", "enum", default="default", options=TONES),
-                _p("note", "text", max_len=120),
-            ),
-            'avgDeep = Stat("Average deep sleep", Avg(sleep.deep), unit: "min", tone: "hot")',  # noqa: E501
-        ),
-        ComponentSpec(
-            "StatRow",
-            "Data",
-            "Two to four Stat parts in a row.",
-            (_p("stats", "children", required=True, allowed=("Stat",), max_items=4),),
-            "row = StatRow([avgDeep, shortNights])",
-        ),
-        ComponentSpec(
-            "KeyBars",
-            "Data",
-            "A series as key-shaped bars. Rows matching highlight use the accent.",
-            (
-                _p("data", "query", required=True),
-                _p("x", "field", required=True),
-                _p("y", "field", required=True),
-                _p("highlight", "predicate"),
-                _p("height", "int", default=180, min=80, max=320),
-            ),
-            'bars = KeyBars(sleep, "date", "asleep", highlight: asleep >= $cutoff)',
-        ),
-        ComponentSpec(
-            "StackedBars",
-            "Data",
-            "Bars split into parts. Children are Series parts.",
-            (
-                _p("data", "query", required=True),
-                _p("x", "field", required=True),
-                _p(
-                    "series",
-                    "children",
-                    required=True,
-                    allowed=("Series",),
-                    max_items=4,
-                ),
-            ),
-            'stages = StackedBars(sleep, "date", [Series("deep", "Deep"), Series("rem", "REM")])',  # noqa: E501
-        ),
-        ComponentSpec(
-            "Series",
-            "Data",
-            "One part of StackedBars.",
-            (
-                _p("field", "text", required=True, max_len=40),
-                _p("label", "text", required=True, max_len=24),
-            ),
-        ),
-        ComponentSpec(
-            "Line",
-            "Data",
-            "A trend over time.",
-            (
-                _p("data", "query", required=True),
-                _p("x", "field", required=True),
-                _p("y", "field", required=True),
-                _p("min", "number"),
-                _p("max", "number"),
-            ),
-            'weight = Line(body, "date", "kg")',
-        ),
-        ComponentSpec(
-            "Ring",
-            "Data",
-            "Progress toward a goal, 0 to 100.",
-            (
-                _p("value", "value", required=True),
-                _p("label", "text", required=True, max_len=80),
-            ),
-            'hit = Ring(Percent(food, protein >= $goal), "of days reached the goal")',
-        ),
-        ComponentSpec(
-            "RangeBar",
-            "Data",
-            "A value shown inside a normal or target band.",
-            (
-                _p("label", "text", required=True, max_len=60),
-                _p("value", "value", required=True),
-                _p("min", "number", required=True),
-                _p("max", "number", required=True),
-                _p("low", "number", required=True),
-                _p("high", "number", required=True),
-                _p("unit", "text", max_len=10),
-            ),
-            'spo2Band = RangeBar("Blood oxygen", Latest(spo2.value), 85, 100, 95, 100, unit: "%")',  # noqa: E501
-        ),
-        ComponentSpec(
-            "Table",
-            "Data",
-            "Rows and columns for exact values. Children are Column parts.",
-            (
-                _p("data", "query", required=True),
-                _p(
-                    "columns",
-                    "children",
-                    required=True,
-                    allowed=("Column",),
-                    max_items=6,
-                ),
-                _p("limit", "int", default=7, min=1, max=50),
-            ),
-            'nights = Table(sleep, [Column("date", "Night", format: "date"), Column("asleep", "Asleep", format: "minutes")])',  # noqa: E501
-        ),
-        ComponentSpec(
-            "Column",
-            "Data",
-            "One column of a Table.",
-            (
-                _p("field", "text", required=True, max_len=40),
-                _p("label", "text", required=True, max_len=24),
-                _p(
-                    "format",
-                    "enum",
-                    default="text",
-                    options=("text", "number", "date", "minutes"),
-                ),
-            ),
-        ),
-        ComponentSpec(
-            "List",
-            "Data",
-            "Records as rows with a key marker.",
-            (
-                _p("data", "query", required=True),
-                _p("title", "field", required=True),
-                _p("value", "field"),
-                _p("subtitle", "field"),
-                _p("unit", "text", max_len=10),
-                _p("limit", "int", default=6, min=1, max=20),
-            ),
-            'recent = List(sessions, "date", value: "minutes", unit: "min")',
-        ),
-        # ---- inputs
-        ComponentSpec(
-            "Slider",
-            "Inputs",
-            "Pick a number in a range. Changes a page value only.",
-            (
-                _p("var", "var", required=True),
-                _p("label", "text", required=True, max_len=40),
-                _p("min", "number", required=True),
-                _p("max", "number", required=True),
-                _p("step", "number", default=1),
-                _p("unit", "text", max_len=10),
-            ),
-            'cut = Slider($cutoff, "Short night under", 300, 480, step: 15, unit: "min")',  # noqa: E501
-        ),
-        ComponentSpec(
-            "Choice",
-            "Inputs",
-            "Pick one of a few options. Changes a page value only.",
-            (
-                _p("var", "var", required=True),
-                _p("options", "texts", required=True, max_items=5, max_len=24),
-            ),
-            'view = Choice($view, ["Week", "Month"])',
-        ),
-        ComponentSpec(
-            "Toggle",
-            "Inputs",
-            "On or off. Changes a page value only.",
-            (
-                _p("var", "var", required=True),
-                _p("label", "text", required=True, max_len=40),
-            ),
-            'weekends = Toggle($weekends, "Include weekends")',
-        ),
-        ComponentSpec(
-            "Stepper",
-            "Inputs",
-            "Nudge a number up or down. Changes a page value only.",
-            (
-                _p("var", "var", required=True),
-                _p("label", "text", required=True, max_len=40),
-                _p("step", "number", default=1),
-                _p("unit", "text", max_len=10),
-            ),
-            'glasses = Stepper($glasses, "Glasses of water", unit: "glasses")',
-        ),
-        # ---- actions
-        ComponentSpec(
-            "Button",
-            "Actions",
-            "Runs one action when tapped. Saving actions only run on this tap.",
-            (
-                _p("label", "text", required=True, max_len=28),
-                _p("action", "action", required=True),
-                _p("style", "enum", default="primary", options=("primary", "quiet")),
-            ),
-            'save = Button("Save goal", @SaveTarget("protein_g", $goal))',
-        ),
-        ComponentSpec(
-            "Link",
-            "Actions",
-            "A link to another page in the app.",
-            (
-                _p("label", "text", required=True, max_len=40),
-                _p("page", "page", required=True),
-            ),
-            'more = Link("See all sleep", "health")',
-        ),
-        # ---- built-in widgets (fixed behaviour; Blacki only places them)
-        ComponentSpec(
-            "OctaveWeek",
-            "Widgets",
-            "The last 7 days as piano keys; tap a day for its numbers.",
-            (),
-            "week = OctaveWeek()",
-            implicit_source="health.days",
-            implicit_params={"days": "7"},
-        ),
-        ComponentSpec(
-            "SleepStages",
-            "Widgets",
-            "Nightly sleep split into stages; tap a night.",
-            (_p("nights", "int", default=14, min=7, max=30),),
-            "stages = SleepStages(nights: 14)",
-            implicit_source="health.sleep",
-            implicit_params={"days": "nights"},
-        ),
-        ComponentSpec(
-            "MealLog",
-            "Widgets",
-            "Logged meals grouped by day, with edit and delete (delete asks first).",
-            (_p("days", "int", default=3, min=1, max=14),),
-            "meals = MealLog(days: 3)",
-            implicit_source="food.meals",
-            implicit_params={"days": "days"},
-        ),
-        ComponentSpec(
-            "SetLogger",
-            "Widgets",
-            "Log sets with weight and rep steppers; Save writes the workout.",
-            (
-                _p("exercise", "text", required=True, max_len=60),
-                _p("sets", "sets", required=True, max_items=10),
-            ),
-            'squat = SetLogger("Back squat", [[60, 8], [70, 6], [75, 5]])',
-        ),
-        ComponentSpec(
-            "RestTimer",
-            "Widgets",
-            "A countdown between sets with an adjustable length.",
-            (_p("seconds", "int", default=90, min=30, max=300),),
-            "rest = RestTimer(seconds: 90)",
-        ),
-        ComponentSpec(
-            "FileList",
-            "Widgets",
-            "Your stored files with search and delete (asks first).",
-            (
-                _p(
-                    "kind",
-                    "enum",
-                    default="all",
-                    options=("all", "images", "documents", "audio"),
-                ),
-            ),
-            'files = FileList(kind: "all")',
-            implicit_source="files.list",
-        ),
-        ComponentSpec(
-            "CardFeed",
-            "Widgets",
-            "Cards Blacki made from your chats, newest first.",
-            (),
-            "feed = CardFeed()",
-            implicit_source="cards.recent",
-        ),
-        ComponentSpec(
-            "PinnedCards",
-            "Widgets",
-            "Cards you pinned, shown on this page.",
-            (),
-            "pinned = PinnedCards()",
-            implicit_source="cards.pinned",
-        ),
-    )
+    row[0]: ComponentSpec(row[0], grp, *row[1:])
+    for grp, rows in _RAW_COMPONENTS
+    for row in rows
 }
 
 
@@ -483,34 +400,34 @@ class FunctionSpec:
 
 
 FUNCTIONS: dict[str, FunctionSpec] = {
-    f.name: f
+    f[0]: FunctionSpec(*f)
     for f in (
-        FunctionSpec(
+        (
             "Query",
             "Name a data source. Only as a whole statement.",
             'sleep = Query("health.sleep", {days: 14})',
-        ),
-        FunctionSpec(
+        ),  # noqa: E501
+        (
             "Count",
             "Rows, optionally only those matching a condition.",
             "Count(sleep)  or  Count(sleep, asleep < $cutoff)",
-        ),
-        FunctionSpec(
+        ),  # noqa: E501
+        (
             "Avg",
             "Average of a field.",
             "Avg(sleep.deep)  or  Avg(sleep.deep, asleep >= 360)",
-        ),
-        FunctionSpec("Sum", "Total of a field.", "Sum(food.kcal)"),
-        FunctionSpec("Min", "Smallest value of a field.", "Min(hrv.value)"),
-        FunctionSpec("Max", "Largest value of a field.", "Max(hrv.value)"),
-        FunctionSpec("Latest", "The most recent row's value.", "Latest(hrv.value)"),
-        FunctionSpec(
+        ),  # noqa: E501
+        ("Sum", "Total of a field.", "Sum(food.kcal)"),
+        ("Min", "Smallest value of a field.", "Min(hrv.value)"),
+        ("Max", "Largest value of a field.", "Max(hrv.value)"),
+        ("Latest", "The most recent row's value.", "Latest(hrv.value)"),
+        (
             "Percent",
             "Percent of rows matching a condition, 0 to 100.",
             "Percent(food, protein >= $goal)",
-        ),
-        FunctionSpec("Round", "Round a number.", "Round(Avg(sleep.asleep) / 60, 1)"),
-        FunctionSpec(
+        ),  # noqa: E501
+        ("Round", "Round a number.", "Round(Avg(sleep.asleep) / 60, 1)"),
+        (
             "Or",
             "The first value that isn't empty.",
             "Or(Latest(targets.protein_g), 140)",
@@ -534,41 +451,32 @@ ACTIONS: dict[str, ActionSpec] = {
     a.name: a
     for a in (
         ActionSpec(
-            "Set",
-            "Set a page value.",
-            (_p("var", "var", required=True), _p("value", "value", required=True)),
-            example='@Set($view, "Month")',
-        ),
+            "Set", "Set a page value.", (_VAR, _VAL), example='@Set($view, "Month")'
+        ),  # noqa: E501
         ActionSpec(
             "Navigate",
             "Open another page.",
-            (_p("page", "page", required=True),),
+            (_r("page", "page"),),
             example='@Navigate("health")',
-        ),
+        ),  # noqa: E501
         ActionSpec(
             "AskBlacki",
             "Send a message to Blacki in the Telegram chat after the user confirms.",
-            (_p("text", "text", required=True, max_len=300),),
+            (_t("text", 300),),
             example='@AskBlacki("Why was Monday\'s HRV low?")',
         ),
         ActionSpec("Pin", "Pin this card to Today (cards only).", ()),
         ActionSpec(
             "SaveTarget",
             "Save a daily target to the user's settings.",
-            (
-                _p("kind", "enum", required=True, options=TARGET_KINDS),
-                _p("value", "value", required=True),
-            ),
+            (_r("kind", "enum", options=TARGET_KINDS), _VAL),
             saves=True,
             example='@SaveTarget("protein_g", $goal)',
         ),
         ActionSpec(
             "Log",
             "Add a row through one of the user's saved INSERT query templates.",
-            (
-                _p("template", "text", required=True, max_len=64),
-                _p("values", "values", required=True),
-            ),
+            (_t("template", 64), _r("values", "values")),
             saves=True,
             example='@Log("log_water", {ml: $ml})',
         ),
@@ -587,18 +495,18 @@ def manifest() -> dict[str, Any]:
 
 
 def _param_doc(p: Param) -> str:
-    bits = [p.kind]
-    if p.options:
-        bits = ["|".join(p.options)]
-    if p.min is not None or p.max is not None:
-        bits.append(
-            f"{p.min:g}..{p.max:g}" if p.min is not None and p.max is not None else ""
-        )
-    if p.allowed:
-        bits = [f"list of {'/'.join(p.allowed)}"]
+    bits = (
+        [f"list of {'/'.join(p.allowed)}"]
+        if p.allowed
+        else ["|".join(p.options)]
+        if p.options
+        else [p.kind]
+    )
+    if p.min is not None and p.max is not None:
+        bits.append(f"{p.min:g}..{p.max:g}")
     if p.default is not None:
         bits.append(f"default {p.default}")
-    return f"{p.name}{'' if p.required else '?'}: {', '.join(b for b in bits if b)}"
+    return f"{p.name}{'' if p.required else '?'}: {', '.join(bits)}"
 
 
 def reference_text() -> str:
@@ -610,8 +518,7 @@ def reference_text() -> str:
         if spec.example:
             lines.append(f"    e.g. {spec.example}")
     lines.append("FUNCTIONS")
-    for f in FUNCTIONS.values():
-        lines.append(f"- {f.name}: {f.doc}  e.g. {f.signature}")
+    lines.extend(f"- {f.name}: {f.doc}  e.g. {f.signature}" for f in FUNCTIONS.values())
     lines.append("ACTIONS (write with @; saving actions only run when the user taps)")
     for a in ACTIONS.values():
         params = "; ".join(_param_doc(p) for p in a.params) or "no settings"

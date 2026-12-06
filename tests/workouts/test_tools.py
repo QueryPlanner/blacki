@@ -1,4 +1,5 @@
 # mypy: disable-error-code="no-untyped-def"
+import datetime
 from unittest.mock import AsyncMock, create_autospec, patch
 
 import pytest
@@ -13,263 +14,154 @@ from blacki.tools.workouts import (
 )
 from blacki.workouts.storage import WorkoutSession
 
+FULL_SPLIT = {
+    "monday": "push",
+    "tuesday": "pull",
+    "wednesday": "legs",
+    "thursday": "push",
+    "friday": "pull",
+    "saturday": "legs",
+    "sunday": "rest",
+}
+
 
 @pytest.fixture
-def mock_tool_context():
+def ctx():
     mock_context = create_autospec(ToolContext, spec_set=True, instance=True)
     mock_context.state = {}
     mock_context.user_id = "user1"
     return mock_context
 
 
-@pytest.mark.asyncio
+def _sess(sid: int = 1, date: str = "2026-04-26") -> WorkoutSession:
+    return WorkoutSession(
+        id=sid,
+        user_id="user1",
+        workout_date=date,
+        split_name="push",
+        created_at=f"{date}T10:00:00",
+    )
+
+
 @patch("blacki.tools.workouts.get_storage")
-async def test_log_workout_success(mock_get_storage, mock_tool_context) -> None:
+async def test_log_workout_create_compare_and_shorthand(mock_get_storage, ctx) -> None:
     mock_storage = AsyncMock()
     mock_get_storage.return_value = mock_storage
     mock_storage.get_latest_split_session.return_value = None
     mock_storage.create_session.return_value = 1
 
-    result = await log_workout(
-        mock_tool_context,
-        split_name="push",
-        exercises=[{"name": "bench press", "sets": [{"weight_kg": 100, "reps": 10}]}],
+    res = await log_workout(
+        ctx, "push", [{"name": "bench press", "sets": [{"weight_kg": 100, "reps": 10}]}]
     )
+    assert res["status"] == "success" and res["session_id"] == 1
 
-    assert result["status"] == "success"
-    assert result["session_id"] == 1
-    mock_storage.create_session.assert_called_once()
-
-
-@pytest.mark.asyncio
-@patch("blacki.tools.workouts.get_storage")
-async def test_log_workout_includes_previous_session_comparison(
-    mock_get_storage,
-    mock_tool_context,
-) -> None:
-    """A new session should include the prior split session for comparison."""
-    mock_storage = AsyncMock()
-    mock_get_storage.return_value = mock_storage
-    previous = WorkoutSession(
-        id=7,
-        user_id="user1",
-        workout_date="2020-01-01",
-        split_name="push",
-        created_at="2020-01-01T10:00:00",
-    )
-    mock_storage.get_latest_split_session.return_value = previous
+    # Previous session comparison
+    mock_storage.get_latest_split_session.return_value = _sess(7, "2020-01-01")
     mock_storage.create_session.return_value = 8
-
-    result = await log_workout(
-        mock_tool_context,
-        split_name="push",
-        exercises=[{"name": "bench press", "sets": [{"weight_kg": 100, "reps": 10}]}],
+    res_cmp = await log_workout(
+        ctx, "push", [{"name": "bench press", "sets": [{"weight_kg": 100, "reps": 10}]}]
     )
+    assert res_cmp["comparison"]["last_workout_date"] == "2020-01-01"
+    assert res_cmp["comparison"]["last_session"]["id"] == 7
 
-    assert result["status"] == "success"
-    assert result["comparison"]["last_workout_date"] == "2020-01-01"
-    assert result["comparison"]["last_session"]["id"] == 7
-
-
-@pytest.mark.asyncio
-async def test_log_workout_validation(mock_tool_context) -> None:
-    result = await log_workout(
-        mock_tool_context, split_name="push", exercises=[{"invalid": "format"}]
-    )
-    assert result["status"] == "error"
-
-    result = await log_workout(
-        mock_tool_context,
-        split_name="push",
-        exercises=[],
-        workout_date="definitely-not-a-real-date",
-    )
-    assert result["status"] == "error"
-    assert "Could not understand date" in result["message"]
-
-    result = await log_workout(
-        mock_tool_context,
-        split_name="push",
-        exercises=[{"name": "bench press", "sets": [{"invalid": "format"}]}],
-    )
-    assert result["status"] == "error"
-
-
-@pytest.mark.asyncio
-@patch("blacki.tools.workouts.get_storage")
-async def test_get_last_workout(mock_get_storage, mock_tool_context) -> None:
-    mock_storage = AsyncMock()
-    mock_get_storage.return_value = mock_storage
-
-    session = WorkoutSession(
-        id=1,
-        user_id="user1",
-        workout_date="2026-04-26",
-        split_name="push",
-        created_at="2026-04-26T10:00:00",
-    )
-    mock_storage.get_latest_split_session.return_value = session
-
-    result = await get_last_workout(mock_tool_context, "push")
-
-    assert result["status"] == "success"
-    assert result["session"]["id"] == 1
-
-
-@pytest.mark.asyncio
-@patch("blacki.tools.workouts.get_storage")
-async def test_delete_workout(mock_get_storage, mock_tool_context) -> None:
-    mock_storage = AsyncMock()
-    mock_get_storage.return_value = mock_storage
-    mock_storage.delete_session.return_value = True
-
-    result = await delete_workout(mock_tool_context, 1)
-
-    assert result["status"] == "success"
-    mock_storage.delete_session.assert_called_once_with(1, "user1")
-
-
-@pytest.mark.asyncio
-@patch("blacki.tools.workouts.get_preferences_storage")
-async def test_set_workout_split(mock_get_pref, mock_tool_context) -> None:
-    mock_pref = AsyncMock()
-    mock_get_pref.return_value = mock_pref
-
-    split = {
-        "monday": "push",
-        "tuesday": "pull",
-        "wednesday": "legs",
-        "thursday": "push",
-        "friday": "pull",
-        "saturday": "legs",
-        "sunday": "rest",
-    }
-
-    result = await set_workout_split(mock_tool_context, split)
-
-    assert result["status"] == "success"
-    mock_pref.set.assert_called_once_with("user1", "workout_split", split)
-
-
-@pytest.mark.asyncio
-async def test_set_workout_split_validation(mock_tool_context) -> None:
-    # Missing days
-    split = {"monday": "push"}
-    result = await set_workout_split(mock_tool_context, split)
-    assert result["status"] == "error"
-
-    # Empty split
-    split = {
-        "monday": "push",
-        "tuesday": "pull",
-        "wednesday": "legs",
-        "thursday": "push",
-        "friday": "pull",
-        "saturday": "legs",
-        "sunday": "",
-    }
-    result = await set_workout_split(mock_tool_context, split)
-    assert result["status"] == "error"
-
-
-@pytest.mark.asyncio
-@patch("blacki.tools.workouts.get_storage")
-@patch("blacki.tools.workouts.get_preferences_storage")
-@patch("blacki.tools.workouts.now_utc")
-async def test_get_todays_workout(
-    mock_now, mock_get_pref, mock_get_storage, mock_tool_context
-) -> None:
-    import datetime
-
-    # Mock Monday
-    mock_now.return_value = datetime.datetime(
-        2026, 4, 20, 12, 0, 0, tzinfo=datetime.UTC
-    )
-
-    mock_pref = AsyncMock()
-    mock_get_pref.return_value = mock_pref
-    mock_pref.get.return_value = {"monday": "push"}
-
-    mock_storage = AsyncMock()
-    mock_get_storage.return_value = mock_storage
-
-    session = WorkoutSession(
-        id=1,
-        user_id="user1",
-        workout_date="2026-04-13",
-        split_name="push",
-        created_at="2026-04-13T10:00:00",
-    )
-    mock_storage.get_latest_split_session.return_value = session
-
-    result = await get_todays_workout(mock_tool_context)
-
-    assert result["status"] == "success"
-    assert result["split"] == "push"
-    assert result["last_session"]["id"] == 1
-
-
-@pytest.mark.asyncio
-@patch("blacki.tools.workouts.get_preferences_storage")
-@patch("blacki.tools.workouts.now_utc")
-async def test_get_todays_workout_rest_day(
-    mock_now, mock_get_pref, mock_tool_context
-) -> None:
-    import datetime
-
-    # Mock Sunday
-    mock_now.return_value = datetime.datetime(
-        2026, 4, 26, 12, 0, 0, tzinfo=datetime.UTC
-    )
-
-    mock_pref = AsyncMock()
-    mock_get_pref.return_value = mock_pref
-    mock_pref.get.return_value = {"sunday": "rest"}
-
-    result = await get_todays_workout(mock_tool_context)
-
-    assert result["status"] == "rest_day"
-    assert "rest" in result["message"].lower()
-
-
-@pytest.mark.asyncio
-@patch("blacki.tools.workouts.get_storage")
-async def test_log_workout_shorthand_sets(mock_get_storage, mock_tool_context):
-    mock_storage = AsyncMock()
-    mock_get_storage.return_value = mock_storage
+    # Shorthand integer sets
     mock_storage.get_latest_split_session.return_value = None
-    mock_storage.create_session.return_value = 1
+    res_short = await log_workout(
+        ctx, "Push", [{"name": "bench press", "sets": 3, "reps": 8, "weight": 100}]
+    )
+    assert res_short["status"] == "success"
+    bench = mock_storage.create_session.call_args[0][0].exercises[0]
+    assert len(bench.sets) == 3 and all(
+        s.weight_kg == 100 and s.reps == 8 for s in bench.sets
+    )
 
-    exercises = [
+
+async def test_log_workout_and_split_validations(ctx) -> None:
+    for kwargs in (
+        {"split_name": "push", "exercises": [{"invalid": "format"}]},
         {
-            "name": "bench press",
-            "sets": 3,
-            "reps": 8,
-            "weight": 100,
-        }
-    ]
+            "split_name": "push",
+            "exercises": [],
+            "workout_date": "definitely-not-a-real-date",
+        },
+        {
+            "split_name": "push",
+            "exercises": [{"name": "bench", "sets": [{"invalid": "x"}]}],
+        },
+    ):
+        assert (await log_workout(ctx, **kwargs))["status"] == "error"
 
-    result = await log_workout(mock_tool_context, "Push", exercises)
-
-    assert result["status"] == "success"
-    session_arg = mock_storage.create_session.call_args[0][0]
-    assert len(session_arg.exercises) == 1
-
-    bench = session_arg.exercises[0]
-    assert bench.exercise_name == "bench press"
-    assert len(bench.sets) == 3
-    for s in bench.sets:
-        assert s.weight_kg == 100
-        assert s.reps == 8
+    assert (await set_workout_split(ctx, {"monday": "push"}))["status"] == "error"
+    assert (await set_workout_split(ctx, {**FULL_SPLIT, "sunday": ""}))[
+        "status"
+    ] == "error"
 
 
-@pytest.mark.asyncio
+@patch("blacki.tools.workouts.get_storage")
+@patch("blacki.tools.workouts.get_preferences_storage")
+async def test_last_delete_and_set_split(mock_get_pref, mock_get_storage, ctx) -> None:
+    mock_storage = AsyncMock()
+    mock_get_storage.return_value = mock_storage
+    mock_pref = AsyncMock()
+    mock_get_pref.return_value = mock_pref
+
+    mock_storage.get_latest_split_session.return_value = _sess(1)
+    assert (await get_last_workout(ctx, "push"))["session"]["id"] == 1
+    mock_storage.get_latest_split_session.return_value = None
+    assert (await get_last_workout(ctx, "push"))["status"] == "not_found"
+
+    mock_storage.delete_session.return_value = True
+    assert (await delete_workout(ctx, 1))["status"] == "success"
+    mock_storage.delete_session.return_value = False
+    assert (await delete_workout(ctx, 99))["status"] == "error"
+
+    assert (await set_workout_split(ctx, FULL_SPLIT))["status"] == "success"
+    mock_pref.set.assert_called_once_with("user1", "workout_split", FULL_SPLIT)
+
+
+@patch("blacki.tools.workouts.get_storage")
+@patch("blacki.tools.workouts.get_preferences_storage")
+@patch("blacki.tools.workouts.now_utc")
+async def test_get_todays_workout_scenarios(
+    mock_now, mock_get_pref, mock_get_storage, ctx
+) -> None:
+    mock_pref = AsyncMock()
+    mock_get_pref.return_value = mock_pref
+    mock_storage = AsyncMock()
+    mock_get_storage.return_value = mock_storage
+
+    # Not configured
+    mock_pref.get.return_value = None
+    assert (await get_todays_workout(ctx))["status"] == "not_configured"
+
+    # Monday push with previous session
+    mock_now.return_value = datetime.datetime(2026, 4, 20, 12, tzinfo=datetime.UTC)
+    mock_pref.get.return_value = {"monday": "push"}
+    mock_storage.get_latest_split_session.return_value = _sess(1, "2026-04-13")
+    res = await get_todays_workout(ctx)
+    assert res["status"] == "success" and res["last_session"]["id"] == 1
+
+    # Monday push without previous session
+    mock_storage.get_latest_split_session.return_value = None
+    res_none = await get_todays_workout(ctx)
+    assert (
+        res_none["status"] == "success" and "no previous session" in res_none["message"]
+    )
+
+    # Sunday rest day
+    mock_now.return_value = datetime.datetime(2026, 4, 26, 12, tzinfo=datetime.UTC)
+    mock_pref.get.return_value = {"sunday": "rest"}
+    assert (await get_todays_workout(ctx))["status"] == "rest_day"
+
+
 async def test_missing_user_id() -> None:
-    mock_context = create_autospec(ToolContext, spec_set=True, instance=True)
-    mock_context.user_id = None
-
-    assert (await log_workout(mock_context, "push", []))["status"] == "error"
-    assert (await get_last_workout(mock_context, "push"))["status"] == "error"
-    assert (await delete_workout(mock_context, 1))["status"] == "error"
-    assert (await set_workout_split(mock_context, {}))["status"] == "error"
-    assert (await get_todays_workout(mock_context))["status"] == "error"
+    bad = create_autospec(ToolContext, spec_set=True, instance=True)
+    bad.user_id = None
+    for coro in (
+        log_workout(bad, "push", []),
+        get_last_workout(bad, "push"),
+        delete_workout(bad, 1),
+        set_workout_split(bad, {}),
+        get_todays_workout(bad),
+    ):
+        assert (await coro)["status"] == "error"

@@ -17,7 +17,6 @@ def test_protocol_shape_is_async_callable() -> None:
     assert inspect.iscoroutinefunction(CatalogCapabilitiesResolver.resolve)
 
 
-@pytest.mark.asyncio
 async def test_catalog_resolver_returns_luna_metadata_and_efforts() -> None:
     result = await CatalogCapabilitiesResolver().resolve("gpt-6-luna")
 
@@ -32,7 +31,6 @@ async def test_catalog_resolver_returns_luna_metadata_and_efforts() -> None:
     )
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model_id", "offers_none"),
     [
@@ -57,7 +55,6 @@ async def test_catalog_resolver_offers_none_only_where_accepted(
     assert "low" in efforts
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model_id", "canonical_id"),
     [
@@ -76,7 +73,6 @@ async def test_catalog_resolver_accepts_legacy_and_mixed_case_ids(
     assert result.model_id == canonical_id
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_id",
     [
@@ -92,7 +88,6 @@ async def test_catalog_resolver_returns_none_outside_the_catalog(
     assert await CatalogCapabilitiesResolver().resolve(model_id) is None
 
 
-@pytest.mark.asyncio
 async def test_catalog_resolver_aclose_keeps_resolver_usable() -> None:
     resolver = CatalogCapabilitiesResolver()
 

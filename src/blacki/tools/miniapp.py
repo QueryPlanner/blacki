@@ -30,6 +30,19 @@ def _user(tool_context: ToolContext) -> MiniAppUser | None:
         return None
 
 
+def _guard(
+    tool_context: ToolContext, code: str, max_len: int, too_long: str
+) -> MiniAppUser | dict[str, Any]:
+    if (user := _user(tool_context)) is None:
+        return {
+            "status": "error",
+            "error": "The Mini App is only available in a private chat",
+        }
+    if len(code) > max_len:
+        return {"status": "error", "error": too_long}
+    return user
+
+
 async def miniapp_read(code: str, tool_context: ToolContext) -> dict[str, Any]:
     """Look at the user's Mini App before changing it.
 
@@ -39,14 +52,9 @@ async def miniapp_read(code: str, tool_context: ToolContext) -> dict[str, Any]:
     Built-in pages (today, health, food, training, files) can be read but
     never edited. Load the miniapp skill for the language before writing.
     """
-    user = _user(tool_context)
-    if user is None:
-        return {
-            "status": "error",
-            "error": "The Mini App is only available in a private chat",
-        }
-    if len(code) > 2000:
-        return {"status": "error", "error": "read command is too long"}
+    user = _guard(tool_context, code, 2000, "read command is too long")
+    if isinstance(user, dict):
+        return user
     return await get_miniapp_service().tool_read(user, code)
 
 
@@ -69,14 +77,9 @@ async def miniapp_write(
     The server validates everything and returns line-numbered errors to fix.
     Saved pages are versioned; the user can undo. The theme can't be changed.
     """
-    user = _user(tool_context)
-    if user is None:
-        return {
-            "status": "error",
-            "error": "The Mini App is only available in a private chat",
-        }
-    if len(code) > 20000:
-        return {"status": "error", "error": "code is too long"}
+    user = _guard(tool_context, code, 20000, "code is too long")
+    if isinstance(user, dict):
+        return user
     result = await get_miniapp_service().tool_write(user, code, base_version)
     for item in result.get("results", []):
         if item.get("status") == "ok" and item.get("card_id"):
@@ -104,25 +107,18 @@ async def _send_card_button(
     if not config.launch_url or not token:
         return False
     thread = tool_context.state.get("telegram_thread_id")
+    button = InlineKeyboardButton(
+        text="Open in app",
+        callback_data=None,
+        web_app=WebAppInfo(url=f"{config.launch_url}?card={card_id}"),
+    )
     try:
         async with TelegramApiClient(token) as api:
             await api.send_message(
                 chat_id=user.telegram_user_id,
                 text=f"I made a card: {title}" if title else "I made a card for you.",
                 message_thread_id=int(thread) if thread else None,
-                reply_markup=InlineKeyboardMarkup(
-                    inline_keyboard=[
-                        [
-                            InlineKeyboardButton(
-                                text="Open in app",
-                                callback_data=None,
-                                web_app=WebAppInfo(
-                                    url=f"{config.launch_url}?card={card_id}"
-                                ),
-                            )
-                        ]
-                    ]
-                ),
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]),
             )
         return True
     except Exception:

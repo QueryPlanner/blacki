@@ -5,18 +5,19 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from blacki.storage.base import SqlStorage
 from blacki.utils.timezone import now_utc
 
-if TYPE_CHECKING:
-    import asyncio
-
-    import aiosqlite
-
 logger = logging.getLogger(__name__)
 _MISSING = object()
+_UPSERT_SQL = """
+    INSERT INTO user_preferences (user_id, key, value, updated_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT (user_id, key) DO UPDATE
+    SET value = excluded.value, updated_at = excluded.updated_at
+"""
 
 
 class PreferenceConflictError(RuntimeError):
@@ -25,9 +26,6 @@ class PreferenceConflictError(RuntimeError):
 
 class SqlitePreferencesStorage(SqlStorage):
     """Storage for user preferences using SQLite via aiosqlite."""
-
-    def __init__(self, conn: aiosqlite.Connection, lock: asyncio.Lock) -> None:
-        super().__init__(conn, lock)
 
     async def _create_tables(self) -> None:
         await self._conn.execute("""
@@ -46,24 +44,12 @@ class SqlitePreferencesStorage(SqlStorage):
             "SELECT value FROM user_preferences WHERE user_id = ? AND key = ?",
             (user_id, key),
         )
-        if row is None:
-            return default
-        return json.loads(row["value"])
+        return default if row is None else json.loads(row["value"])
 
     async def set(self, user_id: str, key: str, value: Any) -> None:
         """Set a preference value."""
         now = now_utc().isoformat(timespec="seconds")
-        value_json = json.dumps(value)
-        async with self._lock:
-            await self._conn.execute(
-                """
-                INSERT INTO user_preferences (user_id, key, value, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT (user_id, key) DO UPDATE
-                SET value = excluded.value, updated_at = excluded.updated_at
-                """,
-                (user_id, key, value_json, now),
-            )
+        await self._execute_write(_UPSERT_SQL, (user_id, key, json.dumps(value), now))
         logger.info("Updated preference %s for user %s", key, user_id)
 
     async def update_dict(
@@ -75,15 +61,7 @@ class SqlitePreferencesStorage(SqlStorage):
         defaults: Mapping[str, Any] | None = None,
         expected: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Atomically merge JSON object fields into one preference.
-
-        The read, merge, and upsert occur under the storage write lock so two
-        concurrent Telegram callbacks cannot overwrite each other's fields.
-        A non-object existing value is treated as an empty object, allowing a
-        preference key to migrate safely from an older scalar representation.
-        Defaults seed only missing fields. Expected fields provide a compare-
-        and-set guard and raise ``PreferenceConflictError`` when state changed.
-        """
+        """Atomically merge JSON object fields into one preference."""
         now = now_utc().isoformat(timespec="seconds")
         async with self._lock:
             row = await self._fetch_one(
@@ -99,30 +77,22 @@ class SqlitePreferencesStorage(SqlStorage):
                 if isinstance(decoded, dict):
                     current.update(decoded)
 
-            if defaults is not None:
-                for field, value in defaults.items():
-                    current.setdefault(field, value)
-            if expected is not None:
-                conflicts = [
-                    field
-                    for field, value in expected.items()
-                    if current.get(field, _MISSING) != value
-                ]
-                if conflicts:
-                    names = ", ".join(sorted(conflicts))
-                    raise PreferenceConflictError(
-                        f"Preference fields changed during update: {names}"
-                    )
+            for field, value in (defaults or {}).items():
+                current.setdefault(field, value)
+            conflicts = [
+                field
+                for field, value in (expected or {}).items()
+                if current.get(field, _MISSING) != value
+            ]
+            if conflicts:
+                names = ", ".join(sorted(conflicts))
+                raise PreferenceConflictError(
+                    f"Preference fields changed during update: {names}"
+                )
 
             current.update(dict(updates))
-            await self._conn.execute(
-                """
-                INSERT INTO user_preferences (user_id, key, value, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT (user_id, key) DO UPDATE
-                SET value = excluded.value, updated_at = excluded.updated_at
-                """,
-                (user_id, key, json.dumps(current), now),
+            await self._execute_write(
+                _UPSERT_SQL, (user_id, key, json.dumps(current), now), use_lock=False
             )
 
         logger.info("Updated preference fields %s for user %s", key, user_id)
@@ -130,23 +100,20 @@ class SqlitePreferencesStorage(SqlStorage):
 
     async def delete(self, user_id: str, key: str) -> bool:
         """Delete a preference."""
-        async with self._lock:
-            cursor = await self._conn.execute(
+        return (
+            await self._execute_write(
                 "DELETE FROM user_preferences WHERE user_id = ? AND key = ?",
                 (user_id, key),
             )
-            return cursor.rowcount > 0
+            > 0
+        )
 
 
 def get_preferences_storage() -> SqlitePreferencesStorage:
-    """Return the process-wide singleton SqlitePreferencesStorage instance.
-
-    Uses the AppContainer for dependency injection.
-    """
+    """Return the process-wide singleton SqlitePreferencesStorage instance."""
     from blacki.container import get_container
 
-    container = get_container()
-    storage = container.preferences_storage
+    storage = get_container().preferences_storage
     if not storage.is_initialized:
         raise RuntimeError(
             "Preferences storage not initialized. Call storage.initialize() first."

@@ -10,12 +10,12 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
 from typing import Any
 from uuid import uuid4
 
 from blacki.storage.base import SqlStorage
+
+from .config import safe_error_code
 
 BACKFILL_VERSION = 1
 BACKFILL_BATCH_SIZE = 50
@@ -100,14 +100,7 @@ class NutritionStorage(SqlStorage):
         operation: str,
         target_resource_name: str | None = None,
     ) -> None:
-        """Persist the newest desired create or deletion in the caller tx.
-
-        ``operation`` is ``"upsert"`` (mints a fresh opaque Google data-point
-        resource name and requires ``payload``) or ``"delete"`` (removes
-        ``target_resource_name``, which may be ``None`` when nothing was ever
-        dispatched remotely). The worker resolves prior in-flight/uncertain
-        revisions before allowing a replacement create.
-        """
+        """Persist the newest desired create or deletion in the caller tx."""
         if operation not in {"upsert", "delete"}:
             raise ValueError(f"unsupported nutrition export operation: {operation}")
 
@@ -181,8 +174,7 @@ class NutritionStorage(SqlStorage):
             """
             SELECT * FROM nutrition_exports
             WHERE status = 'pending' AND next_attempt <= ?
-            ORDER BY next_attempt, meal_id
-            LIMIT 10
+            ORDER BY next_attempt, meal_id LIMIT 10
             """,
             (now,),
         )
@@ -190,26 +182,18 @@ class NutritionStorage(SqlStorage):
     async def revisions(self, meal_id: int) -> list[dict[str, Any]]:
         """Return all immutable revisions, including terminal states."""
         return await self._fetch_all(
-            """
-            SELECT * FROM nutrition_revisions
-            WHERE meal_id = ?
-            ORDER BY sequence
-            """,
+            "SELECT * FROM nutrition_revisions WHERE meal_id = ? ORDER BY sequence",
             (meal_id,),
         )
 
     async def latest_payload(self, meal_id: int) -> dict[str, Any] | None:
         """Return the newest decodable payload for preserving its interval."""
         rows = await self._fetch_all(
-            """
-            SELECT payload_json FROM nutrition_revisions
-            WHERE meal_id = ?
-            ORDER BY sequence DESC
-            """,
+            "SELECT payload_json FROM nutrition_revisions "
+            "WHERE meal_id = ? ORDER BY sequence DESC",
             (meal_id,),
         )
-        payload = _first_dict_payload(rows)
-        if payload is not None:
+        if (payload := _first_dict_payload(rows)) is not None:
             return payload
 
         history = await self._fetch_all(
@@ -226,56 +210,40 @@ class NutritionStorage(SqlStorage):
         self, meal_id: int, health_user_id: str | None = None
     ) -> str | None:
         """Return the latest known remote create resource for one meal."""
-        revisions = await self.revisions(meal_id)
-        for revision in reversed(revisions):
-            if revision.get("operation", "upsert") != "upsert":
-                continue
+        for revision in reversed(await self.revisions(meal_id)):
             resource_name = revision.get("resource_name")
-            if resource_name is None:
-                continue
-            if health_user_id is not None and not _resource_belongs_to_health_user(
-                str(resource_name), health_user_id
+            if (
+                revision.get("operation", "upsert") == "upsert"
+                and resource_name is not None
+                and (
+                    health_user_id is None
+                    or _resource_belongs_to_health_user(
+                        str(resource_name), health_user_id
+                    )
+                )
+                and str(revision.get("state", "queued"))
+                in {"synced", "in_flight", "uncertain"}
             ):
-                continue
-            if str(revision.get("state", "queued")) in {
-                "synced",
-                "in_flight",
-                "uncertain",
-            }:
                 return str(resource_name)
 
-        if health_user_id is not None:
-            row = await self._fetch_one(
-                """
-                SELECT resource_name FROM nutrition_export_history
-                WHERE meal_id = ? AND health_user_id = ?
-                  AND operation = 'upsert' AND state = 'synced'
-                ORDER BY updated_at DESC LIMIT 1
-                """,
-                (meal_id, health_user_id),
-            )
-        else:
-            row = await self._fetch_one(
-                """
-                SELECT resource_name FROM nutrition_export_history
-                WHERE meal_id = ? AND operation = 'upsert' AND state = 'synced'
-                ORDER BY updated_at DESC LIMIT 1
-                """,
-                (meal_id,),
-            )
+        row = await self._fetch_one(
+            """
+            SELECT resource_name FROM nutrition_export_history
+            WHERE meal_id = ? AND (? IS NULL OR health_user_id = ?)
+              AND operation = 'upsert' AND state = 'synced'
+            ORDER BY updated_at DESC LIMIT 1
+            """,
+            (meal_id, health_user_id, health_user_id),
+        )
         return str(row["resource_name"]) if row is not None else None
 
     async def revision_state(self, sequence: int, state: str) -> None:
         """Record provider progress for one immutable revision."""
-        async with self._write_transaction():
-            await self._revision_state_unlocked(sequence, state)
-
-    async def _revision_state_unlocked(self, sequence: int, state: str) -> None:
-        """Update revision state while the caller owns the lock or tx."""
-        await self._conn.execute(
-            "UPDATE nutrition_revisions SET state = ? WHERE sequence = ?",
-            (state, sequence),
-        )
+        async with self._transaction():
+            await self._conn.execute(
+                "UPDATE nutrition_revisions SET state = ? WHERE sequence = ?",
+                (state, sequence),
+            )
 
     async def result(
         self,
@@ -295,21 +263,24 @@ class NutritionStorage(SqlStorage):
             else:
                 where += " AND desired_revision IS ?"
                 params.append(expected_revision)
-        async with self._write_transaction():
-            cursor = await self._conn.execute(
-                f"""
-                UPDATE nutrition_exports
-                SET status = ?, error_code = ?, attempts = attempts + 1,
-                    next_attempt = ?
-                WHERE {where}
-                """,  # noqa: S608
-                tuple(params),
+        async with self._transaction():
+            return (
+                await self._execute_write(
+                    f"""
+                    UPDATE nutrition_exports
+                    SET status = ?, error_code = ?, attempts = attempts + 1,
+                        next_attempt = ?
+                    WHERE {where}
+                    """,  # noqa: S608
+                    tuple(params),
+                    use_lock=False,
+                )
+                > 0
             )
-        return cursor.rowcount > 0
 
     async def record_remote_result(self, sequence: int) -> None:
         """Persist a terminal provider result for reconnect idempotency."""
-        async with self._write_transaction():
+        async with self._transaction():
             row = await self._fetch_one(
                 """
                 SELECT r.meal_id, r.resource_name, r.operation, r.payload_json,
@@ -320,12 +291,13 @@ class NutritionStorage(SqlStorage):
                 """,
                 (sequence,),
             )
-            if row is None or str(row["state"]) not in {"synced", "deleted"}:
+            if (
+                row is None
+                or str(row["state"]) not in {"synced", "deleted"}
+                or row["resource_name"] is None
+            ):
                 return
-            resource_name = row["resource_name"]
-            if resource_name is None:
-                return
-            health_user_id = _health_user_id_from_resource(str(resource_name))
+            health_user_id = _health_user_id_from_resource(str(row["resource_name"]))
             if health_user_id is None:
                 return
             row["health_user_id"] = health_user_id
@@ -370,65 +342,43 @@ class NutritionStorage(SqlStorage):
         health_user_id: str,
         payload: dict[str, Any],
     ) -> str:
-        """Ensure one historical meal has an idempotent export intent.
-
-        The caller must hold the shared lock and an open transaction. Existing
-        pending, failed, or terminal current-account rows are left untouched.
-        A previously synced resource with an unchanged payload is also left
-        untouched. A changed payload gets a delete for the old resource and a
-        new upsert in order.
-        """
+        """Ensure one historical meal has an idempotent export intent."""
         existing = await self._fetch_one(
             "SELECT * FROM nutrition_exports WHERE meal_id = ?", (meal_id,)
         )
-        history: dict[str, Any] | None = None
+        same_account = False
         if existing is not None:
             _check_export_identity(existing, owner_id, telegram_user_id, health_user_id)
-            old_health_user_id = str(existing["health_user_id"])
             if str(existing["status"]) != "cancelled":
                 return "existing"
-
-            if not old_health_user_id or old_health_user_id == health_user_id:
-                history = await self._latest_synced_history_unlocked(
-                    meal_id, health_user_id
-                )
-                if history is not None and _payload_json_matches(
-                    history["payload_json"], payload
-                ):
-                    await self._restore_synced_history_unlocked(
-                        existing,
-                        history,
-                        owner_id=owner_id,
-                        telegram_user_id=telegram_user_id,
-                        health_user_id=health_user_id,
-                    )
-                    return "history"
-                restored = await self._restore_cancelled_revision_unlocked(
-                    existing, health_user_id=health_user_id, payload=payload
-                )
-                if restored is not None:
-                    return restored
-
-            if old_health_user_id and old_health_user_id != health_user_id:
+            old_health_user_id = str(existing["health_user_id"])
+            same_account = (
+                not old_health_user_id or old_health_user_id == health_user_id
+            )
+            if not same_account:
                 await self._cancel_unresolved_revisions_unlocked(
                     meal_id, old_health_user_id
                 )
 
-        if history is None:
-            history = await self._latest_synced_history_unlocked(
-                meal_id, health_user_id
-            )
+        history = await self._latest_synced_history_unlocked(meal_id, health_user_id)
         if history is not None and _payload_json_matches(
             history["payload_json"], payload
         ):
             await self._restore_synced_history_unlocked(
-                existing,
-                history,
+                meal_id=meal_id,
+                resource_name=str(history["resource_name"]),
                 owner_id=owner_id,
                 telegram_user_id=telegram_user_id,
                 health_user_id=health_user_id,
             )
             return "history"
+
+        if existing is not None and same_account:
+            restored = await self._restore_cancelled_revision_unlocked(
+                existing, health_user_id=health_user_id, payload=payload
+            )
+            if restored is not None:
+                return restored
 
         if history is not None:
             await self.enqueue(
@@ -452,42 +402,29 @@ class NutritionStorage(SqlStorage):
 
     async def _restore_synced_history_unlocked(
         self,
-        existing: dict[str, Any] | None,
-        history: dict[str, Any],
         *,
+        meal_id: int,
+        resource_name: str,
         owner_id: str,
         telegram_user_id: str,
         health_user_id: str,
     ) -> None:
-        """Restore a cancelled meal from a known synced remote point."""
-        resource_name = str(history["resource_name"])
-        if existing is None:
-            await self._conn.execute(
-                """
-                INSERT INTO nutrition_exports
-                    (meal_id, owner_id, telegram_user_id, health_user_id,
-                     desired_revision, desired_operation, status, attempts,
-                     next_attempt, error_code)
-                VALUES (?, ?, ?, ?, ?, 'upsert', 'synced', 0, 0, NULL)
-                """,
-                (
-                    int(history["meal_id"]),
-                    owner_id,
-                    telegram_user_id,
-                    health_user_id,
-                    resource_name,
-                ),
-            )
-            return
+        """Restore a cancelled or absent meal from a known synced remote point."""
         await self._conn.execute(
             """
-            UPDATE nutrition_exports
-            SET health_user_id = ?, desired_revision = ?,
-                desired_operation = 'upsert', status = 'synced', attempts = 0,
-                next_attempt = 0, error_code = NULL
-            WHERE meal_id = ? AND status = 'cancelled'
+            INSERT INTO nutrition_exports
+                (meal_id, owner_id, telegram_user_id, health_user_id,
+                 desired_revision, desired_operation, status, attempts,
+                 next_attempt, error_code)
+            VALUES (?, ?, ?, ?, ?, 'upsert', 'synced', 0, 0, NULL)
+            ON CONFLICT(meal_id) DO UPDATE SET
+                health_user_id = excluded.health_user_id,
+                desired_revision = excluded.desired_revision,
+                desired_operation = 'upsert', status = 'synced',
+                attempts = 0, next_attempt = 0, error_code = NULL
+            WHERE nutrition_exports.status = 'cancelled'
             """,
-            (health_user_id, resource_name, int(existing["meal_id"])),
+            (meal_id, owner_id, telegram_user_id, health_user_id, resource_name),
         )
 
     async def _restore_cancelled_revision_unlocked(
@@ -498,13 +435,11 @@ class NutritionStorage(SqlStorage):
         payload: dict[str, Any],
     ) -> str | None:
         """Restore one unresolved same-account upsert after disconnect."""
+        meal_id = int(existing["meal_id"])
         revisions = await self._fetch_all(
-            """
-            SELECT * FROM nutrition_revisions
-            WHERE meal_id = ?
-            ORDER BY sequence DESC
-            """,
-            (int(existing["meal_id"]),),
+            "SELECT * FROM nutrition_revisions "
+            "WHERE meal_id = ? ORDER BY sequence DESC",
+            (meal_id,),
         )
         for revision in revisions:
             resource_name = revision["resource_name"]
@@ -520,9 +455,9 @@ class NutritionStorage(SqlStorage):
             ):
                 continue
             if state == "synced":
-                row = dict(existing)
-                row.update(
+                await self._record_remote_result_unlocked(
                     {
+                        **existing,
                         "resource_name": resource_name,
                         "operation": "upsert",
                         "payload_json": revision["payload_json"],
@@ -530,13 +465,9 @@ class NutritionStorage(SqlStorage):
                         "health_user_id": health_user_id,
                     }
                 )
-                await self._record_remote_result_unlocked(row)
                 await self._restore_synced_history_unlocked(
-                    existing,
-                    {
-                        "meal_id": int(existing["meal_id"]),
-                        "resource_name": resource_name,
-                    },
+                    meal_id=meal_id,
+                    resource_name=str(resource_name),
                     owner_id=str(existing["owner_id"]),
                     telegram_user_id=str(existing["telegram_user_id"]),
                     health_user_id=health_user_id,
@@ -552,13 +483,7 @@ class NutritionStorage(SqlStorage):
                         WHEN ? = 'failed' THEN error_code ELSE NULL END
                 WHERE meal_id = ? AND status = 'cancelled'
                 """,
-                (
-                    health_user_id,
-                    str(resource_name),
-                    status,
-                    status,
-                    int(existing["meal_id"]),
-                ),
+                (health_user_id, str(resource_name), status, status, meal_id),
             )
             return "existing"
         return None
@@ -586,8 +511,7 @@ class NutritionStorage(SqlStorage):
             SELECT * FROM nutrition_export_history
             WHERE meal_id = ? AND health_user_id = ?
               AND operation = 'upsert' AND state = 'synced'
-            ORDER BY updated_at DESC
-            LIMIT 1
+            ORDER BY updated_at DESC LIMIT 1
             """,
             (meal_id, health_user_id),
         )
@@ -596,8 +520,7 @@ class NutritionStorage(SqlStorage):
         """Return durable non-cancelled export counts for one identity."""
         rows = await self._fetch_all(
             """
-            SELECT status, COUNT(*) AS count
-            FROM nutrition_exports
+            SELECT status, COUNT(*) AS count FROM nutrition_exports
             WHERE telegram_user_id = ? AND status != 'cancelled'
             GROUP BY status
             """,
@@ -608,11 +531,8 @@ class NutritionStorage(SqlStorage):
     async def has_other_account(self, user_id: str, health_user_id: str) -> bool:
         """Detect retained meal state bound to a different Health account."""
         row = await self._fetch_one(
-            """
-            SELECT 1 FROM nutrition_exports
-            WHERE telegram_user_id = ? AND health_user_id != ?
-            LIMIT 1
-            """,
+            "SELECT 1 FROM nutrition_exports "
+            "WHERE telegram_user_id = ? AND health_user_id != ? LIMIT 1",
             (user_id, health_user_id),
         )
         return row is not None
@@ -620,20 +540,17 @@ class NutritionStorage(SqlStorage):
     async def cancel(self, user_id: str, *, cancel_revisions: bool = False) -> None:
         """Cancel dispatch while retaining revisions for safe reconnects."""
         await self._conn.execute(
-            """
-            UPDATE nutrition_exports
-            SET status = 'cancelled', desired_revision = NULL
-            WHERE telegram_user_id = ?
-            """,
+            "UPDATE nutrition_exports SET status = 'cancelled', "
+            "desired_revision = NULL WHERE telegram_user_id = ?",
             (user_id,),
         )
         await self._conn.execute(
             """
             UPDATE google_health_nutrition_backfills
             SET status = 'pending', high_water_meal_id = 0, cursor_meal_id = 0,
-                lease_expires_at = NULL,
-                queued_count = 0, skipped_count = 0, last_error = NULL,
-                started_at = NULL, updated_at = ?, completed_at = NULL
+                lease_expires_at = NULL, queued_count = 0, skipped_count = 0,
+                last_error = NULL, started_at = NULL, updated_at = ?,
+                completed_at = NULL
             WHERE telegram_user_id = ?
             """,
             (time.time(), user_id),
@@ -641,8 +558,7 @@ class NutritionStorage(SqlStorage):
         if cancel_revisions:
             await self._conn.execute(
                 """
-                UPDATE nutrition_revisions
-                SET state = 'cancelled'
+                UPDATE nutrition_revisions SET state = 'cancelled'
                 WHERE meal_id IN (
                     SELECT meal_id FROM nutrition_exports WHERE telegram_user_id = ?
                 ) AND state IN ('queued', 'in_flight', 'uncertain')
@@ -664,11 +580,10 @@ class NutritionStorage(SqlStorage):
 
     async def retry_failed(self, user_id: str, health_user_id: str) -> int:
         """Requeue only current-account failures with a matching failed revision."""
-        async with self._write_transaction():
+        async with self._transaction():
             rows = await self._fetch_all(
                 """
-                SELECT meal_id, desired_revision
-                FROM nutrition_exports
+                SELECT meal_id, desired_revision FROM nutrition_exports
                 WHERE telegram_user_id = ? AND health_user_id = ?
                   AND status = 'failed' AND desired_revision IS NOT NULL
                 """,
@@ -678,32 +593,29 @@ class NutritionStorage(SqlStorage):
             for row in rows:
                 revision = await self._fetch_one(
                     """
-                    SELECT sequence
-                    FROM nutrition_revisions
+                    SELECT sequence FROM nutrition_revisions
                     WHERE meal_id = ? AND resource_name = ? AND state = 'failed'
-                    ORDER BY sequence DESC
-                    LIMIT 1
+                    ORDER BY sequence DESC LIMIT 1
                     """,
                     (int(row["meal_id"]), row["desired_revision"]),
                 )
                 if revision is None:
                     continue
                 await self._conn.execute(
-                    "UPDATE nutrition_revisions SET state = 'queued' "
-                    "WHERE sequence = ?",
+                    "UPDATE nutrition_revisions "
+                    "SET state = 'queued' WHERE sequence = ?",
                     (int(revision["sequence"]),),
                 )
-                cursor = await self._conn.execute(
+                requeued += await self._execute_write(
                     """
                     UPDATE nutrition_exports
                     SET status = 'pending', attempts = 0, next_attempt = 0,
                         error_code = NULL
-                    WHERE meal_id = ? AND status = 'failed'
-                      AND desired_revision = ?
+                    WHERE meal_id = ? AND status = 'failed' AND desired_revision = ?
                     """,
                     (int(row["meal_id"]), row["desired_revision"]),
+                    use_lock=False,
                 )
-                requeued += cursor.rowcount
             return requeued
 
     async def get_backfill(
@@ -731,75 +643,49 @@ class NutritionStorage(SqlStorage):
     ) -> dict[str, Any] | None:
         """Claim a pending or expired backfill lease under the write lock."""
         reference_time = time.time() if now is None else now
-        async with self._lock:
-            await self._conn.execute("BEGIN")
-            try:
-                row = await self._fetch_one(
-                    """
-                    SELECT * FROM google_health_nutrition_backfills
-                    WHERE telegram_user_id = ? AND health_user_id = ?
-                      AND backfill_version = ?
-                    """,
-                    (user_id, health_user_id, version),
-                )
-                if row is not None:
-                    lease_expires_at = row["lease_expires_at"]
-                    if str(row["status"]) == "completed" or (
-                        str(row["status"]) == "running"
-                        and lease_expires_at is not None
-                        and float(lease_expires_at) > reference_time
-                    ):
-                        await self._conn.execute("COMMIT")
-                        return None
-                    stored_high_water = int(row["high_water_meal_id"])
-                    if stored_high_water > 0:
-                        high_water_meal_id = stored_high_water
-                    else:
-                        high_water_meal_id = max(0, high_water_meal_id)
-                    await self._conn.execute(
-                        """
-                        UPDATE google_health_nutrition_backfills
-                        SET high_water_meal_id = ?, status = 'running',
-                            lease_expires_at = ?,
-                            last_error = NULL, updated_at = ?,
-                            started_at = COALESCE(started_at, ?)
-                        WHERE telegram_user_id = ? AND health_user_id = ?
-                          AND backfill_version = ?
-                        """,
-                        (
-                            high_water_meal_id,
-                            reference_time + lease_seconds,
-                            reference_time,
-                            reference_time,
-                            user_id,
-                            health_user_id,
-                            version,
-                        ),
+        async with self._transaction():
+            row = await self.get_backfill(user_id, health_user_id, version)
+            if row is not None:
+                lease = row["lease_expires_at"]
+                if str(row["status"]) == "completed" or (
+                    str(row["status"]) == "running"
+                    and lease is not None
+                    and float(lease) > reference_time
+                ):
+                    return None
+            await self._conn.execute(
+                """
+                INSERT INTO google_health_nutrition_backfills
+                    (telegram_user_id, health_user_id, backfill_version,
+                     high_water_meal_id, status, lease_expires_at,
+                     updated_at, started_at)
+                VALUES (?, ?, ?, ?, 'running', ?, ?, ?)
+                ON CONFLICT(telegram_user_id, health_user_id, backfill_version)
+                DO UPDATE SET
+                    high_water_meal_id = CASE
+                        WHEN google_health_nutrition_backfills.high_water_meal_id > 0
+                        THEN google_health_nutrition_backfills.high_water_meal_id
+                        ELSE excluded.high_water_meal_id END,
+                    status = 'running',
+                    lease_expires_at = excluded.lease_expires_at,
+                    last_error = NULL,
+                    updated_at = excluded.updated_at,
+                    started_at = COALESCE(
+                        google_health_nutrition_backfills.started_at,
+                        excluded.started_at
                     )
-                else:
-                    await self._conn.execute(
-                        """
-                        INSERT INTO google_health_nutrition_backfills
-                            (telegram_user_id, health_user_id, backfill_version,
-                             high_water_meal_id, status, lease_expires_at,
-                             updated_at, started_at)
-                        VALUES (?, ?, ?, ?, 'running', ?, ?, ?)
-                        """,
-                        (
-                            user_id,
-                            health_user_id,
-                            version,
-                            max(0, high_water_meal_id),
-                            reference_time + lease_seconds,
-                            reference_time,
-                            reference_time,
-                        ),
-                    )
-                await self._conn.execute("COMMIT")
-                return await self.get_backfill(user_id, health_user_id, version)
-            except BaseException:
-                await self._rollback()
-                raise
+                """,
+                (
+                    user_id,
+                    health_user_id,
+                    version,
+                    max(0, high_water_meal_id),
+                    reference_time + lease_seconds,
+                    reference_time,
+                    reference_time,
+                ),
+            )
+            return await self.get_backfill(user_id, health_user_id, version)
 
     async def advance_backfill(
         self,
@@ -815,7 +701,7 @@ class NutritionStorage(SqlStorage):
     ) -> bool:
         """Advance a claimed backfill in a short transaction."""
         reference_time = time.time() if now is None else now
-        async with self._write_transaction():
+        async with self._transaction():
             return await self._advance_backfill_unlocked(
                 user_id,
                 health_user_id,
@@ -886,9 +772,9 @@ class NutritionStorage(SqlStorage):
         now: float | None = None,
     ) -> None:
         """Release a backfill lease with a safe resumable error code."""
-        safe_error = _safe_error_code(error_code)
+        safe_error = safe_error_code(error_code, "backfill_error")
         reference_time = time.time() if now is None else now
-        async with self._write_transaction():
+        async with self._transaction():
             await self._conn.execute(
                 """
                 UPDATE google_health_nutrition_backfills
@@ -899,23 +785,6 @@ class NutritionStorage(SqlStorage):
                 """,
                 (safe_error, reference_time, user_id, health_user_id, version),
             )
-
-    @asynccontextmanager
-    async def _write_transaction(self) -> AsyncIterator[None]:
-        """Run one short nutrition state update transaction under the lock."""
-        async with self._lock:
-            await self._conn.execute("BEGIN")
-            try:
-                yield
-                await self._conn.execute("COMMIT")
-            except BaseException:
-                await self._rollback()
-                raise
-
-    async def _rollback(self) -> None:
-        """Roll back a transaction without hiding the original exception."""
-        with suppress(Exception):
-            await self._conn.execute("ROLLBACK")
 
 
 def _check_export_identity(
@@ -959,13 +828,6 @@ def _payload_json_matches(payload_json: Any, payload: dict[str, Any]) -> bool:
     return isinstance(stored, dict) and stored == payload
 
 
-def _safe_error_code(error_code: str) -> str:
-    """Keep ledger errors bounded and free of provider payloads."""
-    if error_code.isascii() and error_code.isprintable():
-        return error_code[:80]
-    return "backfill_error"
-
-
 def _resource_belongs_to_health_user(resource_name: str, health_user_id: str) -> bool:
     """Match a resource to one exact Google Health account."""
     return resource_name.startswith(
@@ -979,5 +841,4 @@ def _health_user_id_from_resource(resource_name: str) -> str | None:
     suffix = "/dataTypes/nutrition-log/dataPoints/"
     if not resource_name.startswith(prefix) or suffix not in resource_name:
         return None
-    health_user_id = resource_name[len(prefix) :].split(suffix, 1)[0]
-    return health_user_id or None
+    return resource_name[len(prefix) :].split(suffix, 1)[0] or None

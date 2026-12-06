@@ -43,14 +43,12 @@ class MiniAppConfig:
             max_age = int(os.getenv("MINIAPP_INIT_DATA_MAX_AGE_SECONDS", "900"))
         except ValueError as exc:
             raise MiniAppConfigurationError("MINIAPP_PORT must be an integer") from exc
-        public_url = os.getenv("MINIAPP_PUBLIC_URL", "").strip().rstrip("/") or None
         dev_raw = os.getenv("MINIAPP_DEV_TELEGRAM_USER_ID", "").strip()
-        dev_user = int(dev_raw) if dev_raw.isdigit() else None
         config = cls(
             host=os.getenv("MINIAPP_HOST", "127.0.0.1").strip() or "127.0.0.1",
             port=port,
-            public_url=public_url,
-            dev_telegram_user_id=dev_user,
+            public_url=os.getenv("MINIAPP_PUBLIC_URL", "").strip().rstrip("/") or None,
+            dev_telegram_user_id=int(dev_raw) if dev_raw.isdigit() else None,
             allow_dev_sign_in=_flag("MINIAPP_ALLOW_DEV_SIGN_IN"),
             init_data_max_age_seconds=max_age,
         )
@@ -58,20 +56,19 @@ class MiniAppConfig:
         return config
 
     def validate(self) -> None:
-        if self.allow_dev_sign_in:
-            if self.dev_telegram_user_id is None:
-                raise MiniAppConfigurationError(
-                    "MINIAPP_ALLOW_DEV_SIGN_IN needs MINIAPP_DEV_TELEGRAM_USER_ID"
-                )
-            if self.host not in LOOPBACK_HOSTS:
-                raise MiniAppConfigurationError(
-                    "MINIAPP_ALLOW_DEV_SIGN_IN needs MINIAPP_HOST to be a loopback "
-                    "address (127.0.0.1, ::1 or localhost)"
-                )
+        if self.allow_dev_sign_in and self.dev_telegram_user_id is None:
+            raise MiniAppConfigurationError(
+                "MINIAPP_ALLOW_DEV_SIGN_IN needs MINIAPP_DEV_TELEGRAM_USER_ID"
+            )
+        if self.allow_dev_sign_in and self.host not in LOOPBACK_HOSTS:
+            raise MiniAppConfigurationError(
+                "MINIAPP_ALLOW_DEV_SIGN_IN needs MINIAPP_HOST to be a loopback "
+                "address (127.0.0.1, ::1 or localhost)"
+            )
         if not 1024 <= self.port <= 65535:
             raise MiniAppConfigurationError(
                 "MINIAPP_PORT must be between 1024 and 65535"
-            )
+            )  # noqa: E501
         if not 60 <= self.init_data_max_age_seconds <= 86400:
             raise MiniAppConfigurationError(
                 "MINIAPP_INIT_DATA_MAX_AGE_SECONDS must be between 60 and 86400"
@@ -81,7 +78,7 @@ class MiniAppConfig:
             if parsed.scheme != "https" or not parsed.hostname:
                 raise MiniAppConfigurationError(
                     "MINIAPP_PUBLIC_URL must be an https URL"
-                )
+                )  # noqa: E501
             if parsed.username or parsed.password or parsed.query or parsed.fragment:
                 raise MiniAppConfigurationError(
                     "MINIAPP_PUBLIC_URL can't contain credentials, a query or a fragment"  # noqa: E501
@@ -89,12 +86,7 @@ class MiniAppConfig:
 
     @property
     def dev_shortcut_enabled(self) -> bool:
-        """Local test sign-in: explicit opt-in, loopback bind, no public URL.
-
-        A reverse proxy on the same host can rewrite Host and hide its origin, so
-        the request checks alone cannot prove a caller is local. The explicit
-        opt-in flag is the real gate; the loopback bind limits the blast radius.
-        """
+        """Local test sign-in: explicit opt-in, loopback bind, no public URL."""
         return (
             self.allow_dev_sign_in
             and self.dev_telegram_user_id is not None

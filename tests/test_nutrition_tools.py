@@ -64,7 +64,6 @@ async def _connect(container: AppContainer, scopes: tuple[str, ...]) -> None:
     )
 
 
-@pytest.mark.asyncio
 async def test_get_meal_sync_status_returns_connection_and_counts(
     container: AppContainer,
 ) -> None:
@@ -88,7 +87,6 @@ async def test_get_meal_sync_status_returns_connection_and_counts(
     }
 
 
-@pytest.mark.asyncio
 async def test_retry_meal_sync_requeues_failed_rows_and_wakes_worker(
     container: AppContainer,
 ) -> None:
@@ -117,7 +115,6 @@ async def test_retry_meal_sync_requeues_failed_rows_and_wakes_worker(
     assert (await nutrition.revisions(2))[0]["state"] == "queued"
 
 
-@pytest.mark.asyncio
 async def test_retry_meal_sync_requires_private_chat_and_nutrition_scopes(
     container: AppContainer,
 ) -> None:
@@ -130,7 +127,6 @@ async def test_retry_meal_sync_requires_private_chat_and_nutrition_scopes(
     assert missing_scopes["requeued"] == 0
 
 
-@pytest.mark.asyncio
 async def test_status_tools_return_safe_no_connection_and_invalid_identity(
     container: AppContainer,
 ) -> None:
@@ -148,7 +144,6 @@ async def test_status_tools_return_safe_no_connection_and_invalid_identity(
     assert retry_no_connection["status"] == "not_connected"
 
 
-@pytest.mark.asyncio
 async def test_status_tools_handle_uninitialized_storage() -> None:
     reset_container_for_tests()
     context = _context()
@@ -156,7 +151,6 @@ async def test_status_tools_handle_uninitialized_storage() -> None:
     assert (await retry_meal_sync(context))["status"] == "error"
 
 
-@pytest.mark.asyncio
 async def test_status_tools_handle_storage_failure(
     container: AppContainer,
 ) -> None:
@@ -170,7 +164,6 @@ async def test_status_tools_handle_storage_failure(
     assert result["message"] == "Health storage is not initialized"
 
 
-@pytest.mark.asyncio
 async def test_status_tools_handle_unexpected_failures(
     container: AppContainer,
 ) -> None:
@@ -198,7 +191,6 @@ async def test_status_tools_handle_unexpected_failures(
     }
 
 
-@pytest.mark.asyncio
 async def test_retry_without_running_worker_returns_counts(
     container: AppContainer,
 ) -> None:

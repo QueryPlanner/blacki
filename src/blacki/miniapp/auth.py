@@ -36,12 +36,11 @@ def verify_init_data(init_data: str, bot_token: str, *, max_age_seconds: int) ->
         if key in fields:
             raise InitDataError("duplicate launch data field")
         fields[key] = value
-    received = fields.pop("hash", "")
-    if not received:
+    if not (received := fields.pop("hash", "")):
         raise InitDataError("launch data is not signed")
-    check_string = "\n".join(f"{k}={fields[k]}" for k in sorted(fields))
+    check = "\n".join(f"{k}={fields[k]}" for k in sorted(fields))
     secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
-    expected = hmac.new(secret, check_string.encode(), hashlib.sha256).hexdigest()
+    expected = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected, received):
         raise InitDataError("launch data signature does not match")
     try:
@@ -52,8 +51,7 @@ def verify_init_data(init_data: str, bot_token: str, *, max_age_seconds: int) ->
     if auth_date > now + 60 or now - auth_date > max_age_seconds:
         raise InitDataError("launch data expired; reopen the app")
     try:
-        user = json.loads(fields.get("user", ""))
-        user_id = int(user["id"])
+        user_id = int(json.loads(fields.get("user", ""))["id"])
     except (ValueError, KeyError, TypeError) as exc:
         raise InitDataError("launch data has no user") from exc
     if user_id <= 0:
@@ -82,8 +80,9 @@ class SessionStore:
         now = time.monotonic()
         self._sessions = {k: s for k, s in self._sessions.items() if s.expires_at > now}
         if len(self._sessions) >= MAX_SESSIONS:
-            oldest = min(self._sessions, key=lambda k: self._sessions[k].expires_at)
-            del self._sessions[oldest]
+            del self._sessions[
+                min(self._sessions, key=lambda k: self._sessions[k].expires_at)
+            ]
         token = secrets.token_urlsafe(32)
         self._sessions[self._key(token)] = _Session(user_id, now + self.ttl_seconds)
         return token
@@ -92,6 +91,8 @@ class SessionStore:
         if not token or len(token) > 128:
             return None
         session = self._sessions.get(self._key(token))
-        if session is None or session.expires_at <= time.monotonic():
-            return None
-        return session.user_id
+        return (
+            None
+            if session is None or session.expires_at <= time.monotonic()
+            else session.user_id
+        )  # noqa: E501

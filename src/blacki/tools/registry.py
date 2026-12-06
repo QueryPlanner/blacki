@@ -1,12 +1,10 @@
-"""Tool registry for building agent tools from explicit configuration.
-
-This module provides factory-based tool registration, replacing the module-level
-tool building pattern with explicit dependency injection.
-"""
+"""Tool registry for building agent tools from explicit configuration."""
 
 from __future__ import annotations
 
 import logging
+import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -20,21 +18,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class ToolConfig:
-    """Configuration for building agent tools.
-
-    All fields are optional and tools are only enabled when their
-    corresponding configuration is provided.
-
-    Attributes:
-        exa_api_key: API key for Exa Search.
-        brave_search_api_key: API key for Brave Search.
-        sqlite_path: Path to SQLite database for storage-backed tools.
-        sandbox_enabled: Whether to enable sandbox tools.
-        skills_dir: Directory containing skill definitions.
-        legacy_workout_tools_enabled: Whether to expose weekly split fallbacks.
-        kokoro_tts_base_url: Private Kokoro API base URL.
-        google_health_enabled: Whether the private Google Health reader is enabled.
-    """
+    """Configuration for building agent tools."""
 
     exa_api_key: str | None = None
     brave_search_api_key: str | None = None
@@ -50,17 +34,23 @@ class ToolConfig:
     browser_takeover_enabled: bool = False
 
 
+def _load_optional(
+    loader: Callable[[], list[Any]],
+    failure_msg: str,
+    *,
+    caught: tuple[type[Exception], ...] = (ImportError,),
+) -> list[Any]:
+    try:
+        return loader()
+    except caught as exc:
+        logger.warning(failure_msg, exc)
+        return []
+
+
 def build_tools(
     config: ToolConfig, *, include_user_scoped_tools: bool = False
 ) -> list[Any]:
-    """Build tools based on explicit configuration.
-
-    Args:
-        config: Tool configuration specifying which tools to enable.
-
-    Returns:
-        List of tool instances ready for use by the agent.
-    """
+    """Build tools based on explicit configuration."""
     tools: list[Any] = []
 
     if config.exa_api_key or config.brave_search_api_key:
@@ -105,36 +95,31 @@ def build_tools(
 
 
 def _build_miniapp_tools() -> list[Any]:
-    """Build Blacki's two private Mini App tools."""
-    try:
+    def _load() -> list[Any]:
         from blacki.tools.miniapp import miniapp_read, miniapp_write
 
         logger.info("Mini App tools enabled for the Telegram root agent")
         return [miniapp_read, miniapp_write]
-    except ImportError as exc:  # pragma: no cover
-        logger.warning("Mini App tools disabled: %s", exc)
-        return []
+
+    return _load_optional(_load, "Mini App tools disabled: %s")
 
 
 def _build_search_tools(config: ToolConfig) -> list[Any]:
-    """Build one web search tool with the configured providers."""
-    try:
+    def _load() -> list[Any]:
         from blacki.tools.search import create_web_search_tool
-    except ImportError as exc:
-        logger.warning("Failed to load web search tool: %s", exc)
-        return []
 
-    return [
-        create_web_search_tool(
-            exa_enabled=bool(config.exa_api_key),
-            brave_enabled=bool(config.brave_search_api_key),
-        )
-    ]
+        return [
+            create_web_search_tool(
+                exa_enabled=bool(config.exa_api_key),
+                brave_enabled=bool(config.brave_search_api_key),
+            )
+        ]
+
+    return _load_optional(_load, "Failed to load web search tool: %s")
 
 
 def _build_reminder_tools() -> list[Any]:
-    """Build reminder tools."""
-    try:
+    def _load() -> list[Any]:
         from blacki.tools.reminders import (
             cancel_reminder,
             list_reminders,
@@ -142,25 +127,21 @@ def _build_reminder_tools() -> list[Any]:
         )
 
         return [schedule_reminder, list_reminders, cancel_reminder]
-    except ImportError as e:  # pragma: no cover
-        logger.warning("Failed to load Reminder tools: %s", e)
-        return []
+
+    return _load_optional(_load, "Failed to load Reminder tools: %s")
 
 
 def _build_calorie_tools() -> list[Any]:
-    """Build calorie tracking tools."""
-    try:
+    def _load() -> list[Any]:
         from blacki.tools.meals import create_meal_tools
 
         return create_meal_tools()
-    except ImportError as e:  # pragma: no cover
-        logger.warning("Failed to load Calorie tools: %s", e)
-        return []
+
+    return _load_optional(_load, "Failed to load Calorie tools: %s")
 
 
 def _build_workout_tools(include_legacy: bool = False) -> list[Any]:
-    """Build canonical training tools and optional legacy split fallbacks."""
-    try:
+    def _load() -> list[Any]:
         from blacki.tools.workouts import (
             advance_training_cycle,
             delete_workout,
@@ -194,14 +175,12 @@ def _build_workout_tools(include_legacy: bool = False) -> list[Any]:
                 get_todays_workout,
             ]
         return tools
-    except ImportError as e:  # pragma: no cover
-        logger.warning("Failed to load Workout tools: %s", e)
-        return []
+
+    return _load_optional(_load, "Failed to load Workout tools: %s")
 
 
 def _build_sandbox_tools() -> list[Any]:
-    """Build sandbox tools."""
-    try:
+    def _load() -> list[Any]:
         from blacki.tools.agent_browser import agent_browser
         from blacki.tools.sandbox import (
             sandbox_list_files,
@@ -223,9 +202,8 @@ def _build_sandbox_tools() -> list[Any]:
             sandbox_view_image,
             agent_browser,
         ]
-    except ImportError as e:  # pragma: no cover
-        logger.warning("Failed to load Sandbox tools: %s", e)
-        return []
+
+    return _load_optional(_load, "Failed to load Sandbox tools: %s")
 
 
 def _build_skill_tools(
@@ -235,61 +213,56 @@ def _build_skill_tools(
     include_user_scoped_tools: bool = False,
 ) -> list[Any]:
     """Build skill tools from a directory."""
-    config = config or ToolConfig()
-    try:
+    resolved_config = config or ToolConfig()
+
+    def _load() -> list[Any]:
         from google.adk.skills.models import Skill
         from google.adk.tools.base_toolset import BaseToolset
 
         from blacki.tools.skills import McpSkillToolset, load_skill_from_dir
 
-        skills_to_load = ["explore_repo"]
-        loaded_skills: list[tuple[Skill, BaseToolset | None]] = []
-        for skill_name in skills_to_load:
-            skill = load_skill_from_dir(skills_dir / skill_name)
-            if skill:
+        loaded: list[tuple[Skill, BaseToolset | None]] = []
+        for skill_name in ("explore_repo",):
+            if skill := load_skill_from_dir(skills_dir / skill_name):
                 logger.info("%s skill enabled", skill_name)
-                loaded_skills.append((skill, None))
+                loaded.append((skill, None))
 
-        if include_user_scoped_tools and config.gmail_config is not None:
+        if include_user_scoped_tools and resolved_config.gmail_config is not None:
             from blacki.gmail import GmailCredentialError
             from blacki.tools.gmail import create_gmail_toolset
 
             try:
-                gmail_toolset = create_gmail_toolset(config=config.gmail_config)
-                gmail_skill = load_skill_from_dir(skills_dir / "gmail")
-                if gmail_skill:
+                gmail_toolset = create_gmail_toolset(
+                    config=resolved_config.gmail_config
+                )
+                if gmail_skill := load_skill_from_dir(skills_dir / "gmail"):
                     logger.info("Gmail API skill enabled for the root agent")
-                    loaded_skills.append((gmail_skill, gmail_toolset))
+                    loaded.append((gmail_skill, gmail_toolset))
             except (GmailCredentialError, GmailConfigurationError) as exc:
                 logger.warning("Gmail API disabled: %s", exc)
 
-        if include_user_scoped_tools:
-            miniapp_skill = load_skill_from_dir(skills_dir / "miniapp")
-            if miniapp_skill:
-                logger.info("Mini App skill enabled for the root agent")
-                loaded_skills.append((miniapp_skill, None))
+        if include_user_scoped_tools and (
+            miniapp_skill := load_skill_from_dir(skills_dir / "miniapp")
+        ):
+            logger.info("Mini App skill enabled for the root agent")
+            loaded.append((miniapp_skill, None))
 
-        if loaded_skills:
-            return [McpSkillToolset(skills=loaded_skills)]
-    except ImportError as e:  # pragma: no cover
-        logger.warning("Failed to load skills toolset: %s", e)
-    return []
+        return [McpSkillToolset(skills=loaded)] if loaded else []
+
+    return _load_optional(_load, "Failed to load skills toolset: %s")
 
 
 def _build_weather_tools() -> list[Any]:
-    """Build weather tools."""
-    try:
+    def _load() -> list[Any]:
         from blacki.tools.weather import get_current_weather, get_weather_forecast
 
         return [get_current_weather, get_weather_forecast]
-    except ImportError as e:  # pragma: no cover
-        logger.warning("Failed to load Weather tools: %s", e)
-        return []
+
+    return _load_optional(_load, "Failed to load Weather tools: %s")
 
 
 def _build_tts_tools(*, base_url: str) -> list[Any]:
-    """Build the private Telegram speech-delivery and voice-list tools."""
-    try:
+    def _load() -> list[Any]:
         from blacki.tools.speech import (
             KokoroTtsConfig,
             create_list_speech_voices_tool,
@@ -302,50 +275,46 @@ def _build_tts_tools(*, base_url: str) -> list[Any]:
             create_send_text_to_speech_tool(config),
             create_list_speech_voices_tool(config),
         ]
-    except (ImportError, ValueError) as exc:
-        logger.warning("Kokoro TTS disabled: %s", exc)
-        return []
+
+    return _load_optional(
+        _load, "Kokoro TTS disabled: %s", caught=(ImportError, ValueError)
+    )
 
 
 def _build_user_file_tools() -> list[Any]:
-    """Build private Telegram sender-scoped durable file tools."""
-    try:
+    def _load() -> list[Any]:
         from blacki.tools.user_files import create_user_file_tools
 
         logger.info("Durable R2 file tools enabled for the Telegram root agent")
         return create_user_file_tools()
-    except (ImportError, ValueError) as exc:
-        logger.warning("Durable R2 file tools disabled: %s", exc)
-        return []
+
+    return _load_optional(
+        _load, "Durable R2 file tools disabled: %s", caught=(ImportError, ValueError)
+    )
 
 
 def _build_browser_takeover_tools() -> list[Any]:
-    """Build the private Telegram Agent Browser takeover tool."""
-    try:
+    def _load() -> list[Any]:
         from blacki.tools.browser_takeover import start_browser_takeover
 
         logger.info("Private browser takeover tool enabled for the Telegram root agent")
         return [start_browser_takeover]
-    except ImportError as exc:  # pragma: no cover
-        logger.warning("Private browser takeover tool disabled: %s", exc)
-        return []
+
+    return _load_optional(_load, "Private browser takeover tool disabled: %s")
 
 
 def _build_health_tools() -> list[Any]:
-    """Build the private, read-only Google Health tool."""
-    try:
+    def _load() -> list[Any]:
         from blacki.tools.health import get_health_summary, query_health_data
 
         logger.info("Google Health summary tool enabled for the Telegram root agent")
         return [get_health_summary, query_health_data]
-    except ImportError as exc:  # pragma: no cover
-        logger.warning("Google Health tool disabled: %s", exc)
-        return []
+
+    return _load_optional(_load, "Google Health tool disabled: %s")
 
 
 def _build_declarative_db_tools() -> list[Any]:
-    """Build declarative database tools."""
-    try:
+    def _load() -> list[Any]:
         from blacki.tools.declarative_db import (
             create_custom_table,
             create_query_template,
@@ -361,22 +330,13 @@ def _build_declarative_db_tools() -> list[Any]:
             execute_query_template,
             list_custom_tables_and_templates,
         ]
-    except ImportError as e:  # pragma: no cover
-        logger.warning("Failed to load Declarative DB tools: %s", e)
-        return []
+
+    return _load_optional(_load, "Failed to load Declarative DB tools: %s")
 
 
 def build_tool_config_from_env() -> ToolConfig:
-    """Build tool configuration from environment variables.
-
-    Returns:
-        ToolConfig populated from os.environ.
-    """
-    import os
-
-    skills_dir = skills_directory()
+    """Build tool configuration from environment variables."""
     default_sqlite_path = str(application_data_directory() / "tools.db")
-
     sqlite_path = os.getenv("SQLITE_PATH", "").strip() or default_sqlite_path
     gmail_config = None
     try:
@@ -384,8 +344,6 @@ def build_tool_config_from_env() -> ToolConfig:
     except GmailConfigurationError as exc:
         logger.warning("Gmail API disabled: %s", exc)
     from blacki.browser_takeover import BrowserTakeoverConfig
-
-    browser_takeover_enabled = BrowserTakeoverConfig.from_environment() is not None
 
     def text(name: str) -> str | None:
         return os.getenv(name, "").strip() or None
@@ -398,21 +356,18 @@ def build_tool_config_from_env() -> ToolConfig:
         brave_search_api_key=text("BRAVE_SEARCH_API_KEY"),
         sqlite_path=sqlite_path,
         sandbox_enabled=flag("SANDBOX_ENABLED"),
-        skills_dir=skills_dir,
+        skills_dir=skills_directory(),
         legacy_workout_tools_enabled=flag("LEGACY_WORKOUT_TOOLS_ENABLED"),
         kokoro_tts_base_url=text("KOKORO_TTS_BASE_URL"),
         google_health_enabled=_google_health_configured(),
         gmail_config=gmail_config,
         r2_files_enabled=flag("R2_FILES_ENABLED"),
-        browser_takeover_enabled=browser_takeover_enabled,
+        browser_takeover_enabled=BrowserTakeoverConfig.from_environment() is not None,
     )
 
 
 def _google_health_configured() -> bool:
     """Return whether the optional Google Health configuration is complete."""
-    try:
-        from blacki.health.config import google_health_configured_from_environment
+    from blacki.health.config import google_health_configured_from_environment
 
-        return google_health_configured_from_environment()
-    except ImportError:  # pragma: no cover
-        return False
+    return google_health_configured_from_environment()

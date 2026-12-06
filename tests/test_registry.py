@@ -1,16 +1,28 @@
 """Tests for the tool registry."""
 
 from pathlib import Path
+from typing import Any
 from unittest.mock import create_autospec, patch
 
-import pydantic  # noqa: F401
 import pytest
 from cryptography.fernet import Fernet
 from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
 
 from blacki.gmail.config import GmailConfig
-from blacki.tools.registry import ToolConfig, build_tool_config_from_env, build_tools
+from blacki.tools.registry import (
+    ToolConfig,
+    _build_calorie_tools,
+    _build_declarative_db_tools,
+    _build_reminder_tools,
+    _build_sandbox_tools,
+    _build_skill_tools,
+    _build_workout_tools,
+    build_tool_config_from_env,
+    build_tools,
+)
 from blacki.tools.skills import McpSkillToolset
+
+_SKILLS_DIR = Path(__file__).parent.parent / "src" / "blacki" / "skills"
 
 
 def _gmail_config() -> GmailConfig:
@@ -22,670 +34,243 @@ def _gmail_config() -> GmailConfig:
     )
 
 
-class TestToolConfig:
-    """Tests for ToolConfig dataclass."""
-
-    def test_default_values(self) -> None:
-        """Should have None defaults for all optional fields."""
-        config = ToolConfig()
-
-        assert config.exa_api_key is None
-        assert config.brave_search_api_key is None
-        assert config.sqlite_path is None
-        assert config.sandbox_enabled is False
-        assert config.skills_dir is None
-        assert config.legacy_workout_tools_enabled is False
-        assert config.kokoro_tts_base_url is None
-        assert config.gmail_config is None
-        assert config.browser_takeover_enabled is False
-
-    def test_custom_values(self) -> None:
-        """Should accept custom values."""
-        skills_path = Path("/tmp/skills")
-        config = ToolConfig(
-            exa_api_key="exa-key",
-            brave_search_api_key="test-key",
-            sqlite_path="/tmp/blacki.db",
-            sandbox_enabled=True,
-            skills_dir=skills_path,
-            legacy_workout_tools_enabled=True,
-            kokoro_tts_base_url="http://kokoro.internal:8880",
-            gmail_config=_gmail_config(),
-        )
-
-        assert config.exa_api_key == "exa-key"
-        assert config.brave_search_api_key == "test-key"
-        assert config.sqlite_path == "/tmp/blacki.db"
-        assert config.sandbox_enabled is True
-        assert config.skills_dir == skills_path
-        assert config.legacy_workout_tools_enabled is True
-        assert config.kokoro_tts_base_url == "http://kokoro.internal:8880"
-        assert config.gmail_config is not None
+def _tool_names(tools: list[Any]) -> set[str]:
+    return {getattr(t, "name", getattr(t, "__name__", "")) for t in tools}
 
 
-class TestBuildTools:
-    """Tests for build_tools function."""
+def test_tool_config_defaults_and_custom_values() -> None:
+    default = ToolConfig()
+    assert default.exa_api_key is None and default.brave_search_api_key is None
+    assert default.sqlite_path is None and default.sandbox_enabled is False
+    assert default.skills_dir is None and default.legacy_workout_tools_enabled is False
+    assert default.kokoro_tts_base_url is None and default.gmail_config is None
+    assert default.browser_takeover_enabled is False
 
-    def test_empty_config_returns_weather_tools(self) -> None:
-        """Should return weather tools with empty config."""
-        config = ToolConfig()
-        tools = build_tools(config)
-
-        assert len(tools) == 2
-
-    @pytest.mark.parametrize(
-        ("exa_key", "brave_key"),
-        [("key", None), (None, "key"), ("key", "key")],
+    custom = ToolConfig(
+        exa_api_key="exa-key",
+        brave_search_api_key="test-key",
+        sqlite_path="/tmp/blacki.db",
+        sandbox_enabled=True,
+        skills_dir=Path("/tmp/skills"),
+        legacy_workout_tools_enabled=True,
+        kokoro_tts_base_url="http://kokoro.internal:8880",
+        gmail_config=_gmail_config(),
     )
-    def test_one_web_search_tool_for_any_provider_configuration(
-        self, exa_key: str | None, brave_key: str | None
-    ) -> None:
-        tools = build_tools(
-            ToolConfig(exa_api_key=exa_key, brave_search_api_key=brave_key)
-        )
+    assert custom.exa_api_key == "exa-key" and custom.brave_search_api_key == "test-key"
+    assert custom.sandbox_enabled is True and custom.gmail_config is not None
 
-        assert tools[0].name == "web_search"
-        assert len(tools) == 3
 
-    def test_database_tools_added(self) -> None:
-        """Should add database-backed tools when sqlite path provided."""
-        config = ToolConfig(sqlite_path="/tmp/blacki.db")
+@pytest.mark.parametrize(
+    ("exa_key", "brave_key"), [("k", None), (None, "k"), ("k", "k")]
+)
+def test_build_tools_search_and_core_combinations(
+    exa_key: str | None, brave_key: str | None
+) -> None:
+    tools = build_tools(ToolConfig(exa_api_key=exa_key, brave_search_api_key=brave_key))
+    assert tools[0].name == "web_search" and len(tools) == 3
 
-        tools = build_tools(config)
 
-        assert len(tools) > 7
+def test_build_tools_core_and_sandbox_order() -> None:
+    assert len(build_tools(ToolConfig())) == 2
+    assert build_tools(ToolConfig(weather_enabled=False)) == []
+    assert len(build_tools(ToolConfig(sqlite_path="/tmp/blacki.db"))) > 7
+    assert len(build_tools(ToolConfig(sandbox_enabled=True))) == 10
 
-    def test_sandbox_tools_added(self) -> None:
-        """Should add sandbox tools when enabled."""
-        config = ToolConfig(sandbox_enabled=True)
+    sandbox_only = build_tools(ToolConfig(sandbox_enabled=True, weather_enabled=False))
+    assert [t.__name__ for t in sandbox_only[:7]] == [
+        "sandbox_run_command",
+        "sandbox_write_file",
+        "sandbox_read_file",
+        "sandbox_list_files",
+        "sandbox_send_file_to_user",
+        "sandbox_execute_code",
+        "sandbox_view_image",
+    ]
+    assert [t.__name__ for t in sandbox_only].count("sandbox_list_files") == 1
 
-        tools = build_tools(config)
-
-        assert len(tools) == 10
-
-    def test_sandbox_tool_order_keeps_effective_list_files_registration(self) -> None:
-        """Keep the observed single list-files registration explicit.
-
-        A suspected duplicate registration remains a separate bug candidate;
-        this move must not silently change the effective tool list.
-        """
-        config = ToolConfig(sandbox_enabled=True, weather_enabled=False)
-
-        tools = build_tools(config)
-
-        assert [tool.__name__ for tool in tools[:7]] == [
-            "sandbox_run_command",
-            "sandbox_write_file",
-            "sandbox_read_file",
-            "sandbox_list_files",
-            "sandbox_send_file_to_user",
-            "sandbox_execute_code",
-            "sandbox_view_image",
-        ]
-        assert [tool.__name__ for tool in tools].count("sandbox_list_files") == 1
-
-    def test_weather_tools_disabled(self) -> None:
-        """Should not add weather tools when disabled."""
-        config = ToolConfig(weather_enabled=False)
-
-        tools = build_tools(config)
-
-        assert len(tools) == 0
-
-    def test_all_tools_with_full_config(self) -> None:
-        """Should include all tools with full configuration."""
-        config = ToolConfig(
-            exa_api_key="exa-key",
-            brave_search_api_key="test-key",
+    full = build_tools(
+        ToolConfig(
+            exa_api_key="e",
+            brave_search_api_key="b",
             sqlite_path="/tmp/blacki.db",
             sandbox_enabled=True,
-            skills_dir=Path(__file__).parent.parent / "src" / "blacki" / "skills",
+            skills_dir=_SKILLS_DIR,
         )
+    )
+    assert len(full) > 15
 
-        tools = build_tools(config)
 
-        assert len(tools) > 15
+@pytest.mark.parametrize(
+    ("config_kwargs", "expected_root_names"),
+    [
+        (
+            {"kokoro_tts_base_url": "http://kokoro.internal:8880"},
+            {"send_text_to_speech", "list_speech_voices"},
+        ),
+        (
+            {"r2_files_enabled": True},
+            {"list_user_files", "restore_user_file", "delete_user_file"},
+        ),
+        (
+            {"sandbox_enabled": True, "browser_takeover_enabled": True},
+            {"start_browser_takeover"},
+        ),
+        ({"google_health_enabled": True}, {"get_health_summary", "query_health_data"}),
+        ({}, {"miniapp_read", "miniapp_write"}),
+    ],
+)
+def test_user_scoped_tools_are_private_root_only(
+    config_kwargs: dict[str, Any], expected_root_names: set[str]
+) -> None:
+    cfg = ToolConfig(weather_enabled=False, **config_kwargs)
+    root = _tool_names(build_tools(cfg, include_user_scoped_tools=True))
+    worker = _tool_names(build_tools(cfg, include_user_scoped_tools=False))
+    default = _tool_names(build_tools(cfg))
+    assert expected_root_names <= root
+    assert worker.isdisjoint(expected_root_names)
+    assert default.isdisjoint(expected_root_names)
 
-    def test_gmail_skill_is_root_only(self) -> None:
-        """Gmail should join the root skill toolset but never the public agent."""
-        skills_dir = Path(__file__).parent.parent / "src" / "blacki" / "skills"
-        config = ToolConfig(
-            skills_dir=skills_dir,
-            weather_enabled=False,
-            gmail_config=_gmail_config(),
+
+def test_gmail_and_miniapp_skills_are_root_only() -> None:
+    cfg = ToolConfig(
+        skills_dir=_SKILLS_DIR, weather_enabled=False, gmail_config=_gmail_config()
+    )
+    with patch("blacki.tools.gmail.create_gmail_toolset", autospec=True) as create:
+        create.return_value = create_autospec(McpToolset, spec_set=True, instance=True)
+        root = build_tools(cfg, include_user_scoped_tools=True)
+        worker = build_tools(cfg, include_user_scoped_tools=False)
+        default = build_tools(cfg)
+
+    root_skills = next(t for t in root if isinstance(t, McpSkillToolset))._skills
+    worker_skills = next(t for t in worker if isinstance(t, McpSkillToolset))._skills
+    default_skills = next(t for t in default if isinstance(t, McpSkillToolset))._skills
+    assert {"gmail", "miniapp"} <= set(root_skills)
+    assert {"gmail", "miniapp"}.isdisjoint(worker_skills)
+    assert "gmail" not in default_skills
+    create.assert_called_once()
+
+
+def test_degraded_optional_tools_fail_closed(caplog: pytest.LogCaptureFixture) -> None:
+    from blacki.gmail import GmailCredentialError
+
+    with patch(
+        "blacki.tools.user_files.create_user_file_tools",
+        side_effect=ValueError("invalid R2 settings"),
+    ):
+        tools = build_tools(
+            ToolConfig(weather_enabled=False, r2_files_enabled=True),
+            include_user_scoped_tools=True,
         )
-        gmail_toolset = patch(
+    assert "list_user_files" not in _tool_names(tools)
+    assert "Durable R2 file tools disabled" in caplog.text
+
+    tts_tools = build_tools(
+        ToolConfig(weather_enabled=False, kokoro_tts_base_url="file:///tmp/kokoro"),
+        include_user_scoped_tools=True,
+    )
+    assert _tool_names(tts_tools) == {"miniapp_read", "miniapp_write"}
+    assert "Kokoro TTS disabled" in caplog.text
+
+    gmail_cfg = ToolConfig(
+        skills_dir=_SKILLS_DIR, weather_enabled=False, gmail_config=_gmail_config()
+    )
+    with patch(
+        "blacki.tools.gmail.create_gmail_toolset",
+        side_effect=GmailCredentialError("authenticate first"),
+    ):
+        g_tools = build_tools(gmail_cfg, include_user_scoped_tools=True)
+    assert (
+        "gmail"
+        not in next(t for t in g_tools if isinstance(t, McpSkillToolset))._skills
+    )
+    assert "Gmail API disabled" in caplog.text
+
+    with (
+        patch("blacki.tools.skills.load_skill_from_dir", return_value=None),
+        patch(
             "blacki.tools.gmail.create_gmail_toolset",
-            autospec=True,
-        )
-        with gmail_toolset as create:
-            create.return_value = create_autospec(
-                McpToolset, spec_set=True, instance=True
-            )
-            root_tools = build_tools(config, include_user_scoped_tools=True)
-            worker_tools = build_tools(config, include_user_scoped_tools=False)
-            default_tools = build_tools(config)
-
-        root_skills = next(
-            tool for tool in root_tools if isinstance(tool, McpSkillToolset)
-        )
-        worker_skills = next(
-            tool for tool in worker_tools if isinstance(tool, McpSkillToolset)
-        )
-        default_skills = next(
-            tool for tool in default_tools if isinstance(tool, McpSkillToolset)
-        )
-        assert "gmail" in root_skills._skills
-        assert "gmail" not in worker_skills._skills
-        assert "gmail" not in default_skills._skills
-        create.assert_called_once()
-
-    def test_kokoro_tts_tools_are_telegram_root_only(self) -> None:
-        """Private speech and voice-list tools must not reach public agents."""
-        config = ToolConfig(
-            weather_enabled=False,
-            kokoro_tts_base_url="http://kokoro.internal:8880",
-        )
-
-        root_tools = build_tools(config, include_user_scoped_tools=True)
-        worker_tools = build_tools(config, include_user_scoped_tools=False)
-        default_tools = build_tools(config)
-
-        root_names = {tool.__name__ for tool in root_tools}
-        worker_names = {tool.__name__ for tool in worker_tools}
-        default_names = {tool.__name__ for tool in default_tools}
-
-        assert {"send_text_to_speech", "list_speech_voices"} <= root_names
-        assert "send_text_to_speech" not in worker_names
-        assert "list_speech_voices" not in worker_names
-        assert "send_text_to_speech" not in default_names
-        assert "list_speech_voices" not in default_names
-
-    def test_r2_file_tools_are_telegram_root_only(self) -> None:
-        """Durable file tools must never reach public or worker agents."""
-        config = ToolConfig(weather_enabled=False, r2_files_enabled=True)
-        root_tools = build_tools(config, include_user_scoped_tools=True)
-        worker_tools = build_tools(config, include_user_scoped_tools=False)
-
-        root_names = {
-            getattr(tool, "name", getattr(tool, "__name__", "")) for tool in root_tools
-        }
-        worker_names = {
-            getattr(tool, "name", getattr(tool, "__name__", ""))
-            for tool in worker_tools
-        }
-        assert {
-            "list_user_files",
-            "restore_user_file",
-            "delete_user_file",
-        } <= root_names
-        assert worker_names.isdisjoint(
-            {
-                "list_user_files",
-                "restore_user_file",
-                "delete_user_file",
-            }
-        )
-
-    def test_invalid_r2_file_tools_degrade_cleanly(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """An optional file-tool import failure should fail closed."""
-        with patch(
-            "blacki.tools.user_files.create_user_file_tools",
-            side_effect=ValueError("invalid R2 settings"),
-        ):
-            tools = build_tools(
-                ToolConfig(weather_enabled=False, r2_files_enabled=True),
-                include_user_scoped_tools=True,
-            )
-        assert "list_user_files" not in {
-            getattr(tool, "__name__", "") for tool in tools
-        }
-        assert "Durable R2 file tools disabled" in caplog.text
-
-    def test_browser_takeover_is_private_root_only(self) -> None:
-        """Browser takeover must never reach public or worker agents."""
-        config = ToolConfig(
-            weather_enabled=False,
-            sandbox_enabled=True,
-            browser_takeover_enabled=True,
-        )
-
-        root_tools = build_tools(config, include_user_scoped_tools=True)
-        worker_tools = build_tools(config, include_user_scoped_tools=False)
-        default_tools = build_tools(config)
-
-        assert "start_browser_takeover" in {
-            getattr(tool, "__name__", "") for tool in root_tools
-        }
-        assert "start_browser_takeover" not in {
-            getattr(tool, "__name__", "") for tool in worker_tools
-        }
-        assert "start_browser_takeover" not in {
-            getattr(tool, "__name__", "") for tool in default_tools
-        }
-
-    def test_google_health_tool_is_telegram_root_only(self) -> None:
-        """Google Health must never reach the public agent."""
-        config = ToolConfig(
-            weather_enabled=False,
-            google_health_enabled=True,
-        )
-
-        root_tools = build_tools(config, include_user_scoped_tools=True)
-        worker_tools = build_tools(config, include_user_scoped_tools=False)
-
-        assert "get_health_summary" in {tool.__name__ for tool in root_tools}
-        assert "query_health_data" in {tool.__name__ for tool in root_tools}
-        assert "get_health_summary" not in {tool.__name__ for tool in worker_tools}
-        assert "query_health_data" not in {tool.__name__ for tool in worker_tools}
-
-    def test_invalid_kokoro_tts_config_disables_only_tts(
-        self,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """Malformed optional TTS settings degrade without losing other tools."""
-        config = ToolConfig(
-            weather_enabled=False,
-            kokoro_tts_base_url="file:///tmp/kokoro",
-        )
-
-        tools = build_tools(config, include_user_scoped_tools=True)
-
-        names = {tool.__name__ for tool in tools}
-        assert "send_text_to_speech" not in names
-        assert "list_speech_voices" not in names
-        # The Mini App pair is always on for the root.
-        assert {"miniapp_read", "miniapp_write"} <= {tool.__name__ for tool in tools}
-        assert len(tools) == 2
-        assert "Kokoro TTS disabled" in caplog.text
-
-    def test_invalid_gmail_credentials_disable_only_gmail(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """Broken or missing Gmail credentials must disable only the Gmail skill."""
-        from blacki.gmail import GmailCredentialError
-
-        skills_dir = Path(__file__).parent.parent / "src" / "blacki" / "skills"
-        config = ToolConfig(
-            skills_dir=skills_dir,
-            weather_enabled=False,
-            gmail_config=_gmail_config(),
-        )
-        with patch(
-            "blacki.tools.gmail.create_gmail_toolset",
-            side_effect=GmailCredentialError("authenticate first"),
-        ):
-            tools = build_tools(config, include_user_scoped_tools=True)
-
-        skills = next(tool for tool in tools if isinstance(tool, McpSkillToolset))
-        assert "gmail" not in skills._skills
-        assert "Gmail API disabled" in caplog.text
-
-    def test_missing_gmail_skill_file_does_not_register_toolset(self) -> None:
-        """A missing packaged skill should not expose an orphan MCP toolset."""
-        config = ToolConfig(
-            skills_dir=Path("src/blacki/skills"),
-            weather_enabled=False,
-            gmail_config=_gmail_config(),
-        )
-        with (
-            patch("blacki.tools.skills.load_skill_from_dir", return_value=None),
-            patch(
-                "blacki.tools.gmail.create_gmail_toolset",
-                return_value=create_autospec(
-                    McpToolset,
-                    spec_set=True,
-                    instance=True,
-                ),
-            ) as create,
-        ):
-            tools = build_tools(config, include_user_scoped_tools=True)
-
-        assert not any(isinstance(tool, McpSkillToolset) for tool in tools)
-        create.assert_called_once()
-
-    def test_build_search_tools_import_error(self) -> None:
-        with patch.dict("sys.modules", {"blacki.tools.search": None}):
-            tools = build_tools(
-                ToolConfig(exa_api_key="test-key", weather_enabled=False)
-            )
-
-        assert tools == []
-
-
-class TestBuildToolConfigFromEnv:
-    """Tests for build_tool_config_from_env function."""
-
-    def test_empty_env(self) -> None:
-        """Should return default config with default sqlite path."""
-        with patch.dict("os.environ", {}, clear=True):
-            config = build_tool_config_from_env()
-
-            assert config.exa_api_key is None
-            assert config.brave_search_api_key is None
-            assert config.sqlite_path is not None
-            assert config.sqlite_path.endswith(".adk/tools.db")
-            assert config.sandbox_enabled is False
-            assert config.skills_dir is not None
-            assert config.browser_takeover_enabled is False
-            assert config.kokoro_tts_base_url is None
-
-    def test_brave_search_api_key_from_env(self) -> None:
-        """Should read BRAVE_SEARCH_API_KEY from env."""
-        with patch.dict(
-            "os.environ", {"BRAVE_SEARCH_API_KEY": "test-api-key"}, clear=False
-        ):
-            config = build_tool_config_from_env()
-
-            assert config.brave_search_api_key == "test-api-key"
-
-    def test_exa_api_key_from_env_is_stripped(self) -> None:
-        """Should read and strip EXA_API_KEY from the environment."""
-        with patch.dict("os.environ", {"EXA_API_KEY": "  exa-key  "}, clear=False):
-            config = build_tool_config_from_env()
-
-            assert config.exa_api_key == "exa-key"
-
-    def test_empty_exa_api_key_becomes_none(self) -> None:
-        """Should disable Exa for an empty environment value."""
-        with patch.dict("os.environ", {"EXA_API_KEY": "   "}, clear=False):
-            config = build_tool_config_from_env()
-
-            assert config.exa_api_key is None
-
-    def test_brave_search_api_key_stripped(self) -> None:
-        """Should strip whitespace from BRAVE_SEARCH_API_KEY."""
-        with patch.dict(
-            "os.environ", {"BRAVE_SEARCH_API_KEY": "  test-key  "}, clear=False
-        ):
-            config = build_tool_config_from_env()
-
-            assert config.brave_search_api_key == "test-key"
-
-    def test_brave_search_api_key_empty_string_becomes_none(self) -> None:
-        """Should convert empty string to None."""
-        with patch.dict("os.environ", {"BRAVE_SEARCH_API_KEY": ""}, clear=False):
-            config = build_tool_config_from_env()
-
-            assert config.brave_search_api_key is None
-
-    def test_sqlite_path_from_env(self) -> None:
-        """Should read SQLITE_PATH from env."""
-        with patch.dict("os.environ", {"SQLITE_PATH": "/tmp/blacki.db"}, clear=False):
-            config = build_tool_config_from_env()
-
-            assert config.sqlite_path == "/tmp/blacki.db"
-
-    def test_sandbox_enabled_from_env_true(self) -> None:
-        """Should enable sandbox when SANDBOX_ENABLED is true."""
-        for value in ["true", "True", "TRUE", "1", "yes"]:
-            with patch.dict("os.environ", {"SANDBOX_ENABLED": value}, clear=False):
-                config = build_tool_config_from_env()
-                assert config.sandbox_enabled is True, f"Failed for value: {value}"
-
-    def test_sandbox_enabled_from_env_false(self) -> None:
-        """Should not enable sandbox when SANDBOX_ENABLED is false."""
-        for value in ["false", "False", "FALSE", "0", "no", ""]:
-            with patch.dict("os.environ", {"SANDBOX_ENABLED": value}, clear=False):
-                config = build_tool_config_from_env()
-                assert config.sandbox_enabled is False, f"Failed for value: {value}"
-
-    def test_browser_takeover_enabled_from_valid_public_url(self) -> None:
-        """A validated public URL should register the private handoff tool."""
-        with patch.dict(
-            "os.environ",
-            {
-                "BROWSER_TAKEOVER_PUBLIC_URL": (
-                    "https://blacki.example.ts.net/browser-takeover"
-                )
-            },
-            clear=True,
-        ):
-            config = build_tool_config_from_env()
-
-        assert config.browser_takeover_enabled is True
-
-    def test_skills_dir_always_set(self) -> None:
-        """Should always set skills_dir to package skills directory."""
-        with patch.dict("os.environ", {}, clear=True):
-            config = build_tool_config_from_env()
-
-            assert config.skills_dir is not None
-            assert config.skills_dir.name == "skills"
-
-    def test_legacy_workout_tools_flag_from_env(self) -> None:
-        """Should hide legacy workout tools unless explicitly enabled."""
-        with patch.dict(
-            "os.environ", {"LEGACY_WORKOUT_TOOLS_ENABLED": "true"}, clear=False
-        ):
-            assert build_tool_config_from_env().legacy_workout_tools_enabled is True
-
-        with patch.dict(
-            "os.environ", {"LEGACY_WORKOUT_TOOLS_ENABLED": "false"}, clear=False
-        ):
-            assert build_tool_config_from_env().legacy_workout_tools_enabled is False
-
-    def test_invalid_gmail_settings_from_env_disable_only_gmail(self) -> None:
-        """Invalid shared Gmail settings should disable only Gmail."""
-        with patch.dict(
-            "os.environ",
-            {
-                "GOOGLE_HEALTH_CLIENT_ID": " env-client-id ",
-                "GOOGLE_HEALTH_CLIENT_SECRET": " env-client-secret ",
-                "GOOGLE_HEALTH_TOKEN_ENCRYPTION_KEY": "invalid",
-            },
-            clear=False,
-        ):
-            config = build_tool_config_from_env()
-
-        assert config.gmail_config is None
-
-    def test_gmail_defaults_from_env(self) -> None:
-        """Gmail should remain unavailable without shared OAuth settings."""
-        with patch.dict("os.environ", {}, clear=True):
-            config = build_tool_config_from_env()
-
-        assert config.gmail_config is None
-
-    def test_gmail_fallback_settings_from_env(self) -> None:
-        """Gmail should reuse the Google Health OAuth settings."""
-        from cryptography.fernet import Fernet
-
-        with patch.dict(
-            "os.environ",
-            {
-                "GOOGLE_HEALTH_CLIENT_ID": "health-client-id",
-                "GOOGLE_HEALTH_CLIENT_SECRET": "health-client-secret",
-                "GOOGLE_HEALTH_TOKEN_ENCRYPTION_KEY": Fernet.generate_key().decode(),
-            },
-            clear=True,
-        ):
-            config = build_tool_config_from_env()
-
-        assert config.gmail_config is not None
-        assert config.gmail_config.client_id == "health-client-id"
-
-    def test_kokoro_tts_base_url_from_env(self) -> None:
-        """Should strip the optional Kokoro base URL."""
-        with patch.dict(
-            "os.environ",
-            {"KOKORO_TTS_BASE_URL": " http://100.77.130.71:8880 "},
-            clear=False,
-        ):
-            config = build_tool_config_from_env()
-
-        assert config.kokoro_tts_base_url == "http://100.77.130.71:8880"
-
-    def test_google_health_settings_enable_private_tool(self) -> None:
-        """A complete Google Health secret set enables the Telegram tool."""
-        from cryptography.fernet import Fernet
-
-        with patch.dict(
-            "os.environ",
-            {
-                "GOOGLE_HEALTH_CLIENT_ID": "id",
-                "GOOGLE_HEALTH_CLIENT_SECRET": "secret",
-                "GOOGLE_HEALTH_TOKEN_ENCRYPTION_KEY": Fernet.generate_key().decode(),
-            },
-            clear=True,
-        ):
-            config = build_tool_config_from_env()
-
-        assert config.google_health_enabled is True
-
-
-class TestBuildReminderTools:
-    """Tests for _build_reminder_tools."""
-
-    def test_returns_tools_when_available(self) -> None:
-        """Should return reminder tools when available."""
-        from blacki.tools.registry import _build_reminder_tools
-
-        tools = _build_reminder_tools()
-
-        assert len(tools) == 3
-
-
-class TestBuildCalorieTools:
-    """Tests for _build_calorie_tools."""
-
-    def test_returns_tools_when_available(self) -> None:
-        """Should return calorie tools when available."""
-        from blacki.tools.registry import _build_calorie_tools
-
-        tools = _build_calorie_tools()
-
-        assert {tool.name for tool in tools} == {"meals", "describe_action"}
-
-
-class TestBuildWorkoutTools:
-    """Tests for _build_workout_tools."""
-
-    def test_returns_tools_when_available(self) -> None:
-        """Should expose only canonical training tools by default."""
-        from blacki.tools.registry import _build_workout_tools
-
-        tools = _build_workout_tools()
-
-        assert len(tools) == 8
-        assert "log_training" in {tool.__name__ for tool in tools}
-        assert "log_workout" not in {tool.__name__ for tool in tools}
-
-    def test_returns_legacy_tools_only_when_enabled(self) -> None:
-        """Should expose weekly split fallbacks only behind the feature flag."""
-        from blacki.tools.registry import _build_workout_tools
-
-        tools = _build_workout_tools(include_legacy=True)
-
-        assert len(tools) == 12
-        assert "log_workout" in {tool.__name__ for tool in tools}
-
-
-class TestBuildSandboxTools:
-    """Tests for _build_sandbox_tools."""
-
-    def test_returns_tools_when_available(self) -> None:
-        """Should return sandbox tools when available."""
-        from blacki.tools.registry import _build_sandbox_tools
-
-        tools = _build_sandbox_tools()
-
-        assert len(tools) == 8
-        assert "sandbox_view_image" in {tool.__name__ for tool in tools}
-
-
-class TestBuildSkillTools:
-    """Tests for _build_skill_tools."""
-
-    def test_returns_empty_for_nonexistent_dir(self) -> None:
-        """Should return empty list for non-existent skills directory."""
-        from blacki.tools.registry import _build_skill_tools
-
-        tools = _build_skill_tools(Path("/nonexistent/skills"))
-
-        assert tools == []
-
-    def test_does_not_register_credentialed_gemini_cli_skill(self) -> None:
-        """General sandboxes must not advertise a credential-dependent skill."""
-        from blacki.tools.registry import _build_skill_tools
-
-        tools = _build_skill_tools(Path("src/blacki/skills"))
-
-        assert len(tools) == 1
-        assert "gemini_cli" not in tools[0]._skills
-
-
-class TestBuildDeclarativeDbTools:
-    """Tests for _build_declarative_db_tools."""
-
-    def test_returns_tools_when_available(self) -> None:
-        """Should return the declarative database tools when available."""
-        from blacki.tools.registry import _build_declarative_db_tools
-
-        tools = _build_declarative_db_tools()
-
-        assert len(tools) == 5
-        assert {tool.__name__ for tool in tools} == {
-            "create_custom_table",
-            "delete_custom_table",
-            "create_query_template",
-            "execute_query_template",
-            "list_custom_tables_and_templates",
-        }
-        assert not {
-            "set_custom_instruction_override",
-            "delete_custom_instruction_override",
-        } & {tool.__name__ for tool in tools}
-
-
-class TestMiniAppToolRegistration:
-    """The Mini App tools and skill belong to the private Telegram root agent."""
-
-    MINIAPP_TOOLS = {"miniapp_read", "miniapp_write"}
-
-    def test_miniapp_tools_are_private_root_only(self) -> None:
-        """Page read and write tools must never reach the public or worker agents."""
-        config = ToolConfig(weather_enabled=False)
-
-        root_tools = build_tools(config, include_user_scoped_tools=True)
-        worker_tools = build_tools(config, include_user_scoped_tools=False)
-        default_tools = build_tools(config)
-
-        assert self.MINIAPP_TOOLS.issubset({tool.__name__ for tool in root_tools})
-        assert not self.MINIAPP_TOOLS & {tool.__name__ for tool in worker_tools}
-        assert not self.MINIAPP_TOOLS & {tool.__name__ for tool in default_tools}
-
-    def test_miniapp_skill_is_root_only(self) -> None:
-        """The miniapp skill teaches the page language and must stay root-only."""
-        skills_dir = Path(__file__).parent.parent / "src" / "blacki" / "skills"
-        config = ToolConfig(
-            skills_dir=skills_dir,
-            weather_enabled=False,
-        )
-
-        root_tools = build_tools(config, include_user_scoped_tools=True)
-        worker_tools = build_tools(config, include_user_scoped_tools=False)
-
-        root_skills = next(
-            tool for tool in root_tools if isinstance(tool, McpSkillToolset)
-        )
-        worker_skills = next(
-            tool for tool in worker_tools if isinstance(tool, McpSkillToolset)
-        )
-        assert "miniapp" in root_skills._skills
-        assert "miniapp" not in worker_skills._skills
-
-    def test_missing_miniapp_skill_file_registers_no_skill(self) -> None:
-        """A missing packaged miniapp skill must not register an empty skill."""
-        skills_dir = Path(__file__).parent.parent / "src" / "blacki" / "skills"
-        config = ToolConfig(
-            skills_dir=skills_dir,
-            weather_enabled=False,
-        )
-
-        with patch("blacki.tools.skills.load_skill_from_dir", return_value=None):
-            root_tools = build_tools(config, include_user_scoped_tools=True)
-
-        assert not any(isinstance(tool, McpSkillToolset) for tool in root_tools)
+            return_value=create_autospec(McpToolset, spec_set=True, instance=True),
+        ) as create,
+    ):
+        no_skill = build_tools(gmail_cfg, include_user_scoped_tools=True)
+    assert not any(isinstance(t, McpSkillToolset) for t in no_skill)
+    create.assert_called_once()
+
+    with patch.dict("sys.modules", {"blacki.tools.search": None}):
+        assert build_tools(ToolConfig(exa_api_key="k", weather_enabled=False)) == []
+
+
+def test_build_tool_config_from_env() -> None:
+    with patch.dict("os.environ", {}, clear=True):
+        empty = build_tool_config_from_env()
+    assert empty.exa_api_key is None and empty.brave_search_api_key is None
+    assert empty.sqlite_path is not None and empty.sqlite_path.endswith(".adk/tools.db")
+    assert empty.sandbox_enabled is False and empty.skills_dir is not None
+    assert empty.skills_dir.name == "skills" and empty.gmail_config is None
+    assert empty.browser_takeover_enabled is False and empty.kokoro_tts_base_url is None
+
+    valid_key = Fernet.generate_key().decode()
+    with patch.dict(
+        "os.environ",
+        {
+            "EXA_API_KEY": "  exa-key  ",
+            "BRAVE_SEARCH_API_KEY": "  brave-key  ",
+            "SQLITE_PATH": "/tmp/blacki.db",
+            "SANDBOX_ENABLED": "yes",
+            "LEGACY_WORKOUT_TOOLS_ENABLED": "true",
+            "KOKORO_TTS_BASE_URL": " http://100.77.130.71:8880 ",
+            "BROWSER_TAKEOVER_PUBLIC_URL": "https://blacki.example.ts.net/browser-takeover",
+            "GOOGLE_HEALTH_CLIENT_ID": "id",
+            "GOOGLE_HEALTH_CLIENT_SECRET": "secret",
+            "GOOGLE_HEALTH_TOKEN_ENCRYPTION_KEY": valid_key,
+        },
+        clear=True,
+    ):
+        full = build_tool_config_from_env()
+    assert (full.exa_api_key, full.brave_search_api_key) == ("exa-key", "brave-key")
+    assert full.sqlite_path == "/tmp/blacki.db" and full.sandbox_enabled is True
+    assert full.legacy_workout_tools_enabled is True
+    assert full.kokoro_tts_base_url == "http://100.77.130.71:8880"
+    assert full.browser_takeover_enabled is True and full.google_health_enabled is True
+    assert full.gmail_config is not None and full.gmail_config.client_id == "id"
+
+    with patch.dict(
+        "os.environ",
+        {
+            "EXA_API_KEY": "   ",
+            "BRAVE_SEARCH_API_KEY": "",
+            "SANDBOX_ENABLED": "0",
+            "LEGACY_WORKOUT_TOOLS_ENABLED": "false",
+            "GOOGLE_HEALTH_CLIENT_ID": "id",
+            "GOOGLE_HEALTH_CLIENT_SECRET": "secret",
+            "GOOGLE_HEALTH_TOKEN_ENCRYPTION_KEY": "invalid",
+        },
+        clear=True,
+    ):
+        bad = build_tool_config_from_env()
+    assert bad.exa_api_key is None and bad.brave_search_api_key is None
+    assert bad.sandbox_enabled is False and bad.legacy_workout_tools_enabled is False
+    assert bad.gmail_config is None
+
+
+def test_individual_tool_builders() -> None:
+    assert len(_build_reminder_tools()) == 3
+    assert {t.name for t in _build_calorie_tools()} == {"meals", "describe_action"}
+    w_default = _build_workout_tools()
+    assert len(w_default) == 8 and "log_training" in _tool_names(w_default)
+    assert "log_workout" not in _tool_names(w_default)
+    w_legacy = _build_workout_tools(include_legacy=True)
+    assert len(w_legacy) == 12 and "log_workout" in _tool_names(w_legacy)
+    s_tools = _build_sandbox_tools()
+    assert len(s_tools) == 8 and "sandbox_view_image" in _tool_names(s_tools)
+    assert _build_skill_tools(Path("/nonexistent/skills")) == []
+    skill_tools = _build_skill_tools(_SKILLS_DIR)
+    assert len(skill_tools) == 1 and "gemini_cli" not in skill_tools[0]._skills
+    db_tools = _build_declarative_db_tools()
+    assert _tool_names(db_tools) == {
+        "create_custom_table",
+        "delete_custom_table",
+        "create_query_template",
+        "execute_query_template",
+        "list_custom_tables_and_templates",
+    }

@@ -35,10 +35,7 @@ class CloudflareWhisperTranscriber:
     """Call Cloudflare's hosted Whisper model with transient audio bytes."""
 
     config: CloudflareWhisperConfig
-    http_transport: httpx.AsyncBaseTransport | None = field(
-        default=None,
-        repr=False,
-    )
+    http_transport: httpx.AsyncBaseTransport | None = field(default=None, repr=False)
     _client: httpx.AsyncClient | None = field(default=None, init=False, repr=False)
     _semaphore: asyncio.Semaphore = field(
         default_factory=lambda: asyncio.Semaphore(
@@ -68,14 +65,12 @@ class CloudflareWhisperTranscriber:
         )
 
     def _get_client(self) -> httpx.AsyncClient:
-        """Return the shared HTTP client, creating it lazily."""
         if self._client is None:
-            timeout = httpx.Timeout(
-                CLOUDFLARE_WHISPER_READ_TIMEOUT_SECONDS,
-                connect=CLOUDFLARE_WHISPER_CONNECT_TIMEOUT_SECONDS,
-            )
             self._client = httpx.AsyncClient(
-                timeout=timeout,
+                timeout=httpx.Timeout(
+                    CLOUDFLARE_WHISPER_READ_TIMEOUT_SECONDS,
+                    connect=CLOUDFLARE_WHISPER_CONNECT_TIMEOUT_SECONDS,
+                ),
                 follow_redirects=False,
                 transport=self.http_transport,
             )
@@ -112,11 +107,9 @@ class CloudflareWhisperTranscriber:
             raise CloudflareWhisperError(
                 "Cloudflare returned an unsuccessful transcription response"
             )
-
         result = body.get("result")
         if not isinstance(result, dict):
             raise CloudflareWhisperError("Cloudflare returned no transcription result")
-
         text = result.get("text")
         if not isinstance(text, str) or not text.strip():
             raise CloudflareWhisperError("Cloudflare returned an empty transcription")
@@ -124,7 +117,6 @@ class CloudflareWhisperTranscriber:
 
     async def close(self) -> None:
         """Close the shared HTTP client if a transcription created it."""
-        client = self._client
-        self._client = None
+        client, self._client = self._client, None
         if client is not None:
             await client.aclose()

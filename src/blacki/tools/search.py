@@ -48,14 +48,18 @@ async def _get_shared_exa_search_client() -> httpx.AsyncClient:
         return _exa_search_client
 
 
+_EXA_STATUS_ERRORS = {
+    401: "Invalid EXA_API_KEY. Check the configured API key.",
+    403: "Invalid EXA_API_KEY. Check the configured API key.",
+    429: "Exa Search API rate limit exceeded. Try again later.",
+    400: "Exa Search rejected the query parameters.",
+    422: "Exa Search rejected the query parameters.",
+}
+
+
 def _error_result(query: str, message: str) -> dict[str, Any]:
     """Build the stable error contract returned to the agent."""
-    return {
-        "status": "error",
-        "error": message,
-        "query": query,
-        "results": [],
-    }
+    return {"status": "error", "error": message, "query": query, "results": []}
 
 
 async def exa_search(
@@ -90,83 +94,56 @@ async def exa_search(
         return _error_result(query, "Search query must be a non-empty string.")
 
     result_limit = min(max(num_results, 1), 100)
-    headers = {
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "x-api-key": api_key,
-    }
-    payload: dict[str, Any] = {
-        "query": normalized_query,
-        "type": "auto",
-        "numResults": result_limit,
-        "contents": {"highlights": True},
-    }
-
     try:
         client = await _get_shared_exa_search_client()
         response = await client.post(
             EXA_SEARCH_API_URL,
-            headers=headers,
-            json=payload,
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "x-api-key": api_key,
+            },
+            json={
+                "query": normalized_query,
+                "type": "auto",
+                "numResults": result_limit,
+                "contents": {"highlights": True},
+            },
         )
-
-        if response.status_code in (401, 403):
+        if response.status_code in _EXA_STATUS_ERRORS:
             return _error_result(
-                normalized_query,
-                "Invalid EXA_API_KEY. Check the configured API key.",
+                normalized_query, _EXA_STATUS_ERRORS[response.status_code]
             )
-        if response.status_code == 429:
-            return _error_result(
-                normalized_query,
-                "Exa Search API rate limit exceeded. Try again later.",
-            )
-        if response.status_code in (400, 422):
-            return _error_result(
-                normalized_query,
-                "Exa Search rejected the query parameters.",
-            )
-
         response.raise_for_status()
         data = response.json()
     except (httpx.HTTPError, ValueError):
         logger.exception("Exa Search API request failed")
-        return _error_result(
-            normalized_query,
-            "Exa Search API request failed.",
-        )
+        return _error_result(normalized_query, "Exa Search API request failed.")
 
     if not isinstance(data, dict) or not isinstance(data.get("results"), list):
         return _error_result(
-            normalized_query,
-            "Exa Search API returned an invalid response.",
+            normalized_query, "Exa Search API returned an invalid response."
         )
 
-    results: list[dict[str, Any]] = []
-    for item in data["results"][:result_limit]:
-        if not isinstance(item, dict):
-            continue
-        raw_highlights = item.get("highlights", [])
-        highlights = (
-            [value for value in raw_highlights if isinstance(value, str)]
-            if isinstance(raw_highlights, list)
-            else []
-        )
-        title = item.get("title")
-        url = item.get("url")
-        published_date = item.get("publishedDate")
-        author = item.get("author")
-        results.append(
-            {
-                "title": title if isinstance(title, str) else "",
-                "url": url if isinstance(url, str) else "",
-                "published_date": (
-                    published_date if isinstance(published_date, str) else None
-                ),
-                "author": author if isinstance(author, str) else None,
-                "highlights": highlights,
-            }
-        )
-
+    results = [
+        {
+            "title": title if isinstance((title := item.get("title")), str) else "",
+            "url": url if isinstance((url := item.get("url")), str) else "",
+            "published_date": (
+                pub if isinstance((pub := item.get("publishedDate")), str) else None
+            ),
+            "author": (
+                author if isinstance((author := item.get("author")), str) else None
+            ),
+            "highlights": (
+                [v for v in raw_h if isinstance(v, str)]
+                if isinstance((raw_h := item.get("highlights", [])), list)
+                else []
+            ),
+        }
+        for item in data["results"][:result_limit]
+        if isinstance(item, dict)
+    ]
     search_type = data.get("searchType")
     return {
         "status": "success",

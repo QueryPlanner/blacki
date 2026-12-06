@@ -24,7 +24,6 @@ def _config() -> CloudflareWhisperConfig:
     )
 
 
-@pytest.mark.asyncio
 async def test_transcriber_uses_cloudflare_rest_contract() -> None:
     requests: list[httpx.Request] = []
 
@@ -74,7 +73,6 @@ def test_from_environment_requires_both_credentials(
     assert transcriber.config.api_token == "cloudflare-token"  # noqa: S105
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("body", "error"),
     [
@@ -100,7 +98,6 @@ async def test_transcriber_rejects_invalid_cloudflare_results(
     await transcriber.close()
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "response",
     [
@@ -121,7 +118,6 @@ async def test_transcriber_sanitizes_http_and_json_failures(
     await transcriber.close()
 
 
-@pytest.mark.asyncio
 async def test_transcriber_sanitizes_network_failures() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("private provider detail", request=request)
@@ -136,7 +132,6 @@ async def test_transcriber_sanitizes_network_failures() -> None:
     await transcriber.close()
 
 
-@pytest.mark.asyncio
 async def test_transcriber_rejects_empty_and_oversized_audio_without_network() -> None:
     transcriber = CloudflareWhisperTranscriber(_config())
 

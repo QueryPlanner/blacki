@@ -96,7 +96,6 @@ def test_config_normalizes_endpoints() -> None:
     assert config.voices_url == "http://100.77.130.71:8880/v1/audio/voices"
 
 
-@pytest.mark.asyncio
 async def test_tool_rejects_malformed_voice_before_network(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -116,7 +115,6 @@ async def test_tool_rejects_malformed_voice_before_network(
     assert requests == []
 
 
-@pytest.mark.asyncio
 async def test_tool_synthesizes_and_sends_to_current_telegram_thread(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -155,7 +153,6 @@ async def test_tool_synthesizes_and_sends_to_current_telegram_thread(
     assert payload["voice"] == DEFAULT_KOKORO_VOICE
 
 
-@pytest.mark.asyncio
 async def test_tool_sends_requested_voice_in_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -176,7 +173,6 @@ async def test_tool_sends_requested_voice_in_payload(
     assert json.loads(requests[0].content)["voice"] == "bf_emma"
 
 
-@pytest.mark.asyncio
 async def test_list_tool_returns_sorted_voices_and_default() -> None:
     requests: list[httpx.Request] = []
 
@@ -212,7 +208,6 @@ async def test_list_tool_returns_sorted_voices_and_default() -> None:
     assert str(requests[0].url) == "http://kokoro.internal/v1/audio/voices"
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "response",
     [
@@ -240,7 +235,6 @@ async def test_list_tool_reports_unusable_voice_list_safely(
     assert "kokoro.internal" not in caplog.text
 
 
-@pytest.mark.asyncio
 async def test_synthesize_mp3_uses_verified_openai_contract() -> None:
     seen: list[httpx.Request] = []
 
@@ -267,7 +261,6 @@ async def test_synthesize_mp3_uses_verified_openai_contract() -> None:
     }
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("response", "error"),
     [
@@ -316,7 +309,6 @@ async def test_synthesize_mp3_rejects_invalid_responses(
             )
 
 
-@pytest.mark.asyncio
 async def test_synthesize_mp3_rejects_oversized_stream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -342,7 +334,6 @@ async def test_synthesize_mp3_rejects_oversized_stream(
             )
 
 
-@pytest.mark.asyncio
 async def test_tool_serializes_synthesis_until_upload_releases_memory(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -394,7 +385,6 @@ async def test_tool_serializes_synthesis_until_upload_releases_memory(
     assert telegram.send_audio.await_count == 2
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("text", "state", "expected_error"),
     [
@@ -437,7 +427,6 @@ async def test_tool_rejects_invalid_input_or_context_without_network(
     assert requests == []
 
 
-@pytest.mark.asyncio
 async def test_tool_rejects_missing_telegram_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -458,7 +447,6 @@ async def test_tool_rejects_missing_telegram_token(
     }
 
 
-@pytest.mark.asyncio
 async def test_tool_sanitizes_synthesis_failure_logs(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -485,7 +473,6 @@ async def test_tool_sanitizes_synthesis_failure_logs(
     assert "kokoro.internal" not in caplog.text
 
 
-@pytest.mark.asyncio
 async def test_tool_sanitizes_telegram_delivery_failure(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,

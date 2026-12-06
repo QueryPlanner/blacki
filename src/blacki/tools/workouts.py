@@ -18,9 +18,18 @@ from blacki.workouts.storage import (
 )
 
 LOWER_BACK_SWAP_STATUSES = {"tight", "sore", "pain", "avoid_hinge", "strained"}
-
-
+_DAYS_OF_WEEK = frozenset(
+    {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
+)
 _SESSION_TYPE_ERROR = f"session_type must be one of {sorted(SESSION_TYPES)}"
+
+
+def _err(message: str) -> dict[str, Any]:
+    return {"status": "error", "message": message}
+
+
+def _require_user_id(tool_context: ToolContext) -> str | dict[str, Any]:
+    return tool_context.user_id or _err("Missing user_id in tool_context")
 
 
 def _parse_workout_exercises(
@@ -28,7 +37,6 @@ def _parse_workout_exercises(
 ) -> tuple[list[WorkoutExercise], str | None]:
     if not exercises:
         return [], None
-
     if not isinstance(exercises, list):
         return [], "Exercises must be a list of dictionaries"  # type: ignore[unreachable]
 
@@ -36,17 +44,16 @@ def _parse_workout_exercises(
     for i, ex_dict in enumerate(exercises):
         if not isinstance(ex_dict, dict):
             return [], "Each exercise item must be a dictionary"  # type: ignore[unreachable]
-
         if "name" not in ex_dict or "sets" not in ex_dict:
             return [], "Each exercise must have 'name' and 'sets' keys"
 
         sets_data = ex_dict["sets"]
-        sets_list: list[dict[str, Any]]
-
         if isinstance(sets_data, int):
-            reps = ex_dict.get("reps", 0)
             weight = ex_dict.get("weight_kg") or ex_dict.get("weight", 0)
-            sets_list = [{"weight_kg": weight, "reps": reps} for _ in range(sets_data)]
+            sets_list: list[dict[str, Any]] = [
+                {"weight_kg": weight, "reps": ex_dict.get("reps", 0)}
+                for _ in range(sets_data)
+            ]
         elif isinstance(sets_data, dict):
             sets_list = [sets_data]
         elif isinstance(sets_data, list):
@@ -57,22 +64,19 @@ def _parse_workout_exercises(
             return [], "'sets' must be a list of dictionaries or an integer"
 
         sets: list[SetDetail] = []
-        for set_dict in sets_list:
-            if "weight_kg" not in set_dict and "weight" not in set_dict:
+        for s in sets_list:
+            if "weight_kg" not in s and "weight" not in s:
                 return [], "Each set must have 'weight_kg' (or 'weight')"
-            if "reps" not in set_dict:
+            if "reps" not in s:
                 return [], "Each set must have 'reps'"
-
-            weight_val = set_dict.get("weight_kg") or set_dict.get("weight", 0)
             sets.append(
                 SetDetail(
-                    set_num=set_dict.get("set_num", len(sets) + 1),
-                    weight_kg=float(weight_val),
-                    reps=int(set_dict["reps"]),
-                    is_warmup=bool(set_dict.get("is_warmup", False)),
+                    set_num=s.get("set_num", len(sets) + 1),
+                    weight_kg=float(s.get("weight_kg") or s.get("weight", 0)),
+                    reps=int(s["reps"]),
+                    is_warmup=bool(s.get("is_warmup", False)),
                 )
             )
-
         parsed_exercises.append(
             WorkoutExercise(
                 exercise_name=str(ex_dict["name"]).lower(),
@@ -81,19 +85,18 @@ def _parse_workout_exercises(
                 notes=ex_dict.get("notes"),
             )
         )
-
     return parsed_exercises, None
 
 
 def _infer_metric_unit(metric_name: str) -> str:
-    if metric_name.endswith("_kg") or "1rm" in metric_name or "load" in metric_name:
-        return "kg"
-    if metric_name.endswith("_bpm") or "heart_rate" in metric_name:
-        return "bpm"
-    if metric_name.endswith("_km") or "distance" in metric_name:
-        return "km"
-    if metric_name.endswith("_min") or "duration" in metric_name:
-        return "min"
+    for unit, tokens in (
+        ("kg", ("_kg", "1rm", "load")),
+        ("bpm", ("_bpm", "heart_rate")),
+        ("km", ("_km", "distance")),
+        ("min", ("_min", "duration")),
+    ):
+        if metric_name.endswith(tokens[0]) or any(t in metric_name for t in tokens[1:]):
+            return unit
     return "unitless"
 
 
@@ -102,7 +105,6 @@ def _parse_training_metrics(
 ) -> tuple[list[TrainingMetric], str | None]:
     if not isinstance(metrics, dict):
         return [], "metrics must be a dictionary"  # type: ignore[unreachable]
-
     if not metrics:
         return [], "metrics cannot be empty"
 
@@ -112,8 +114,6 @@ def _parse_training_metrics(
         if not metric_name:
             return [], "metric names cannot be empty"
 
-        notes = None
-        metric_recorded_at = recorded_at
         if isinstance(raw_value, dict):
             if "value" not in raw_value:
                 return [], f"Metric '{metric_name}' must include a value"
@@ -122,8 +122,12 @@ def _parse_training_metrics(
             notes = raw_value.get("notes")
             metric_recorded_at = str(raw_value.get("recorded_at") or recorded_at)
         else:
-            value_obj = raw_value
-            unit = _infer_metric_unit(metric_name)
+            value_obj, unit, notes, metric_recorded_at = (
+                raw_value,
+                _infer_metric_unit(metric_name),
+                None,
+                recorded_at,
+            )
 
         try:
             value = float(value_obj)
@@ -140,7 +144,6 @@ def _parse_training_metrics(
                 notes=notes,
             )
         )
-
     return parsed, None
 
 
@@ -158,18 +161,16 @@ async def log_workout(
     notes: str | None = None,
 ) -> dict[str, Any]:
     """Start or complete a full workout session."""
-    user_id = tool_context.user_id
-    if not user_id:
-        return {"status": "error", "message": "Missing user_id in tool_context"}
-
+    if isinstance(user_id := _require_user_id(tool_context), dict):
+        return user_id
     try:
         parsed_date = parse_date(workout_date)
     except ValueError as e:
-        return {"status": "error", "message": str(e)}
+        return _err(str(e))
 
     parsed_exercises, parse_error = _parse_workout_exercises(exercises)
     if parse_error:
-        return {"status": "error", "message": parse_error}
+        return _err(parse_error)
 
     session = WorkoutSession(
         user_id=user_id,
@@ -180,53 +181,37 @@ async def log_workout(
         exercises=parsed_exercises,
         session_type="resistance",
     )
-
     storage = get_storage()
-
-    # Check if we have a previous session for comparison BEFORE saving the new one
     last_session = await storage.get_latest_split_session(user_id, split_name)
 
-    result: dict[str, Any]
-    if last_session and last_session.workout_date == parsed_date:
-        # User is logging more exercises for today's session, append them
-        session_id = last_session.id
-        if session_id is None:  # pragma: no cover
-            raise ValueError(
-                "Session ID cannot be None when appending to an existing session."
-            )
+    if (
+        last_session
+        and last_session.id is not None
+        and last_session.workout_date == parsed_date
+    ):
         for exercise in parsed_exercises:
-            # Update order to be after existing exercises
             exercise.exercise_order += len(last_session.exercises)
-            await storage.add_exercise(session_id, exercise)
-
-        result = {
+            await storage.add_exercise(last_session.id, exercise)
+        return {
             "status": "success",
-            "session_id": session_id,
+            "session_id": last_session.id,
             "message": (
                 f"Added {len(exercises)} exercises to today's '{split_name}' workout."
             ),
         }
-        # For comparison, we want the session *before* today's, but since we
-        # don't fetch that easily, we skip comparison for appends.
-        last_session = None
-    else:
-        session_id = await storage.create_session(session)
-        result = {
-            "status": "success",
-            "session_id": session_id,
-            "message": (
-                f"Logged '{split_name}' workout with {len(exercises)} exercises."
-            ),
-        }
 
+    session_id = await storage.create_session(session)
+    result: dict[str, Any] = {
+        "status": "success",
+        "session_id": session_id,
+        "message": f"Logged '{split_name}' workout with {len(exercises)} exercises.",
+    }
     if last_session:
         result["comparison"] = {
             "last_workout_date": last_session.workout_date,
-            # the LLM will parse exercises and show it
             "message": "Compared to last session: ...",
             "last_session": last_session.model_dump(),
         }
-
     return result
 
 
@@ -236,59 +221,48 @@ async def set_training_program(
     baseline_metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Store a rotating, multi-modal training program and its cycle pointer."""
-    user_id = tool_context.user_id
-    if not user_id:
-        return {"status": "error", "message": "Missing user_id in tool_context"}
-
+    if isinstance(user_id := _require_user_id(tool_context), dict):
+        return user_id
     if not isinstance(program_config, dict):
-        return {"status": "error", "message": "program_config must be a dictionary"}  # type: ignore[unreachable]
-
+        return _err("program_config must be a dictionary")  # type: ignore[unreachable]
     if baseline_metrics is not None and not isinstance(baseline_metrics, dict):
-        return {"status": "error", "message": "baseline_metrics must be a dictionary"}  # type: ignore[unreachable]
+        return _err("baseline_metrics must be a dictionary")  # type: ignore[unreachable]
 
     days_config = program_config.get("days")
     if not isinstance(days_config, list) or not days_config:
-        return {"status": "error", "message": "program_config.days must be a list"}
+        return _err("program_config.days must be a list")
 
     cycle_length_days = int(program_config.get("cycle_length_days") or len(days_config))
     current_cycle_day = int(program_config.get("current_cycle_day") or 1)
     current_mesocycle_week = int(program_config.get("current_mesocycle_week") or 1)
     if cycle_length_days < 1:
-        return {"status": "error", "message": "cycle_length_days must be positive"}
+        return _err("cycle_length_days must be positive")
     if not (1 <= current_cycle_day <= cycle_length_days):
-        return {
-            "status": "error",
-            "message": "current_cycle_day must fit within the cycle length",
-        }
+        return _err("current_cycle_day must fit within the cycle length")
     if current_mesocycle_week < 1:
-        return {"status": "error", "message": "current_mesocycle_week must be positive"}
+        return _err("current_mesocycle_week must be positive")
 
-    program_days = []
+    program_days: list[TrainingProgramDay] = []
     seen_days: set[int] = set()
     for index, day_config in enumerate(days_config, start=1):
         if not isinstance(day_config, dict):
-            return {"status": "error", "message": "Each program day must be an object"}
+            return _err("Each program day must be an object")
         cycle_day = int(day_config.get("cycle_day") or index)
         if not (1 <= cycle_day <= cycle_length_days):
-            return {"status": "error", "message": "cycle_day is outside cycle length"}
+            return _err("cycle_day is outside cycle length")
         if cycle_day in seen_days:
-            return {"status": "error", "message": f"Duplicate cycle_day {cycle_day}"}
+            return _err(f"Duplicate cycle_day {cycle_day}")
         seen_days.add(cycle_day)
 
         session_type = str(day_config.get("session_type") or "other").lower()
         if session_type not in SESSION_TYPES:
-            return {
-                "status": "error",
-                "message": _SESSION_TYPE_ERROR,
-            }
-
+            return _err(_SESSION_TYPE_ERROR)
         exercises = day_config.get("exercises") or []
         if not isinstance(exercises, list):
-            return {"status": "error", "message": "day exercises must be a list"}
+            return _err("day exercises must be a list")
         rules = day_config.get("rules") or {}
         if not isinstance(rules, dict):
-            return {"status": "error", "message": "day rules must be an object"}
-
+            return _err("day rules must be an object")
         target_duration = day_config.get("target_duration_min")
         program_days.append(
             TrainingProgramDay(
@@ -311,7 +285,7 @@ async def set_training_program(
     try:
         starts_on = parse_date(program_config.get("starts_on"))
     except ValueError as e:
-        return {"status": "error", "message": str(e)}
+        return _err(str(e))
     program = TrainingProgram(
         user_id=user_id,
         name=str(program_config.get("name") or "Training Program"),
@@ -339,7 +313,7 @@ async def set_training_program(
             user_id, metrics_config, now
         )
         if metric_error:
-            return {"status": "error", "message": metric_error}
+            return _err(metric_error)
         metric_ids = await storage.add_training_metrics(parsed_metrics)
 
     return {
@@ -357,9 +331,8 @@ async def set_training_program(
 
 async def get_todays_training(tool_context: ToolContext) -> dict[str, Any]:
     """Return today's training from the active rotating program pointer."""
-    user_id = tool_context.user_id
-    if not user_id:
-        return {"status": "error", "message": "Missing user_id in tool_context"}
+    if isinstance(user_id := _require_user_id(tool_context), dict):
+        return user_id
 
     storage = get_storage()
     program = await storage.get_active_training_program(user_id)
@@ -372,32 +345,21 @@ async def get_todays_training(tool_context: ToolContext) -> dict[str, Any]:
     cycle_day = program.state.current_cycle_day
     program_day = _matching_program_day(program, cycle_day)
     if program_day is None:
-        return {
-            "status": "error",
-            "message": f"No program day found for cycle day {cycle_day}",
-        }
+        return _err(f"No program day found for cycle day {cycle_day}")
 
     last_sessions = await storage.get_training_history(
-        user_id,
-        cycle_day=cycle_day,
-        session_type=program_day.session_type,
-        limit=1,
+        user_id, cycle_day=cycle_day, session_type=program_day.session_type, limit=1
     )
     is_deload = program.state.current_mesocycle_week == program.deload_week_interval
 
     recommendations = []
     if cycle_day == 6:
-        day_four_sessions = await storage.get_training_history(
-            user_id,
-            cycle_day=4,
-            session_type="resistance",
-            limit=1,
+        day_four = await storage.get_training_history(
+            user_id, cycle_day=4, session_type="resistance", limit=1
         )
-        if day_four_sessions:
-            lower_back_status = str(
-                day_four_sessions[0].metrics.get("lower_back_status", "")
-            ).lower()
-            if lower_back_status in LOWER_BACK_SWAP_STATUSES:
+        if day_four:
+            lower_back = str(day_four[0].metrics.get("lower_back_status", "")).lower()
+            if lower_back in LOWER_BACK_SWAP_STATUSES:
                 recommendations.append(
                     {
                         "type": "conditional_swap",
@@ -405,7 +367,7 @@ async def get_todays_training(tool_context: ToolContext) -> dict[str, Any]:
                             "Lower back status after Day 4 suggests swapping "
                             "Day 6 and Day 7."
                         ),
-                        "lower_back_status": lower_back_status,
+                        "lower_back_status": lower_back,
                     }
                 )
 
@@ -440,9 +402,8 @@ async def log_training(
     advance_day: bool = False,
 ) -> dict[str, Any]:
     """Log a resistance, conditioning, recovery, or rest training session."""
-    user_id = tool_context.user_id
-    if not user_id:
-        return {"status": "error", "message": "Missing user_id in tool_context"}
+    if isinstance(user_id := _require_user_id(tool_context), dict):
+        return user_id
     return await log_training_for_user(
         user_id,
         session_type=session_type,
@@ -468,38 +429,23 @@ async def log_training_for_user(
     completion_status: str = "completed",
     advance_day: bool = False,
 ) -> dict[str, Any]:
-    """Log a training session for one user; shared by the tool and the Mini App.
-
-    Keeps program, cycle-day and state-advance handling in one place.
-    """
-    normalized_session_type = session_type.lower()
-    if normalized_session_type not in SESSION_TYPES:
-        return {
-            "status": "error",
-            "message": _SESSION_TYPE_ERROR,
-        }
+    """Log a training session for one user; shared by the tool and the Mini App."""
+    normalized_type = session_type.lower()
+    if normalized_type not in SESSION_TYPES:
+        return _err(_SESSION_TYPE_ERROR)
     normalized_completion = completion_status.lower()
     if normalized_completion not in COMPLETION_STATUSES:
-        allowed_statuses = sorted(COMPLETION_STATUSES)
-        return {
-            "status": "error",
-            "message": f"completion_status must be one of {allowed_statuses}",
-        }
-
+        return _err(f"completion_status must be one of {sorted(COMPLETION_STATUSES)}")
     if metrics is not None and not isinstance(metrics, dict):
-        return {  # type: ignore[unreachable]
-            "status": "error",
-            "message": "metrics must be a dictionary",
-        }
+        return _err("metrics must be a dictionary")  # type: ignore[unreachable]
 
     parsed_exercises, parse_error = _parse_workout_exercises(exercises)
     if parse_error:
-        return {"status": "error", "message": parse_error}
-
+        return _err(parse_error)
     try:
         parsed_workout_date = parse_date(workout_date)
     except ValueError as e:
-        return {"status": "error", "message": str(e)}
+        return _err(str(e))
 
     storage = get_storage()
     program = await storage.get_active_training_program(user_id)
@@ -509,43 +455,36 @@ async def log_training_for_user(
     program_day = (
         _matching_program_day(program, cycle_day) if program and cycle_day else None
     )
-    split_name = program_day.focus if program_day else normalized_session_type
-    previous_sessions = await storage.get_training_history(
-        user_id,
-        cycle_day=cycle_day,
-        session_type=normalized_session_type,
-        limit=1,
+    previous = await storage.get_training_history(
+        user_id, cycle_day=cycle_day, session_type=normalized_type, limit=1
     )
     now = now_utc().isoformat(timespec="seconds")
 
-    session = WorkoutSession(
-        user_id=user_id,
-        workout_date=parsed_workout_date,
-        split_name=split_name,
-        notes=notes,
-        created_at=now,
-        exercises=parsed_exercises,
-        program_id=program.id if program else None,
-        program_version=program.version if program else None,
-        cycle_day=cycle_day,
-        session_type=normalized_session_type,
-        completion_status=normalized_completion,
-        metrics=metrics or {},
+    session_id = await storage.create_session(
+        WorkoutSession(
+            user_id=user_id,
+            workout_date=parsed_workout_date,
+            split_name=program_day.focus if program_day else normalized_type,
+            notes=notes,
+            created_at=now,
+            exercises=parsed_exercises,
+            program_id=program.id if program else None,
+            program_version=program.version if program else None,
+            cycle_day=cycle_day,
+            session_type=normalized_type,
+            completion_status=normalized_completion,
+            metrics=metrics or {},
+        )
     )
-    session_id = await storage.create_session(session)
-
-    advanced_state = None
-    if advance_day:
-        advanced_state = await storage.advance_training_state(user_id, 1, now)
-
+    advanced = (
+        await storage.advance_training_state(user_id, 1, now) if advance_day else None
+    )
     return {
         "status": "success",
         "session_id": session_id,
-        "message": f"Logged {normalized_session_type} training session.",
-        "previous_comparable_session": previous_sessions[0].model_dump()
-        if previous_sessions
-        else None,
-        "advanced_state": advanced_state.model_dump() if advanced_state else None,
+        "message": f"Logged {normalized_type} training session.",
+        "previous_comparable_session": previous[0].model_dump() if previous else None,
+        "advanced_state": advanced.model_dump() if advanced else None,
     }
 
 
@@ -554,21 +493,19 @@ async def advance_training_cycle(
     days: int = 1,
 ) -> dict[str, Any]:
     """Explicitly advance the active training program pointer."""
-    user_id = tool_context.user_id
-    if not user_id:
-        return {"status": "error", "message": "Missing user_id in tool_context"}
+    if isinstance(user_id := _require_user_id(tool_context), dict):
+        return user_id
     if not (1 <= days <= 28):
-        return {"status": "error", "message": "days must be between 1 and 28"}
+        return _err("days must be between 1 and 28")
 
-    storage = get_storage()
-    updated_at = now_utc().isoformat(timespec="seconds")
-    state = await storage.advance_training_state(user_id, days, updated_at)
+    state = await get_storage().advance_training_state(
+        user_id, days, now_utc().isoformat(timespec="seconds")
+    )
     if state is None:
         return {
             "status": "not_configured",
             "message": "No active training program configured.",
         }
-
     return {"status": "success", "state": state.model_dump()}
 
 
@@ -580,22 +517,17 @@ async def get_training_history(
     limit: int = 8,
 ) -> dict[str, Any]:
     """Get comparable training sessions by cycle day, type, or exercise."""
-    user_id = tool_context.user_id
-    if not user_id:
-        return {"status": "error", "message": "Missing user_id in tool_context"}
+    if isinstance(user_id := _require_user_id(tool_context), dict):
+        return user_id
 
-    normalized_session_type = session_type.lower() if session_type else None
-    if normalized_session_type and normalized_session_type not in SESSION_TYPES:
-        return {
-            "status": "error",
-            "message": _SESSION_TYPE_ERROR,
-        }
+    normalized = session_type.lower() if session_type else None
+    if normalized and normalized not in SESSION_TYPES:
+        return _err(_SESSION_TYPE_ERROR)
 
-    storage = get_storage()
-    sessions = await storage.get_training_history(
+    sessions = await get_storage().get_training_history(
         user_id,
         cycle_day=cycle_day,
-        session_type=normalized_session_type,
+        session_type=normalized,
         exercise_name=exercise_name,
         limit=limit,
     )
@@ -607,13 +539,11 @@ async def get_training_metrics(
     metric_names: list[str] | None = None,
 ) -> dict[str, Any]:
     """Get latest training metrics like 1RMs, max HR, or ruck load."""
-    user_id = tool_context.user_id
-    if not user_id:
-        return {"status": "error", "message": "Missing user_id in tool_context"}
+    if isinstance(user_id := _require_user_id(tool_context), dict):
+        return user_id
 
-    normalized_names = [name.lower() for name in metric_names] if metric_names else None
-    storage = get_storage()
-    metrics = await storage.get_latest_training_metrics(user_id, normalized_names)
+    normalized = [n.lower() for n in metric_names] if metric_names else None
+    metrics = await get_storage().get_latest_training_metrics(user_id, normalized)
     return {"status": "success", "metrics": [m.model_dump() for m in metrics]}
 
 
@@ -622,17 +552,15 @@ async def update_training_metrics(
     metrics: dict[str, Any],
 ) -> dict[str, Any]:
     """Record training metric history such as 1RMs or max heart rate."""
-    user_id = tool_context.user_id
-    if not user_id:
-        return {"status": "error", "message": "Missing user_id in tool_context"}
+    if isinstance(user_id := _require_user_id(tool_context), dict):
+        return user_id
 
-    now = now_utc().isoformat(timespec="seconds")
-    parsed_metrics, metric_error = _parse_training_metrics(user_id, metrics, now)
-    if metric_error:
-        return {"status": "error", "message": metric_error}
-
-    storage = get_storage()
-    metric_ids = await storage.add_training_metrics(parsed_metrics)
+    parsed, error = _parse_training_metrics(
+        user_id, metrics, now_utc().isoformat(timespec="seconds")
+    )
+    if error:
+        return _err(error)
+    metric_ids = await get_storage().add_training_metrics(parsed)
     return {
         "status": "success",
         "message": f"Recorded {len(metric_ids)} training metrics.",
@@ -645,20 +573,16 @@ async def get_last_workout(
     split_name: str,
 ) -> dict[str, Any]:
     """Get the most recent session for that split with full exercise data."""
-    user_id = tool_context.user_id
-    if not user_id:
-        return {"status": "error", "message": "Missing user_id in tool_context"}
+    if isinstance(user_id := _require_user_id(tool_context), dict):
+        return user_id
 
-    storage = get_storage()
-    session = await storage.get_latest_split_session(user_id, split_name)
-
+    session = await get_storage().get_latest_split_session(user_id, split_name)
     if session:
         return {"status": "success", "session": session.model_dump()}
-    else:  # pragma: no cover
-        return {
-            "status": "not_found",
-            "message": f"No previous '{split_name}' workout found",
-        }
+    return {
+        "status": "not_found",
+        "message": f"No previous '{split_name}' workout found",
+    }
 
 
 async def delete_workout(
@@ -666,20 +590,12 @@ async def delete_workout(
     session_id: int,
 ) -> dict[str, Any]:
     """Remove a mis-logged session."""
-    user_id = tool_context.user_id
-    if not user_id:
-        return {"status": "error", "message": "Missing user_id in tool_context"}
+    if isinstance(user_id := _require_user_id(tool_context), dict):
+        return user_id
 
-    storage = get_storage()
-    deleted = await storage.delete_session(session_id, user_id)
-
-    if deleted:
+    if await get_storage().delete_session(session_id, user_id):
         return {"status": "success", "message": f"Deleted session {session_id}"}
-    else:  # pragma: no cover
-        return {
-            "status": "error",
-            "message": f"Session {session_id} not found or you don't have permission",
-        }
+    return _err(f"Session {session_id} not found or you don't have permission")
 
 
 async def set_workout_split(
@@ -687,36 +603,17 @@ async def set_workout_split(
     split_config: dict[str, str],
 ) -> dict[str, Any]:
     """Configure the weekly split mapping."""
-    user_id = tool_context.user_id
-    if not user_id:
-        return {"status": "error", "message": "Missing user_id in tool_context"}
+    if isinstance(user_id := _require_user_id(tool_context), dict):
+        return user_id
 
-    days_of_week = {
-        "monday",
-        "tuesday",
-        "wednesday",
-        "thursday",
-        "friday",
-        "saturday",
-        "sunday",
-    }
-
-    # lower keys
     split_config = {k.lower(): str(v) for k, v in split_config.items()}
-
-    if set(split_config.keys()) != days_of_week:
-        return {
-            "status": "error",
-            "message": "split_config must contain exactly the 7 days of the week",
-        }
-
+    if set(split_config) != _DAYS_OF_WEEK:
+        return _err("split_config must contain exactly the 7 days of the week")
     for day, split in split_config.items():
         if not split.strip():
-            return {"status": "error", "message": f"Split for {day} cannot be empty"}
+            return _err(f"Split for {day} cannot be empty")
 
-    pref_storage = get_preferences_storage()
-    await pref_storage.set(user_id, "workout_split", split_config)
-
+    await get_preferences_storage().set(user_id, "workout_split", split_config)
     return {
         "status": "success",
         "message": "Workout split updated successfully",
@@ -724,18 +621,13 @@ async def set_workout_split(
     }
 
 
-async def get_todays_workout(
-    tool_context: ToolContext,
-) -> dict[str, Any]:
+async def get_todays_workout(tool_context: ToolContext) -> dict[str, Any]:
     """What should I do today?"""
-    user_id = tool_context.user_id
-    if not user_id:
-        return {"status": "error", "message": "Missing user_id in tool_context"}
+    if isinstance(user_id := _require_user_id(tool_context), dict):
+        return user_id
 
-    pref_storage = get_preferences_storage()
-    split_config = await pref_storage.get(user_id, "workout_split")
-
-    if not split_config:  # pragma: no cover
+    split_config = await get_preferences_storage().get(user_id, "workout_split")
+    if not split_config:
         return {
             "status": "not_configured",
             "message": (
@@ -744,35 +636,27 @@ async def get_todays_workout(
             ),
         }
 
-    tz = get_app_timezone()
-    now = now_utc().astimezone(tz)
-    day_name = now.strftime("%A").lower()
-
+    day_name = now_utc().astimezone(get_app_timezone()).strftime("%A").lower()
     todays_split = split_config.get(day_name, "Rest")
-
     if todays_split.lower() == "rest":
         return {
             "status": "rest_day",
             "message": f"Today is {day_name.capitalize()}, which is a Rest day.",
         }
 
-    storage = get_storage()
-    last_session = await storage.get_latest_split_session(user_id, todays_split)
-
+    last_session = await get_storage().get_latest_split_session(user_id, todays_split)
+    base: dict[str, Any] = {
+        "status": "success",
+        "day": day_name.capitalize(),
+        "split": todays_split,
+    }
     if last_session:
         return {
-            "status": "success",
-            "day": day_name.capitalize(),
-            "split": todays_split,
+            **base,
             "message": f"Today is {todays_split} day.",
             "last_session": last_session.model_dump(),
         }
-    else:  # pragma: no cover
-        return {
-            "status": "success",
-            "day": day_name.capitalize(),
-            "split": todays_split,
-            "message": (
-                f"Today is {todays_split} day, but no previous session was found."
-            ),
-        }
+    return {
+        **base,
+        "message": f"Today is {todays_split} day, but no previous session was found.",
+    }

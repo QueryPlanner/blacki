@@ -13,7 +13,6 @@ from blacki.dashboard.data import DashboardStore
 from blacki.observability import setup
 
 
-@pytest.mark.asyncio
 async def test_local_telemetry_rolls_over_and_dashboard_reads_both_files(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

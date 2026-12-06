@@ -16,8 +16,15 @@ from blacki.storage.base import SqlStorage
 from blacki.utils.timezone import now_utc
 
 from .archive import HealthArchiveStorage
-from .config import GOOGLE_HEALTH_NUTRITION_SCOPES
+from .config import GOOGLE_HEALTH_NUTRITION_SCOPES, safe_error_code
 from .nutrition_storage import NutritionStorage
+
+_CONNECTION_COLS = (
+    "telegram_user_id, encrypted_refresh_token, health_user_id, "
+    "legacy_fitbit_user_id, scopes_json, status, connected_at, "
+    "last_synced_at, last_refresh_requested_at, last_sync_error, "
+    "generation, archive_consent_version"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +44,20 @@ class HealthConnection:
     generation: str = ""
     archive_consent_version: int = 0
 
+    @property
+    def has_nutrition_scopes(self) -> bool:
+        """Return whether this connection grants both nutrition permissions."""
+        return set(GOOGLE_HEALTH_NUTRITION_SCOPES) <= set(self.scopes)
+
+    @property
+    def can_export_nutrition(self) -> bool:
+        """Return whether this connection can dispatch provider meal writes."""
+        return (
+            self.status == "connected"
+            and self.encrypted_refresh_token is not None
+            and self.has_nutrition_scopes
+        )
+
 
 class SqliteGoogleHealthStorage(SqlStorage):
     """Store encrypted credentials, OAuth state, and normalized daily records."""
@@ -47,62 +68,36 @@ class SqliteGoogleHealthStorage(SqlStorage):
         self.archive = HealthArchiveStorage(conn, lock)
 
     async def _create_tables(self) -> None:
-        await self._conn.execute("""
-            CREATE TABLE IF NOT EXISTS google_health_connections (
-                telegram_user_id TEXT PRIMARY KEY,
-                encrypted_refresh_token TEXT,
-                health_user_id TEXT NOT NULL,
-                legacy_fitbit_user_id TEXT,
-                scopes_json TEXT NOT NULL,
-                status TEXT NOT NULL,
-                connected_at TEXT NOT NULL,
-                last_synced_at TEXT,
-                last_refresh_requested_at TEXT,
-                last_sync_error TEXT
-            )
-        """)
-        async with self._conn.execute(
-            "PRAGMA table_info(google_health_connections)"
-        ) as cursor:
-            columns = await cursor.fetchall()
-        if not any(row[1] == "generation" for row in columns):
-            await self._conn.execute(
-                "ALTER TABLE google_health_connections "
-                "ADD COLUMN generation TEXT NOT NULL DEFAULT ''"
-            )
-        await self._conn.execute("""
-            CREATE TABLE IF NOT EXISTS google_health_oauth_states (
-                state_hash TEXT PRIMARY KEY,
-                telegram_user_id TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-        """)
-        for table in ("google_health_connections", "google_health_oauth_states"):
-            async with self._conn.execute(f"PRAGMA table_info({table})") as cursor:
-                consent_columns = await cursor.fetchall()
-            if not any(row[1] == "archive_consent_version" for row in consent_columns):
-                await self._conn.execute(
-                    f"ALTER TABLE {table} ADD COLUMN "
-                    "archive_consent_version INTEGER NOT NULL DEFAULT 0"
-                )
-        await self._conn.execute("""
-            CREATE TABLE IF NOT EXISTS google_health_daily_summaries (
-                telegram_user_id TEXT NOT NULL,
-                summary_date TEXT NOT NULL,
-                summary_json TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (telegram_user_id, summary_date)
-            )
-        """)
-        await self._conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_google_health_states_expiry
-            ON google_health_oauth_states (expires_at)
-            """
+        for ddl in (
+            """CREATE TABLE IF NOT EXISTS google_health_connections (
+                telegram_user_id TEXT PRIMARY KEY, encrypted_refresh_token TEXT,
+                health_user_id TEXT NOT NULL, legacy_fitbit_user_id TEXT,
+                scopes_json TEXT NOT NULL, status TEXT NOT NULL,
+                connected_at TEXT NOT NULL, last_synced_at TEXT,
+                last_refresh_requested_at TEXT, last_sync_error TEXT)""",
+            """CREATE TABLE IF NOT EXISTS google_health_oauth_states (
+                state_hash TEXT PRIMARY KEY, telegram_user_id TEXT NOT NULL,
+                expires_at TEXT NOT NULL, created_at TEXT NOT NULL)""",
+            """CREATE TABLE IF NOT EXISTS google_health_daily_summaries (
+                telegram_user_id TEXT NOT NULL, summary_date TEXT NOT NULL,
+                summary_json TEXT NOT NULL, updated_at TEXT NOT NULL,
+                PRIMARY KEY (telegram_user_id, summary_date))""",
+            "CREATE INDEX IF NOT EXISTS idx_google_health_states_expiry "
+            "ON google_health_oauth_states (expires_at)",
+        ):
+            await self._conn.execute(ddl)
+        await self._ensure_columns(
+            "google_health_connections",
+            {
+                "generation": "TEXT NOT NULL DEFAULT ''",
+                "archive_consent_version": "INTEGER NOT NULL DEFAULT 0",
+            },
         )
-        # This is called while the health storage owns the shared write lock.
-        # Calling NutritionStorage.initialize() here would deadlock on that lock.
+        await self._ensure_columns(
+            "google_health_oauth_states",
+            {"archive_consent_version": "INTEGER NOT NULL DEFAULT 0"},
+        )
+        # Called while health storage owns the shared lock; avoid nested initialize().
         await self.archive._create_tables()
         await self._nutrition._create_tables()
         self._nutrition._schema_ready = True
@@ -158,8 +153,7 @@ class SqliteGoogleHealthStorage(SqlStorage):
             row = await self._fetch_one(
                 """
                 SELECT telegram_user_id, expires_at, archive_consent_version
-                FROM google_health_oauth_states
-                WHERE state_hash = ?
+                FROM google_health_oauth_states WHERE state_hash = ?
                 """,
                 (state_hash,),
             )
@@ -169,8 +163,7 @@ class SqliteGoogleHealthStorage(SqlStorage):
                 "DELETE FROM google_health_oauth_states WHERE state_hash = ?",
                 (state_hash,),
             )
-            expires_at = _parse_timestamp(row["expires_at"])
-            if expires_at <= reference_time.astimezone(UTC):
+            if _parse_timestamp(row["expires_at"]) <= reference_time.astimezone(UTC):
                 return None
             return str(row["telegram_user_id"]), int(row["archive_consent_version"])
 
@@ -186,96 +179,79 @@ class SqliteGoogleHealthStorage(SqlStorage):
     ) -> None:
         """Create or replace a connected account without storing plaintext tokens."""
         connected_at = _iso(now_utc())
-        async with self._lock:
-            await self._conn.execute("BEGIN")
-            try:
-                existing = await self._fetch_one(
-                    """
-                    SELECT health_user_id
-                    FROM google_health_connections
-                    WHERE telegram_user_id = ?
-                    """,
+        async with self._transaction():
+            existing = await self._fetch_one(
+                "SELECT health_user_id FROM google_health_connections "
+                "WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            identity_changed = (
+                existing is not None
+                and str(existing["health_user_id"]) != health_user_id
+            ) or await self._nutrition.has_other_account(
+                telegram_user_id, health_user_id
+            )
+            await self.archive.clear(telegram_user_id, records=identity_changed)
+            if identity_changed:
+                await self._conn.execute(
+                    "DELETE FROM google_health_daily_summaries "
+                    "WHERE telegram_user_id = ?",
                     (telegram_user_id,),
                 )
-                identity_changed = (
-                    existing is not None
-                    and str(existing["health_user_id"]) != health_user_id
-                ) or await self._nutrition.has_other_account(
-                    telegram_user_id, health_user_id
-                )
-                await self.archive.clear(telegram_user_id, records=identity_changed)
-                if identity_changed:
-                    await self._conn.execute(
-                        "DELETE FROM google_health_daily_summaries "
-                        "WHERE telegram_user_id = ?",
-                        (telegram_user_id,),
-                    )
-                    await self._nutrition.cancel(
-                        telegram_user_id, cancel_revisions=True
-                    )
+                await self._nutrition.cancel(telegram_user_id, cancel_revisions=True)
 
-                await self._conn.execute(
-                    """
-                    INSERT INTO google_health_connections (
-                        telegram_user_id, encrypted_refresh_token, health_user_id,
-                        legacy_fitbit_user_id, scopes_json, status, connected_at,
-                        last_synced_at, last_refresh_requested_at,
-                   last_sync_error, generation, archive_consent_version
-                    ) VALUES (?, ?, ?, ?, ?, 'connected', ?, NULL, NULL, NULL, ?, ?)
-                    ON CONFLICT (telegram_user_id) DO UPDATE SET
-                        encrypted_refresh_token = excluded.encrypted_refresh_token,
-                        health_user_id = excluded.health_user_id,
-                        legacy_fitbit_user_id = excluded.legacy_fitbit_user_id,
-                        scopes_json = excluded.scopes_json,
-                        status = 'connected',
-                        connected_at = excluded.connected_at,
-                        generation = excluded.generation,
-                        archive_consent_version = excluded.archive_consent_version,
-                        last_synced_at = CASE
-                            WHEN google_health_connections.health_user_id
-                                != excluded.health_user_id
-                            THEN NULL
-                            ELSE google_health_connections.last_synced_at
-                        END,
-                        last_refresh_requested_at = CASE
-                            WHEN google_health_connections.health_user_id
-                                != excluded.health_user_id
-                            THEN NULL
-                            ELSE google_health_connections.last_refresh_requested_at
-                        END,
-                        last_sync_error = NULL
-                    """,
-                    (
-                        telegram_user_id,
-                        encrypted_refresh_token,
-                        health_user_id,
-                        legacy_fitbit_user_id,
-                        json.dumps(sorted(scopes)),
-                        connected_at,
-                        uuid.uuid4().hex,
-                        archive_consent_version,
-                    ),
-                )
-                if not identity_changed and set(GOOGLE_HEALTH_NUTRITION_SCOPES) <= set(
-                    scopes
-                ):
-                    await self._nutrition.resume(telegram_user_id, health_user_id)
-                await self._conn.execute("COMMIT")
-            except Exception:
-                await self._conn.execute("ROLLBACK")
-                raise
+            await self._conn.execute(
+                """
+                INSERT INTO google_health_connections (
+                    telegram_user_id, encrypted_refresh_token, health_user_id,
+                    legacy_fitbit_user_id, scopes_json, status, connected_at,
+                    last_synced_at, last_refresh_requested_at,
+                    last_sync_error, generation, archive_consent_version
+                ) VALUES (?, ?, ?, ?, ?, 'connected', ?, NULL, NULL, NULL, ?, ?)
+                ON CONFLICT (telegram_user_id) DO UPDATE SET
+                    encrypted_refresh_token = excluded.encrypted_refresh_token,
+                    health_user_id = excluded.health_user_id,
+                    legacy_fitbit_user_id = excluded.legacy_fitbit_user_id,
+                    scopes_json = excluded.scopes_json,
+                    status = 'connected',
+                    connected_at = excluded.connected_at,
+                    generation = excluded.generation,
+                    archive_consent_version = excluded.archive_consent_version,
+                    last_synced_at = CASE
+                        WHEN google_health_connections.health_user_id
+                            != excluded.health_user_id
+                        THEN NULL
+                        ELSE google_health_connections.last_synced_at
+                    END,
+                    last_refresh_requested_at = CASE
+                        WHEN google_health_connections.health_user_id
+                            != excluded.health_user_id
+                        THEN NULL
+                        ELSE google_health_connections.last_refresh_requested_at
+                    END,
+                    last_sync_error = NULL
+                """,
+                (
+                    telegram_user_id,
+                    encrypted_refresh_token,
+                    health_user_id,
+                    legacy_fitbit_user_id,
+                    json.dumps(sorted(scopes)),
+                    connected_at,
+                    uuid.uuid4().hex,
+                    archive_consent_version,
+                ),
+            )
+            if not identity_changed and set(GOOGLE_HEALTH_NUTRITION_SCOPES) <= set(
+                scopes
+            ):
+                await self._nutrition.resume(telegram_user_id, health_user_id)
 
     async def get_connection(self, telegram_user_id: str) -> HealthConnection | None:
         """Return one connection without decrypting its token."""
         row = await self._fetch_one(
-            """
-            SELECT telegram_user_id, encrypted_refresh_token, health_user_id,
-                   legacy_fitbit_user_id, scopes_json, status, connected_at,
-                   last_synced_at, last_refresh_requested_at,
-                   last_sync_error, generation, archive_consent_version
-            FROM google_health_connections
-            WHERE telegram_user_id = ?
-            """,
+            f"SELECT {_CONNECTION_COLS} FROM google_health_connections "  # noqa: S608
+            "WHERE telegram_user_id = ?",
             (telegram_user_id,),
         )
         return _connection_from_row(row) if row is not None else None
@@ -283,28 +259,19 @@ class SqliteGoogleHealthStorage(SqlStorage):
     async def list_active_connections(self) -> list[HealthConnection]:
         """Return only connections that still have usable local credentials."""
         rows = await self._fetch_all(
-            """
-            SELECT telegram_user_id, encrypted_refresh_token, health_user_id,
-                   legacy_fitbit_user_id, scopes_json, status, connected_at,
-                   last_synced_at, last_refresh_requested_at,
-                   last_sync_error, generation, archive_consent_version
-            FROM google_health_connections
-            WHERE encrypted_refresh_token IS NOT NULL AND status = 'connected'
-            """
+            f"SELECT {_CONNECTION_COLS} FROM google_health_connections "  # noqa: S608
+            "WHERE encrypted_refresh_token IS NOT NULL AND status = 'connected'"
         )
         return [_connection_from_row(row) for row in rows]
 
     async def mark_synced(self, telegram_user_id: str) -> None:
         """Record a successful sync without storing raw provider responses."""
-        async with self._lock:
-            await self._conn.execute(
-                """
-                UPDATE google_health_connections
-                SET last_synced_at = ?, last_sync_error = NULL
-                WHERE telegram_user_id = ?
-                """,
-                (_iso(now_utc()), telegram_user_id),
-            )
+        await self._execute_write(
+            "UPDATE google_health_connections "
+            "SET last_synced_at = ?, last_sync_error = NULL "
+            "WHERE telegram_user_id = ?",
+            (_iso(now_utc()), telegram_user_id),
+        )
 
     async def mark_reauthorization_required(
         self,
@@ -313,10 +280,8 @@ class SqliteGoogleHealthStorage(SqlStorage):
     ) -> None:
         """Disable scheduled pulls while retaining only safe status metadata."""
         safe_error = (
-            error_code
-            if error_code.isascii()
-            and error_code.isprintable()
-            and len(error_code) <= 80
+            safe_error_code(error_code, "authorization_required")
+            if len(error_code) <= 80
             else "authorization_required"
         )
         async with self._lock:
@@ -352,14 +317,15 @@ class SqliteGoogleHealthStorage(SqlStorage):
             row = await self._fetch_one(
                 """
                 SELECT encrypted_refresh_token, status, last_refresh_requested_at
-                FROM google_health_connections
-                WHERE telegram_user_id = ?
+                FROM google_health_connections WHERE telegram_user_id = ?
                 """,
                 (telegram_user_id,),
             )
-            if row is None or row["encrypted_refresh_token"] is None:
-                return False, None
-            if row["status"] != "connected":
+            if (
+                row is None
+                or row["encrypted_refresh_token"] is None
+                or row["status"] != "connected"
+            ):
                 return False, None
             last_requested = row["last_refresh_requested_at"]
             if isinstance(last_requested, str):
@@ -369,11 +335,8 @@ class SqliteGoogleHealthStorage(SqlStorage):
                 if next_allowed > reference_time.astimezone(UTC):
                     return False, next_allowed
             await self._conn.execute(
-                """
-                UPDATE google_health_connections
-                SET last_refresh_requested_at = ?
-                WHERE telegram_user_id = ?
-                """,
+                "UPDATE google_health_connections "
+                "SET last_refresh_requested_at = ? WHERE telegram_user_id = ?",
                 (_iso(reference_time), telegram_user_id),
             )
             return True, None
@@ -384,15 +347,7 @@ class SqliteGoogleHealthStorage(SqlStorage):
         summaries: list[Mapping[str, Any]],
     ) -> None:
         """Upsert normalized days by Telegram identity and civil date."""
-        now = _iso(now_utc())
-        rows: list[tuple[str, str, str, str]] = []
-        for summary in summaries:
-            summary_date = summary.get("date")
-            if not isinstance(summary_date, str) or not summary_date:
-                continue
-            rows.append(
-                (telegram_user_id, summary_date, json.dumps(dict(summary)), now)
-            )
+        rows = _summary_rows(telegram_user_id, summaries)
         if not rows:
             return
         async with self._lock:
@@ -417,41 +372,25 @@ class SqliteGoogleHealthStorage(SqlStorage):
         end_date: str,
     ) -> None:
         """Replace all normalized records inside one successful sync window."""
-        now = _iso(now_utc())
-        rows: list[tuple[str, str, str, str]] = []
-        for summary in summaries:
-            summary_date = summary.get("date")
-            if not isinstance(summary_date, str) or not summary_date:
-                continue
-            rows.append(
-                (telegram_user_id, summary_date, json.dumps(dict(summary)), now)
+        rows = _summary_rows(telegram_user_id, summaries)
+        async with self._transaction():
+            await self._conn.execute(
+                """
+                DELETE FROM google_health_daily_summaries
+                WHERE telegram_user_id = ?
+                  AND summary_date >= ? AND summary_date < ?
+                """,
+                (telegram_user_id, start_date, end_date),
             )
-
-        async with self._lock:
-            await self._conn.execute("BEGIN")
-            try:
-                await self._conn.execute(
+            if rows:
+                await self._conn.executemany(
                     """
-                    DELETE FROM google_health_daily_summaries
-                    WHERE telegram_user_id = ?
-                      AND summary_date >= ?
-                      AND summary_date < ?
+                    INSERT INTO google_health_daily_summaries
+                        (telegram_user_id, summary_date, summary_json, updated_at)
+                    VALUES (?, ?, ?, ?)
                     """,
-                    (telegram_user_id, start_date, end_date),
+                    rows,
                 )
-                if rows:
-                    await self._conn.executemany(
-                        """
-                        INSERT INTO google_health_daily_summaries
-                            (telegram_user_id, summary_date, summary_json, updated_at)
-                        VALUES (?, ?, ?, ?)
-                        """,
-                        rows,
-                    )
-                await self._conn.execute("COMMIT")
-            except Exception:
-                await self._conn.execute("ROLLBACK")
-                raise
 
     async def get_daily_summaries(
         self,
@@ -463,8 +402,7 @@ class SqliteGoogleHealthStorage(SqlStorage):
         """Read only normalized records in a closed-open date range."""
         rows = await self._fetch_all(
             """
-            SELECT summary_json
-            FROM google_health_daily_summaries
+            SELECT summary_json FROM google_health_daily_summaries
             WHERE telegram_user_id = ? AND summary_date >= ? AND summary_date < ?
             ORDER BY summary_date ASC
             """,
@@ -482,29 +420,41 @@ class SqliteGoogleHealthStorage(SqlStorage):
 
     async def delete_connection(self, telegram_user_id: str) -> bool:
         """Delete credentials, OAuth state, and normalized health data."""
-        async with self._lock:
-            await self._conn.execute("BEGIN")
-            try:
-                await self._nutrition.cancel(telegram_user_id)
-                await self.archive.clear(telegram_user_id)
-                cursor = await self._conn.execute(
+        async with self._transaction():
+            await self._nutrition.cancel(telegram_user_id)
+            await self.archive.clear(telegram_user_id)
+            deleted = (
+                await self._execute_write(
                     "DELETE FROM google_health_connections WHERE telegram_user_id = ?",
                     (telegram_user_id,),
+                    use_lock=False,
                 )
+                > 0
+            )
+            for table in (
+                "google_health_oauth_states",
+                "google_health_daily_summaries",
+            ):
                 await self._conn.execute(
-                    "DELETE FROM google_health_oauth_states WHERE telegram_user_id = ?",
+                    f"DELETE FROM {table} WHERE telegram_user_id = ?",  # noqa: S608
                     (telegram_user_id,),
                 )
-                await self._conn.execute(
-                    "DELETE FROM google_health_daily_summaries "
-                    "WHERE telegram_user_id = ?",
-                    (telegram_user_id,),
-                )
-                await self._conn.execute("COMMIT")
-                return cursor.rowcount > 0
-            except Exception:
-                await self._conn.execute("ROLLBACK")
-                raise
+        return deleted
+
+
+def _summary_rows(
+    telegram_user_id: str, summaries: list[Mapping[str, Any]]
+) -> list[tuple[str, str, str, str]]:
+    now = _iso(now_utc())
+    return [
+        (telegram_user_id, summary_date, json.dumps(dict(summary)), now)
+        for summary in summaries
+        if isinstance(summary_date := summary.get("date"), str) and summary_date
+    ]
+
+
+def _opt_str(value: Any) -> str | None:
+    return str(value) if value is not None else None
 
 
 def _connection_from_row(row: Mapping[str, Any]) -> HealthConnection:
@@ -519,33 +469,17 @@ def _connection_from_row(row: Mapping[str, Any]) -> HealthConnection:
     )
     return HealthConnection(
         telegram_user_id=str(row["telegram_user_id"]),
-        encrypted_refresh_token=(
-            str(row["encrypted_refresh_token"])
-            if row["encrypted_refresh_token"] is not None
-            else None
-        ),
+        encrypted_refresh_token=_opt_str(row["encrypted_refresh_token"]),
         health_user_id=str(row["health_user_id"]),
-        legacy_fitbit_user_id=(
-            str(row["legacy_fitbit_user_id"])
-            if row["legacy_fitbit_user_id"] is not None
-            else None
-        ),
+        legacy_fitbit_user_id=_opt_str(row["legacy_fitbit_user_id"]),
         scopes=scopes,
         status=str(row["status"]),
         connected_at=str(row["connected_at"]),
         generation=str(row["generation"]),
         archive_consent_version=int(row["archive_consent_version"]),
-        last_synced_at=(
-            str(row["last_synced_at"]) if row["last_synced_at"] is not None else None
-        ),
-        last_refresh_requested_at=(
-            str(row["last_refresh_requested_at"])
-            if row["last_refresh_requested_at"] is not None
-            else None
-        ),
-        last_sync_error=(
-            str(row["last_sync_error"]) if row["last_sync_error"] is not None else None
-        ),
+        last_synced_at=_opt_str(row["last_synced_at"]),
+        last_refresh_requested_at=_opt_str(row["last_refresh_requested_at"]),
+        last_sync_error=_opt_str(row["last_sync_error"]),
     )
 
 
@@ -555,6 +489,6 @@ def _iso(value: datetime) -> str:
 
 def _parse_timestamp(value: str) -> datetime:
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
+    return (
+        parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    )

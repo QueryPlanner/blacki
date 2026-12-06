@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
@@ -27,6 +27,8 @@ from blacki.telegram.progress_callbacks import (
     telegram_live_tool_progress_enabled,
 )
 
+_CLIENT_PATCH = "blacki.telegram.progress_callbacks.TelegramApiClient"
+
 
 @pytest.fixture(autouse=True)
 async def reset_live_tool_progress() -> AsyncIterator[None]:
@@ -38,6 +40,59 @@ async def reset_live_tool_progress() -> AsyncIterator[None]:
 def configure_telegram(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TELEGRAM_ENABLED", "true")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token")
+
+
+def _tool(name: str) -> BaseTool:
+    return cast(BaseTool, MockBaseTool(name))
+
+
+def _tool_ctx(
+    chat_id: str | None = "42", invocation_id: str | None = None
+) -> ToolContext:
+    state = {"telegram_chat_id": chat_id} if chat_id is not None else {}
+    ctx = MockToolContext(state=MockState(state))
+    if invocation_id is not None:
+        ctx.invocation_id = invocation_id
+    return cast(ToolContext, ctx)
+
+
+def _cb_ctx(
+    chat_id: str | None = "42", invocation_id: str | None = None
+) -> CallbackContext:
+    ctx = MagicMock(spec=CallbackContext)
+    ctx.state = MockState({"telegram_chat_id": chat_id} if chat_id is not None else {})
+    if invocation_id is not None:
+        ctx.invocation_id = invocation_id
+    return cast(CallbackContext, ctx)
+
+
+def _mock_client(
+    *, send_side_effect: Any = None, edit_side_effect: Any = None
+) -> MagicMock:
+    client = MagicMock()
+    client.send_message = AsyncMock(
+        return_value=MagicMock(message_id=7), side_effect=send_side_effect
+    )
+    client.edit_message_text = AsyncMock(
+        return_value=MagicMock(message_id=7), side_effect=edit_side_effect
+    )
+    client.close = AsyncMock()
+    return client
+
+
+def _fc_response(
+    text: str | None = "hello",
+    *,
+    thought: bool = False,
+    tool_name: str = "brave_search",
+) -> LlmResponse:
+    parts: list[Part] = []
+    if text is not None:
+        parts.append(
+            Part(text=text, thought=thought) if thought else Part.from_text(text=text)
+        )
+    parts.append(Part(function_call=FunctionCall(name=tool_name, args={})))
+    return LlmResponse(content=Content(parts=parts))
 
 
 @pytest.mark.parametrize(
@@ -58,17 +113,18 @@ def test_live_progress_requires_configured_telegram(
     monkeypatch.setenv("TELEGRAM_TOOL_PROGRESS_MODE", "off")
     assert telegram_live_tool_progress_enabled() is True
 
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "   ")
+    assert telegram_live_tool_progress_enabled() is False
 
-def test_telegram_tool_failure_becomes_a_recoverable_result() -> None:
-    context = MockToolContext(state=MockState({"telegram_chat_id": "42"}))
 
+def test_telegram_tool_failure_recovery_and_retry_blocking() -> None:
+    ctx = _tool_ctx("42", invocation_id="turn-1")
+    tool = _tool("restore_user_file")
+
+    clear_telegram_tool_failure(ctx)
     result = recover_telegram_tool_error(
-        cast(BaseTool, MockBaseTool("restore_user_file")),
-        {"object_id": "opaque"},
-        cast(ToolContext, context),
-        RuntimeError("sandbox endpoint unavailable"),
+        tool, {"object_id": "opaque"}, ctx, RuntimeError("sandbox endpoint unavailable")
     )
-
     assert result == {
         "status": "error",
         "error": (
@@ -78,23 +134,7 @@ def test_telegram_tool_failure_becomes_a_recoverable_result() -> None:
         ),
     }
 
-
-def test_telegram_tool_failure_is_suppressed_for_the_current_invocation() -> None:
-    context = MockToolContext(
-        invocation_id="turn-1",
-        state=MockState({"telegram_chat_id": "42"}),
-    )
-    tool = cast(BaseTool, MockBaseTool("restore_user_file"))
-
-    clear_telegram_tool_failure(cast(CallbackContext, context))
-    recover_telegram_tool_error(tool, {}, cast(ToolContext, context), RuntimeError())
-    blocked = block_telegram_tool_retry(
-        tool,
-        {},
-        cast(ToolContext, context),
-    )
-
-    assert blocked == {
+    assert block_telegram_tool_retry(tool, {}, ctx) == {
         "status": "error",
         "error": (
             "The restore_user_file tool already failed in this turn. "
@@ -103,27 +143,12 @@ def test_telegram_tool_failure_is_suppressed_for_the_current_invocation() -> Non
         ),
     }
 
-    clear_telegram_tool_failure(cast(CallbackContext, context))
-    assert block_telegram_tool_retry(tool, {}, cast(ToolContext, context)) is None
+    clear_telegram_tool_failure(ctx)
+    assert block_telegram_tool_retry(tool, {}, ctx) is None
 
-
-def test_telegram_tool_failure_recovery_skips_non_telegram_sessions() -> None:
-    result = recover_telegram_tool_error(
-        cast(BaseTool, MockBaseTool("restore_user_file")),
-        {},
-        cast(ToolContext, MockToolContext(state=MockState({}))),
-        RuntimeError("sandbox endpoint unavailable"),
-    )
-
-    assert result is None
-    assert (
-        block_telegram_tool_retry(
-            cast(BaseTool, MockBaseTool("restore_user_file")),
-            {},
-            cast(ToolContext, MockToolContext(state=MockState({}))),
-        )
-        is None
-    )
+    non_tg = _tool_ctx(None)
+    assert recover_telegram_tool_error(tool, {}, non_tg, RuntimeError("down")) is None
+    assert block_telegram_tool_retry(tool, {}, non_tg) is None
 
 
 def test_telegram_config_ignores_removed_progress_options() -> None:
@@ -135,70 +160,40 @@ def test_telegram_config_ignores_removed_progress_options() -> None:
             "TELEGRAM_TOOL_PROGRESS_MODE": "off",
         }
     )
-
     assert config.is_configured() is True
     assert not hasattr(config, "telegram_tool_notifications")
     assert not hasattr(config, "telegram_tool_progress_mode")
 
 
-@pytest.mark.asyncio
-async def test_live_progress_is_inert_without_telegram_configuration() -> None:
-    context = MockToolContext(state=MockState({"telegram_chat_id": "42"}))
-    with patch("blacki.telegram.progress_callbacks.TelegramApiClient") as client_class:
+@pytest.mark.parametrize(
+    ("configure", "chat_id"),
+    [(False, "42"), (True, None), (True, "not-a-number")],
+)
+async def test_before_tool_inert_when_unconfigured_or_bad_chat(
+    monkeypatch: pytest.MonkeyPatch, configure: bool, chat_id: str | None
+) -> None:
+    if configure:
+        configure_telegram(monkeypatch)
+    with patch(_CLIENT_PATCH) as client_class:
         await notify_telegram_before_tool(
-            cast(BaseTool, MockBaseTool("brave_search")),
-            {"query": "test"},
-            cast(ToolContext, context),
+            _tool("brave_search"), {"query": "test"}, _tool_ctx(chat_id)
         )
-
     client_class.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_live_progress_skips_non_telegram_sessions(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    configure_telegram(monkeypatch)
-    client = MagicMock()
-    client.send_message = AsyncMock()
-
-    with patch(
-        "blacki.telegram.progress_callbacks.TelegramApiClient", return_value=client
-    ):
-        await notify_telegram_before_tool(
-            cast(BaseTool, MockBaseTool("brave_search")),
-            {"query": "test"},
-            cast(ToolContext, MockToolContext(state=MockState({}))),
-        )
-
-    client.send_message.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_live_progress_uses_one_message_for_a_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     configure_telegram(monkeypatch)
-    client = MagicMock()
-    client.send_message = AsyncMock(return_value=MagicMock(message_id=7))
-    client.edit_message_text = AsyncMock(return_value=MagicMock(message_id=7))
-    context = MockToolContext(state=MockState({"telegram_chat_id": "42"}))
-    context.invocation_id = "turn-1"
+    client = _mock_client()
+    ctx = _tool_ctx("42", invocation_id="turn-1")
 
-    with patch(
-        "blacki.telegram.progress_callbacks.TelegramApiClient", return_value=client
-    ):
+    with patch(_CLIENT_PATCH, return_value=client):
         await notify_telegram_before_tool(
-            cast(BaseTool, MockBaseTool("brave_search")),
-            {"query": "first"},
-            cast(ToolContext, context),
+            _tool("brave_search"), {"query": "first"}, ctx
         )
         callbacks_module._INTERMEDIATE_NOTIFY_LAST["42"] = 0
-        await notify_telegram_before_tool(
-            cast(BaseTool, MockBaseTool("get_calorie_summary")),
-            {},
-            cast(ToolContext, context),
-        )
+        await notify_telegram_before_tool(_tool("get_calorie_summary"), {}, ctx)
 
     client.send_message.assert_awaited_once()
     assert (
@@ -212,38 +207,20 @@ async def test_live_progress_uses_one_message_for_a_turn(
     )
 
 
-@pytest.mark.asyncio
 async def test_live_progress_uses_model_preamble_then_finishes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     configure_telegram(monkeypatch)
-    client = MagicMock()
-    client.send_message = AsyncMock(return_value=MagicMock(message_id=7))
-    client.edit_message_text = AsyncMock(return_value=MagicMock(message_id=7))
-    context = MagicMock(spec=CallbackContext)
-    context.state = MockState({"telegram_chat_id": "42"})
-    context.invocation_id = "turn-2"
-    response = LlmResponse(
-        content=Content(
-            parts=[
-                Part.from_text(text="Checking your meals"),
-                Part(function_call=FunctionCall(name="get_calorie_summary", args={})),
-            ]
-        )
-    )
-    tool_context = MockToolContext(state=MockState({"telegram_chat_id": "42"}))
-    tool_context.invocation_id = "turn-2"
+    client = _mock_client()
+    cb_ctx = _cb_ctx("42", invocation_id="turn-2")
+    response = _fc_response("Checking your meals", tool_name="get_calorie_summary")
 
-    with patch(
-        "blacki.telegram.progress_callbacks.TelegramApiClient", return_value=client
-    ):
-        await notify_telegram_after_model(context, response)
+    with patch(_CLIENT_PATCH, return_value=client):
+        await notify_telegram_after_model(cb_ctx, response)
         await notify_telegram_before_tool(
-            cast(BaseTool, MockBaseTool("get_calorie_summary")),
-            {},
-            cast(ToolContext, tool_context),
+            _tool("get_calorie_summary"), {}, _tool_ctx("42", invocation_id="turn-2")
         )
-        await notify_telegram_after_agent(context)
+        await notify_telegram_after_agent(cb_ctx)
 
     assert client.send_message.await_args.kwargs["text"] == "Checking your meals"
     assert client.edit_message_text.await_args.kwargs["text"].startswith(
@@ -252,176 +229,100 @@ async def test_live_progress_uses_model_preamble_then_finishes(
     assert (42, None, "turn-2") not in callbacks_module._LIVE_STATUS_SESSIONS
 
 
-@pytest.mark.asyncio
 async def test_live_progress_redacts_private_tool_arguments(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     configure_telegram(monkeypatch)
-    client = MagicMock()
-    client.send_message = AsyncMock(return_value=MagicMock(message_id=7))
-    context = MockToolContext(state=MockState({"telegram_chat_id": "42"}))
-
-    with patch(
-        "blacki.telegram.progress_callbacks.TelegramApiClient", return_value=client
-    ):
+    client = _mock_client()
+    with patch(_CLIENT_PATCH, return_value=client):
         await notify_telegram_before_tool(
-            cast(BaseTool, MockBaseTool("send_text_to_speech")),
+            _tool("send_text_to_speech"),
             {"text": "private spoken content"},
-            cast(ToolContext, context),
+            _tool_ctx("42"),
         )
-
     assert client.send_message.await_args.kwargs["text"] == "Generating speech…"
 
 
-@pytest.mark.asyncio
 async def test_live_progress_telegram_errors_do_not_block_tool(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     configure_telegram(monkeypatch)
-    client = MagicMock()
-    client.send_message = AsyncMock(
-        side_effect=TelegramApiError("bad request", error_code=400)
+    client = _mock_client(
+        send_side_effect=TelegramApiError("bad request", error_code=400)
     )
-    context = MockToolContext(state=MockState({"telegram_chat_id": "42"}))
-
-    with patch(
-        "blacki.telegram.progress_callbacks.TelegramApiClient", return_value=client
-    ):
+    with patch(_CLIENT_PATCH, return_value=client):
         await notify_telegram_before_tool(
-            cast(BaseTool, MockBaseTool("brave_search")),
-            {"query": "test"},
-            cast(ToolContext, context),
+            _tool("brave_search"), {"query": "test"}, _tool_ctx("42")
         )
-
     client.send_message.assert_awaited_once()
 
 
-@pytest.mark.asyncio
-async def test_live_progress_ignores_thought_only_model_text(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(None, None), ("  ", None), ("not-a-number", None), ("42", 42), (7, 7)],
+)
+def test_parse_optional_int_variants(
+    raw: str | int | None, expected: int | None
 ) -> None:
-    configure_telegram(monkeypatch)
-    context = MagicMock(spec=CallbackContext)
-    context.state = MockState({"telegram_chat_id": "42"})
-    context.invocation_id = "turn-3"
-    response = LlmResponse(
-        content=Content(
-            parts=[
-                Part(text="internal", thought=True),
-                Part(function_call=FunctionCall(name="brave_search", args={})),
-            ]
-        )
-    )
-
-    await notify_telegram_after_model(context, response)
-
-    assert (42, None, "turn-3") not in callbacks_module._LIVE_STATUS_SESSIONS
+    assert callbacks_module._parse_optional_int(raw) == expected
 
 
-def test_live_progress_treats_blank_token_as_unconfigured(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("TELEGRAM_ENABLED", "true")
-    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "   ")
-
-    assert telegram_live_tool_progress_enabled() is False
-
-
-def test_parse_optional_int_variants() -> None:
-    assert callbacks_module._parse_optional_int(None) is None
-    assert callbacks_module._parse_optional_int("  ") is None
-    assert callbacks_module._parse_optional_int("not-a-number") is None
-    assert callbacks_module._parse_optional_int("42") == 42
-    assert callbacks_module._parse_optional_int(7) == 7
-
-
-def test_evict_oldest_rate_limit_entries() -> None:
+def test_evict_oldest() -> None:
     storage = {"a": 1.0, "b": 2.0, "c": 3.0}
-    callbacks_module._evict_oldest_rate_limit_entries(storage, 0)
+    callbacks_module._evict_oldest(storage, 0, lambda ts: ts)
     assert storage == {"a": 1.0, "b": 2.0, "c": 3.0}
-
-    callbacks_module._evict_oldest_rate_limit_entries(storage, 2)
+    callbacks_module._evict_oldest(storage, 2, lambda ts: ts)
     assert storage == {"c": 3.0}
-
-    callbacks_module._evict_oldest_rate_limit_entries({}, 5)
-
-
-def test_evict_oldest_live_status_sessions() -> None:
-    session_a = callbacks_module._LiveStatusSession(last_sent_time=1.0)
-    session_b = callbacks_module._LiveStatusSession(last_sent_time=2.0)
-    key_a: tuple[int, int | None, str | None] = (1, None, "a")
-    key_b: tuple[int, int | None, str | None] = (2, None, "b")
-    storage = {key_a: session_a, key_b: session_b}
-
-    callbacks_module._evict_oldest_live_status_sessions(storage, 0)
-    assert storage == {key_a: session_a, key_b: session_b}
-
-    callbacks_module._evict_oldest_live_status_sessions(storage, 1)
-    assert storage == {key_b: session_b}
-
-    callbacks_module._evict_oldest_live_status_sessions({}, 5)
+    callbacks_module._evict_oldest({}, 5, lambda ts: ts)
 
 
-@pytest.mark.asyncio
-async def test_rate_limit_allows_notification_too_soon() -> None:
+async def test_rate_limit_allows_notification() -> None:
     storage: dict[str, float] = {"chat": 100.0}
-    allowed = await callbacks_module._rate_limit_allows_notification(
-        "chat",
-        100.1,
-        storage=storage,
-        min_interval=0.35,
-        max_entries=8192,
-        lock=callbacks_module._INTERMEDIATE_NOTIFY_LOCK,
+    assert (
+        await callbacks_module._rate_limit_allows_notification(
+            "chat",
+            100.1,
+            storage=storage,
+            min_interval=0.35,
+            max_entries=8192,
+            lock=callbacks_module._INTERMEDIATE_NOTIFY_LOCK,
+        )
+        is False
     )
 
-    assert allowed is False
-
-
-@pytest.mark.asyncio
-async def test_rate_limit_allows_notification_evicts_when_full() -> None:
-    storage: dict[str, float] = {"old": 0.0, "older": 0.0}
-    allowed = await callbacks_module._rate_limit_allows_notification(
-        "new-chat",
-        100.0,
-        storage=storage,
-        min_interval=0.35,
-        max_entries=2,
-        lock=callbacks_module._INTERMEDIATE_NOTIFY_LOCK,
+    full: dict[str, float] = {"old": 0.0, "older": 0.0}
+    assert (
+        await callbacks_module._rate_limit_allows_notification(
+            "new-chat",
+            100.0,
+            storage=full,
+            min_interval=0.35,
+            max_entries=2,
+            lock=callbacks_module._INTERMEDIATE_NOTIFY_LOCK,
+        )
+        is True
     )
-
-    assert allowed is True
-    assert "new-chat" in storage
+    assert "new-chat" in full
 
 
-@pytest.mark.asyncio
 async def test_first_status_sends_keep_rate_limit_map_bounded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Initial status sends must use the same bounded timestamp path as edits."""
     configure_telegram(monkeypatch)
     monkeypatch.setattr(callbacks_module, "_MAX_INTERMEDIATE_NOTIFY_RATE_ENTRIES", 2)
-    client = MagicMock()
-    client.send_message = AsyncMock(return_value=MagicMock(message_id=7))
+    client = _mock_client()
 
-    with patch(
-        "blacki.telegram.progress_callbacks.TelegramApiClient", return_value=client
-    ):
+    with patch(_CLIENT_PATCH, return_value=client):
         for chat_id in (1, 2, 3):
-            context = MockToolContext(
-                state=MockState({"telegram_chat_id": str(chat_id)})
-            )
-            context.invocation_id = f"turn-{chat_id}"
             await notify_telegram_before_tool(
-                cast(BaseTool, MockBaseTool("brave_search")),
+                _tool("brave_search"),
                 {"query": "test"},
-                cast(ToolContext, context),
+                _tool_ctx(str(chat_id), invocation_id=f"turn-{chat_id}"),
             )
 
-    assert len(callbacks_module._INTERMEDIATE_NOTIFY_LAST) == 2
     assert set(callbacks_module._INTERMEDIATE_NOTIFY_LAST) == {"2", "3"}
 
 
-@pytest.mark.asyncio
 async def test_get_or_create_live_status_session_evicts_when_full(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -430,104 +331,69 @@ async def test_get_or_create_live_status_session_evicts_when_full(
         callbacks_module._LIVE_STATUS_SESSIONS[(i, None, "seed")] = (
             callbacks_module._LiveStatusSession(last_sent_time=float(i))
         )
-
     await callbacks_module._get_or_create_live_status_session((99, None, "c"))
-
     assert (0, None, "seed") not in callbacks_module._LIVE_STATUS_SESSIONS
     assert (99, None, "c") in callbacks_module._LIVE_STATUS_SESSIONS
 
 
-@pytest.mark.asyncio
-async def test_safe_send_status_message_unexpected_error() -> None:
-    client = MagicMock()
-    client.send_message = AsyncMock(side_effect=RuntimeError("boom"))
-
-    result = await callbacks_module._safe_send_status_message(
-        client, chat_id=1, text="hi"
+async def test_safe_send_and_edit_error_branches() -> None:
+    client = _mock_client(send_side_effect=RuntimeError("boom"))
+    assert (
+        await callbacks_module._safe_send_status_message(client, chat_id=1, text="hi")
+        is None
     )
 
-    assert result is None
+    for error, expected in [
+        (TelegramApiError("bad request", error_code=400), False),
+        (TelegramApiError("message is not modified", error_code=500), False),
+        (TelegramApiError("message is not modified", error_code=400), True),
+        (RuntimeError("boom"), False),
+    ]:
+        api = create_autospec(TelegramApiClient, instance=True, spec_set=True)
+        api.edit_message_text = AsyncMock(side_effect=error)
+        assert (
+            await callbacks_module._safe_edit_message_text(
+                api, chat_id=1, message_id=7, text="hi"
+            )
+            is expected
+        )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("error_code", "message"),
-    [(400, "bad request"), (500, "message is not modified")],
-)
-async def test_safe_edit_message_text_error_branches(
-    error_code: int, message: str
-) -> None:
-    client = create_autospec(TelegramApiClient, instance=True, spec_set=True)
-    client.edit_message_text = AsyncMock(
-        side_effect=TelegramApiError(message, error_code=error_code)
-    )
-
-    result = await callbacks_module._safe_edit_message_text(
-        client, chat_id=1, message_id=7, text="hi"
-    )
-
-    assert result is False
-
-
-@pytest.mark.asyncio
-async def test_safe_edit_message_text_treats_not_modified_as_success() -> None:
-    client = MagicMock()
-    client.edit_message_text = AsyncMock(
-        side_effect=TelegramApiError("message is not modified", error_code=400)
-    )
-
-    result = await callbacks_module._safe_edit_message_text(
-        client, chat_id=1, message_id=7, text="hi"
-    )
-
-    assert result is True
-
-
-@pytest.mark.asyncio
-async def test_safe_edit_message_text_unexpected_error() -> None:
-    client = MagicMock()
-    client.edit_message_text = AsyncMock(side_effect=RuntimeError("boom"))
-
-    result = await callbacks_module._safe_edit_message_text(
-        client, chat_id=1, message_id=7, text="hi"
-    )
-
-    assert result is False
-
-
-def test_schedule_shared_notify_client_close_for_tests_no_running_loop() -> None:
-    client = MagicMock()
-    client.close = AsyncMock()
-    callbacks_module._shared_notify_client = client
+def test_schedule_shared_notify_client_close_no_loop() -> None:
+    callbacks_module._shared_notify_client = _mock_client()
     callbacks_module._shared_notify_token = "test-bot-token"  # noqa: S105
-
     callbacks_module._schedule_shared_notify_client_close_for_tests()
-
     assert callbacks_module._shared_notify_client is None
 
 
-@pytest.mark.asyncio
 async def test_schedule_shared_notify_client_close_create_task_fails() -> None:
-    client = MagicMock()
-    client.close = AsyncMock()
-    callbacks_module._shared_notify_client = client
+    callbacks_module._shared_notify_client = _mock_client()
     callbacks_module._shared_notify_token = "test-bot-token"  # noqa: S105
-
     fake_loop = MagicMock()
     fake_loop.create_task = MagicMock(side_effect=RuntimeError("closed loop"))
-
     with patch("asyncio.get_running_loop", return_value=fake_loop):
         callbacks_module._schedule_shared_notify_client_close_for_tests()
-
     assert callbacks_module._shared_notify_client is None
 
 
-@pytest.mark.asyncio
-async def test_close_shared_notify_client() -> None:
-    client = MagicMock()
-    client.close = AsyncMock()
+async def test_schedule_shared_notify_client_close_swallows_error() -> None:
+    failing = _mock_client()
+    failing.close = AsyncMock(side_effect=RuntimeError("close boom"))
+    callbacks_module._shared_notify_client = failing
+    callbacks_module._schedule_shared_notify_client_close_for_tests()
+    await asyncio.sleep(0)
+    failing.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("close_mode", ["ok", "error", "none"])
+async def test_close_shared_notify_client(close_mode: str) -> None:
+    client = None if close_mode == "none" else _mock_client()
+    if client is not None and close_mode == "error":
+        client.close = AsyncMock(side_effect=RuntimeError("boom"))
     callbacks_module._shared_notify_client = client
-    callbacks_module._shared_notify_token = "test-bot-token"  # noqa: S105
+    callbacks_module._shared_notify_token = (
+        None if client is None else "test-bot-token"  # noqa: S105
+    )
     callbacks_module._INTERMEDIATE_NOTIFY_LAST["42"] = 1.0
     callbacks_module._LIVE_STATUS_SESSIONS[(42, None, "turn")] = (
         callbacks_module._LiveStatusSession(message_id=7)
@@ -535,88 +401,44 @@ async def test_close_shared_notify_client() -> None:
 
     await callbacks_module.close_shared_notify_client()
 
-    client.close.assert_awaited_once()
-    assert callbacks_module._INTERMEDIATE_NOTIFY_LAST == {}
-    assert callbacks_module._LIVE_STATUS_SESSIONS == {}
-    assert callbacks_module._shared_notify_client is None
-
-
-@pytest.mark.asyncio
-async def test_close_shared_notify_client_swallows_close_error() -> None:
-    client = MagicMock()
-    client.close = AsyncMock(side_effect=RuntimeError("boom"))
-    callbacks_module._shared_notify_client = client
-    callbacks_module._shared_notify_token = "test-bot-token"  # noqa: S105
-    callbacks_module._INTERMEDIATE_NOTIFY_LAST["42"] = 1.0
-    callbacks_module._LIVE_STATUS_SESSIONS[(42, None, "turn")] = (
-        callbacks_module._LiveStatusSession(message_id=7)
-    )
-
-    await callbacks_module.close_shared_notify_client()
-
-    assert callbacks_module._INTERMEDIATE_NOTIFY_LAST == {}
-    assert callbacks_module._LIVE_STATUS_SESSIONS == {}
-    assert callbacks_module._shared_notify_client is None
-
-
-@pytest.mark.asyncio
-async def test_close_shared_notify_client_when_none_is_noop() -> None:
-    callbacks_module._shared_notify_client = None
-    callbacks_module._shared_notify_token = None
-    callbacks_module._INTERMEDIATE_NOTIFY_LAST["42"] = 1.0
-    callbacks_module._LIVE_STATUS_SESSIONS[(42, None, "turn")] = (
-        callbacks_module._LiveStatusSession(message_id=7)
-    )
-
-    await callbacks_module.close_shared_notify_client()
-
+    if client is not None:
+        client.close.assert_awaited_once()
     assert callbacks_module._shared_notify_client is None
     assert callbacks_module._INTERMEDIATE_NOTIFY_LAST == {}
     assert callbacks_module._LIVE_STATUS_SESSIONS == {}
 
 
-@pytest.mark.asyncio
 async def test_shared_telegram_notify_client_swaps_on_token_change() -> None:
-    old_client = MagicMock()
-    old_client.close = AsyncMock()
+    old_client = _mock_client()
     callbacks_module._shared_notify_client = old_client
     callbacks_module._shared_notify_token = "old-bot-token"  # noqa: S105
 
-    with patch("blacki.telegram.progress_callbacks.TelegramApiClient") as client_class:
-        new_client = await callbacks_module._shared_telegram_notify_client("new-token")
+    with patch(_CLIENT_PATCH) as client_class:
+        async with callbacks_module._shared_telegram_notify_client_lease(
+            "new-token"
+        ) as new_client:
+            assert new_client is client_class.return_value
 
     old_client.close.assert_awaited_once()
-    assert new_client is client_class.return_value
     await callbacks_module.close_shared_notify_client()
 
 
-@pytest.mark.asyncio
 async def test_close_waits_for_inflight_status_send(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Shutdown must not close a shared client during a status request."""
     configure_telegram(monkeypatch)
-    send_started = asyncio.Event()
-    release_send = asyncio.Event()
-    client = MagicMock()
+    send_started, release_send = asyncio.Event(), asyncio.Event()
 
     async def send_message(**_: object) -> MagicMock:
         send_started.set()
         await release_send.wait()
         return MagicMock(message_id=7)
 
-    client.send_message = AsyncMock(side_effect=send_message)
-    client.close = AsyncMock()
-    context = MockToolContext(state=MockState({"telegram_chat_id": "42"}))
-
-    with patch(
-        "blacki.telegram.progress_callbacks.TelegramApiClient", return_value=client
-    ):
+    client = _mock_client(send_side_effect=send_message)
+    with patch(_CLIENT_PATCH, return_value=client):
         send_task = asyncio.create_task(
             notify_telegram_before_tool(
-                cast(BaseTool, MockBaseTool("brave_search")),
-                {"query": "test"},
-                cast(ToolContext, context),
+                _tool("brave_search"), {"query": "test"}, _tool_ctx("42")
             )
         )
         await send_started.wait()
@@ -630,300 +452,120 @@ async def test_close_waits_for_inflight_status_send(
     client.close.assert_awaited_once()
 
 
-@pytest.mark.asyncio
-async def test_before_tool_invalid_chat_id_logs_warning(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    configure_telegram(monkeypatch)
-    context = MockToolContext(state=MockState({"telegram_chat_id": "not-a-number"}))
-
-    with patch("blacki.telegram.progress_callbacks.TelegramApiClient") as client_class:
-        await notify_telegram_before_tool(
-            cast(BaseTool, MockBaseTool("brave_search")),
-            {"query": "test"},
-            cast(ToolContext, context),
-        )
-
-    client_class.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_clear_progress_removes_only_matching_conversation() -> None:
-    """Unexpected turn exits should not remove another chat's live status."""
-    matching = (42, 7, "turn-1")
-    other_thread = (42, 8, "turn-2")
-    other_chat = (43, 7, "turn-3")
-    callbacks_module._LIVE_STATUS_SESSIONS[matching] = (
-        callbacks_module._LiveStatusSession(message_id=1)
-    )
-    callbacks_module._LIVE_STATUS_SESSIONS[other_thread] = (
-        callbacks_module._LiveStatusSession(message_id=2)
-    )
-    callbacks_module._LIVE_STATUS_SESSIONS[other_chat] = (
-        callbacks_module._LiveStatusSession(message_id=3)
-    )
-
+    matching, other_thread, other_chat = (42, 7, "t1"), (42, 8, "t2"), (43, 7, "t3")
+    for idx, key in enumerate((matching, other_thread, other_chat), start=1):
+        callbacks_module._LIVE_STATUS_SESSIONS[key] = (
+            callbacks_module._LiveStatusSession(message_id=idx)
+        )
     await callbacks_module.clear_telegram_progress_for_conversation(42, 7)
-
     assert matching not in callbacks_module._LIVE_STATUS_SESSIONS
     assert other_thread in callbacks_module._LIVE_STATUS_SESSIONS
     assert other_chat in callbacks_module._LIVE_STATUS_SESSIONS
 
 
-@pytest.mark.asyncio
 async def test_before_tool_blank_token_short_circuits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     configure_telegram(monkeypatch)
-    context = MockToolContext(state=MockState({"telegram_chat_id": "42"}))
-
     with patch(
         "blacki.telegram.progress_callbacks.telegram_live_tool_progress_enabled",
         return_value=True,
     ):
         monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "")
-        with patch(
-            "blacki.telegram.progress_callbacks.TelegramApiClient"
-        ) as client_class:
+        with patch(_CLIENT_PATCH) as client_class:
             await notify_telegram_before_tool(
-                cast(BaseTool, MockBaseTool("brave_search")),
-                {"query": "test"},
-                cast(ToolContext, context),
+                _tool("brave_search"), {"query": "test"}, _tool_ctx("42")
             )
-
     client_class.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_before_tool_skips_edit_when_label_unchanged(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    configure_telegram(monkeypatch)
-    client = MagicMock()
-    client.send_message = AsyncMock(return_value=MagicMock(message_id=7))
-    client.edit_message_text = AsyncMock(return_value=MagicMock(message_id=7))
-    context = MockToolContext(state=MockState({"telegram_chat_id": "42"}))
-    context.invocation_id = "turn-same-label"
-
-    with patch(
-        "blacki.telegram.progress_callbacks.TelegramApiClient", return_value=client
-    ):
-        await notify_telegram_before_tool(
-            cast(BaseTool, MockBaseTool("brave_search")),
-            {"query": "same"},
-            cast(ToolContext, context),
-        )
-        await notify_telegram_before_tool(
-            cast(BaseTool, MockBaseTool("brave_search")),
-            {"query": "same"},
-            cast(ToolContext, context),
-        )
-
-    client.edit_message_text.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_before_tool_coalesces_rapid_edits(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    configure_telegram(monkeypatch)
-    client = MagicMock()
-    client.send_message = AsyncMock(return_value=MagicMock(message_id=7))
-    client.edit_message_text = AsyncMock(return_value=MagicMock(message_id=7))
-    context = MockToolContext(state=MockState({"telegram_chat_id": "42"}))
-    context.invocation_id = "turn-coalesce"
-
-    with patch(
-        "blacki.telegram.progress_callbacks.TelegramApiClient", return_value=client
-    ):
-        await notify_telegram_before_tool(
-            cast(BaseTool, MockBaseTool("brave_search")),
-            {"query": "first"},
-            cast(ToolContext, context),
-        )
-        await notify_telegram_before_tool(
-            cast(BaseTool, MockBaseTool("get_calorie_summary")),
+@pytest.mark.parametrize(
+    ("second_tool", "second_args", "reset_rate_limit", "edit_error"),
+    [
+        ("brave_search", {"query": "same"}, False, None),
+        ("get_calorie_summary", {}, False, None),
+        (
+            "get_calorie_summary",
             {},
-            cast(ToolContext, context),
-        )
-
-    client.edit_message_text.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_before_tool_edit_failure_keeps_previous_label(
+            True,
+            TelegramApiError("bad request", error_code=400),
+        ),
+    ],
+)
+async def test_before_tool_edit_suppression_and_failure(
     monkeypatch: pytest.MonkeyPatch,
+    second_tool: str,
+    second_args: dict[str, Any],
+    reset_rate_limit: bool,
+    edit_error: Exception | None,
 ) -> None:
     configure_telegram(monkeypatch)
-    client = MagicMock()
-    client.send_message = AsyncMock(return_value=MagicMock(message_id=7))
-    client.edit_message_text = AsyncMock(
-        side_effect=TelegramApiError("bad request", error_code=400)
+    client = _mock_client(edit_side_effect=edit_error)
+    ctx = _tool_ctx("42", invocation_id="turn-edit")
+
+    with patch(_CLIENT_PATCH, return_value=client):
+        await notify_telegram_before_tool(_tool("brave_search"), {"query": "same"}, ctx)
+        if reset_rate_limit:
+            callbacks_module._INTERMEDIATE_NOTIFY_LAST["42"] = 0
+        await notify_telegram_before_tool(_tool(second_tool), second_args, ctx)
+
+    if edit_error is None:
+        client.edit_message_text.assert_not_awaited()
+    else:
+        session = callbacks_module._LIVE_STATUS_SESSIONS[(42, None, "turn-edit")]
+        assert session.last_sent_text == "Searching the web for *same*…"
+
+
+@pytest.mark.parametrize(
+    ("configure", "chat_id", "response"),
+    [
+        (False, "42", LlmResponse(content=None)),
+        (True, "42", LlmResponse(content=None)),
+        (True, "42", LlmResponse(content=Content(parts=[Part.from_text(text="text")]))),
+        (True, "42", _fc_response("internal", thought=True)),
+        (True, None, _fc_response("hello")),
+        (True, "not-a-number", _fc_response("hello")),
+    ],
+)
+async def test_after_model_early_returns(
+    monkeypatch: pytest.MonkeyPatch,
+    configure: bool,
+    chat_id: str | None,
+    response: LlmResponse,
+) -> None:
+    if configure:
+        configure_telegram(monkeypatch)
+    await notify_telegram_after_model(
+        _cb_ctx(chat_id, invocation_id="turn-early"), response
     )
-    context = MockToolContext(state=MockState({"telegram_chat_id": "42"}))
-    context.invocation_id = "turn-edit-fails"
-
-    with patch(
-        "blacki.telegram.progress_callbacks.TelegramApiClient", return_value=client
-    ):
-        await notify_telegram_before_tool(
-            cast(BaseTool, MockBaseTool("brave_search")),
-            {"query": "first"},
-            cast(ToolContext, context),
-        )
-        callbacks_module._INTERMEDIATE_NOTIFY_LAST["42"] = 0
-        await notify_telegram_before_tool(
-            cast(BaseTool, MockBaseTool("get_calorie_summary")),
-            {},
-            cast(ToolContext, context),
-        )
-
-    session = callbacks_module._LIVE_STATUS_SESSIONS[(42, None, "turn-edit-fails")]
-    assert session.last_sent_text == "Searching the web for *first*…"
-
-
-@pytest.mark.asyncio
-async def test_after_model_disabled_returns_early(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    context = MagicMock(spec=CallbackContext)
-    context.state = MockState({"telegram_chat_id": "42"})
-    response = LlmResponse(content=None)
-
-    await notify_telegram_after_model(context, response)
-
-
-@pytest.mark.asyncio
-async def test_after_model_without_content_returns_early(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    configure_telegram(monkeypatch)
-    context = MagicMock(spec=CallbackContext)
-    context.state = MockState({"telegram_chat_id": "42"})
-    response = LlmResponse(content=None)
-
-    await notify_telegram_after_model(context, response)
-
-
-@pytest.mark.asyncio
-async def test_after_model_without_function_call_returns_early(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    configure_telegram(monkeypatch)
-    context = MagicMock(spec=CallbackContext)
-    context.state = MockState({"telegram_chat_id": "42"})
-    response = LlmResponse(content=Content(parts=[Part.from_text(text="just text")]))
-
-    await notify_telegram_after_model(context, response)
-
     assert callbacks_module._LIVE_STATUS_SESSIONS == {}
 
 
-@pytest.mark.asyncio
-async def test_after_model_missing_chat_id_returns_early(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("configure", "chat_id"),
+    [(False, "42"), (True, None), (True, "not-a-number"), (True, "42")],
+)
+async def test_after_agent_early_returns(
+    monkeypatch: pytest.MonkeyPatch, configure: bool, chat_id: str | None
 ) -> None:
-    configure_telegram(monkeypatch)
-    context = MagicMock(spec=CallbackContext)
-    context.state = MockState({})
-    response = LlmResponse(
-        content=Content(
-            parts=[
-                Part.from_text(text="hello"),
-                Part(function_call=FunctionCall(name="brave_search", args={})),
-            ]
-        )
-    )
-
-    await notify_telegram_after_model(context, response)
-
-    assert callbacks_module._LIVE_STATUS_SESSIONS == {}
+    if configure:
+        configure_telegram(monkeypatch)
+    await notify_telegram_after_agent(_cb_ctx(chat_id, invocation_id="no-such-turn"))
 
 
-@pytest.mark.asyncio
-async def test_after_model_invalid_chat_id_returns_early(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    configure_telegram(monkeypatch)
-    context = MagicMock(spec=CallbackContext)
-    context.state = MockState({"telegram_chat_id": "not-a-number"})
-    response = LlmResponse(
-        content=Content(
-            parts=[
-                Part.from_text(text="hello"),
-                Part(function_call=FunctionCall(name="brave_search", args={})),
-            ]
-        )
-    )
-
-    await notify_telegram_after_model(context, response)
-
-    assert callbacks_module._LIVE_STATUS_SESSIONS == {}
-
-
-@pytest.mark.asyncio
-async def test_after_agent_disabled_returns_early() -> None:
-    context = MagicMock(spec=CallbackContext)
-    context.state = MockState({"telegram_chat_id": "42"})
-
-    await notify_telegram_after_agent(context)
-
-
-@pytest.mark.asyncio
-async def test_after_agent_missing_chat_id_returns_early(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    configure_telegram(monkeypatch)
-    context = MagicMock(spec=CallbackContext)
-    context.state = MockState({})
-
-    await notify_telegram_after_agent(context)
-
-
-@pytest.mark.asyncio
-async def test_after_agent_invalid_chat_id_returns_early(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    configure_telegram(monkeypatch)
-    context = MagicMock(spec=CallbackContext)
-    context.state = MockState({"telegram_chat_id": "not-a-number"})
-
-    await notify_telegram_after_agent(context)
-
-
-@pytest.mark.asyncio
-async def test_after_agent_no_session_returns_early(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    configure_telegram(monkeypatch)
-    context = MagicMock(spec=CallbackContext)
-    context.state = MockState({"telegram_chat_id": "42"})
-    context.invocation_id = "no-such-turn"
-
-    await notify_telegram_after_agent(context)
-
-
-@pytest.mark.asyncio
 async def test_after_agent_blank_token_short_circuits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     configure_telegram(monkeypatch)
-    context = MagicMock(spec=CallbackContext)
-    context.state = MockState({"telegram_chat_id": "42"})
-    context.invocation_id = "turn-blank-token"
-    session_key = (42, None, "turn-blank-token")
-    callbacks_module._LIVE_STATUS_SESSIONS[session_key] = (
+    callbacks_module._LIVE_STATUS_SESSIONS[(42, None, "turn-blank")] = (
         callbacks_module._LiveStatusSession(message_id=99)
     )
-
     with patch(
         "blacki.telegram.progress_callbacks.telegram_live_tool_progress_enabled",
         return_value=True,
     ):
         monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "")
-        with patch(
-            "blacki.telegram.progress_callbacks.TelegramApiClient"
-        ) as client_class:
-            await notify_telegram_after_agent(context)
-
+        with patch(_CLIENT_PATCH) as client_class:
+            await notify_telegram_after_agent(_cb_ctx("42", invocation_id="turn-blank"))
     client_class.assert_not_called()

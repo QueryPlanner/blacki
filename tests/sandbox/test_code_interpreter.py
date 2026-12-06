@@ -18,7 +18,6 @@ def mock_sandbox_manager() -> Generator[MagicMock, None, None]:
         yield manager
 
 
-@pytest.mark.asyncio
 async def test_sandbox_execute_code_success(mock_sandbox_manager: MagicMock) -> None:
     """Test successful code execution."""
     mock_sandbox = MagicMock()
@@ -59,7 +58,6 @@ async def test_sandbox_execute_code_success(mock_sandbox_manager: MagicMock) -> 
         assert "result1" in result["output"]
 
 
-@pytest.mark.asyncio
 async def test_sandbox_execute_code_with_stderr(
     mock_sandbox_manager: MagicMock,
 ) -> None:
@@ -98,7 +96,6 @@ async def test_sandbox_execute_code_with_stderr(
         assert "stderr1" in result["output"]
 
 
-@pytest.mark.asyncio
 async def test_sandbox_execute_code_timeout(
     mock_sandbox_manager: MagicMock,
 ) -> None:
@@ -129,7 +126,6 @@ async def test_sandbox_execute_code_timeout(
         assert "timed out after 1 seconds" in result["error"]
 
 
-@pytest.mark.asyncio
 async def test_sandbox_execute_code_with_execution_error(
     mock_sandbox_manager: MagicMock,
 ) -> None:
@@ -169,7 +165,6 @@ async def test_sandbox_execute_code_with_execution_error(
         assert "SyntaxError: invalid syntax" in result["error"]
 
 
-@pytest.mark.asyncio
 async def test_sandbox_execute_code_manager_error(
     mock_sandbox_manager: MagicMock,
 ) -> None:
@@ -190,7 +185,6 @@ async def test_sandbox_execute_code_manager_error(
     assert result["error"] == "Failed to create sandbox"
 
 
-@pytest.mark.asyncio
 async def test_sandbox_execute_code_sandbox_exception(
     mock_sandbox_manager: MagicMock,
 ) -> None:
@@ -217,7 +211,6 @@ async def test_sandbox_execute_code_sandbox_exception(
         assert "Sandbox code execution error" in result["error"]
 
 
-@pytest.mark.asyncio
 async def test_sandbox_execute_code_unexpected_exception(
     mock_sandbox_manager: MagicMock,
 ) -> None:

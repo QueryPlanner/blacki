@@ -1,7 +1,7 @@
 """Tests for Brave Search tool."""
 
 import logging
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -9,6 +9,7 @@ import pytest
 from conftest import MockState, MockToolContext
 from google.adk.tools import ToolContext
 
+import blacki.tools.brave_search as brave_mod
 from blacki.tools.brave_search import (
     _get_shared_brave_search_client,
     brave_search,
@@ -16,303 +17,121 @@ from blacki.tools.brave_search import (
 )
 
 
-class TestGetSharedBraveSearchClient:
-    """Tests for _get_shared_brave_search_client function."""
-
-    @pytest.mark.asyncio
-    async def test_creates_new_client(self) -> None:
-        """Should create a new client when none exists."""
-        await reset_brave_search_client_cache()
-
-        client = await _get_shared_brave_search_client()
-
-        assert client is not None
-
-        await reset_brave_search_client_cache()
-
-    @pytest.mark.asyncio
-    async def test_returns_existing_client(self) -> None:
-        """Should return the existing client."""
-        await reset_brave_search_client_cache()
-
-        client1 = await _get_shared_brave_search_client()
-        client2 = await _get_shared_brave_search_client()
-
-        assert client1 is client2
-
-        await reset_brave_search_client_cache()
+def _ctx() -> ToolContext:
+    return cast(ToolContext, MockToolContext(state=MockState({})))
 
 
-class TestResetBraveSearchClientCache:
-    """Tests for reset_brave_search_client_cache function."""
-
-    @pytest.mark.asyncio
-    async def test_resets_client_to_none(self) -> None:
-        """Should reset the shared client to None."""
-        import blacki.tools.brave_search as tools
-
-        tools._brave_search_client = httpx.AsyncClient()
-        assert tools._brave_search_client is not None
-
-        await reset_brave_search_client_cache()
-
-        assert tools._brave_search_client is None
-
-    @pytest.mark.asyncio
-    async def test_handles_none_client(self) -> None:
-        """Should handle already None client gracefully."""
-        import blacki.tools.brave_search as tools
-
-        tools._brave_search_client = None
-
-        await reset_brave_search_client_cache()
-
-        assert tools._brave_search_client is None
-
-    @pytest.mark.asyncio
-    async def test_handles_close_exception(self) -> None:
-        """Should handle exception during close gracefully."""
-        import blacki.tools.brave_search as tools
-
-        mock_client = AsyncMock()
-        mock_client.aclose = AsyncMock(side_effect=RuntimeError("close failed"))
-        tools._brave_search_client = mock_client
-
-        await reset_brave_search_client_cache()
-
-        assert tools._brave_search_client is None
+def _mock_client(response: Any = None, side_effect: Any = None) -> AsyncMock:
+    client = AsyncMock()
+    client.get = AsyncMock(return_value=response, side_effect=side_effect)
+    return client
 
 
-class TestBraveSearch:
-    """Tests for brave_search function."""
+@pytest.fixture(autouse=True)
+async def reset_client() -> None:
+    await reset_brave_search_client_cache()
 
-    @staticmethod
-    def _tool_context() -> ToolContext:
-        return cast(ToolContext, MockToolContext(state=MockState({})))
 
-    @pytest.fixture(autouse=True)
-    async def reset_client(self) -> None:
-        """Reset the shared client before each test."""
-        await reset_brave_search_client_cache()
+async def test_shared_client_lifecycle() -> None:
+    c1 = await _get_shared_brave_search_client()
+    assert c1 is not None and await _get_shared_brave_search_client() is c1
+    await reset_brave_search_client_cache()
+    assert brave_mod._brave_search_client is None
+    await reset_brave_search_client_cache()  # None client safe
 
-    @pytest.mark.asyncio
-    async def test_brave_search_missing_api_key(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Without API key, return a clear error payload."""
-        monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
-        tool_context = self._tool_context()
+    bad_client = AsyncMock()
+    bad_client.aclose = AsyncMock(side_effect=RuntimeError("close failed"))
+    brave_mod._brave_search_client = bad_client
+    await reset_brave_search_client_cache()
+    assert brave_mod._brave_search_client is None
 
-        result = await brave_search("test query", tool_context)
 
-        assert result["status"] == "error"
-        assert "BRAVE_SEARCH_API_KEY" in result["error"]
-        assert result["results"] == []
+async def test_missing_api_key_and_empty_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
+    missing = await brave_search("test query", _ctx())
+    assert (
+        missing["status"] == "error"
+        and "BRAVE_SEARCH_API_KEY" in missing["error"]
+        and missing["results"] == []
+    )
 
-    @pytest.mark.asyncio
-    async def test_brave_search_empty_query(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Empty query should return error."""
-        monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test_key")
-        tool_context = self._tool_context()
+    monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test_key")
+    empty = await brave_search("   ", _ctx())
+    assert (
+        empty["status"] == "error"
+        and "non-empty" in empty["error"].lower()
+        and empty["results"] == []
+    )
 
-        result = await brave_search("   ", tool_context)
 
-        assert result["status"] == "error"
-        assert "non-empty" in result["error"].lower()
-        assert result["results"] == []
-
-    @pytest.mark.asyncio
-    async def test_brave_search_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Successful search should return results."""
-        monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test_key")
-        tool_context = self._tool_context()
-
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {
-            "web": {
-                "results": [
-                    {
-                        "title": "Test Result 1",
-                        "url": "https://example.com/1",
-                        "description": "Description 1",
-                    },
-                    {
-                        "title": "Test Result 2",
-                        "url": "https://example.com/2",
-                        "description": "Description 2",
-                    },
-                ]
-            }
+@pytest.mark.parametrize(
+    ("raw_count", "count_arg", "expected_len"),
+    [(2, None, 2), (20, 5, 5), (0, None, 0)],
+)
+async def test_brave_search_success_variants(
+    monkeypatch: pytest.MonkeyPatch,
+    raw_count: int,
+    count_arg: int | None,
+    expected_len: int,
+) -> None:
+    monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test_key")
+    resp = MagicMock(status_code=200)
+    resp.json.return_value = {
+        "web": {
+            "results": [
+                {
+                    "title": f"Result {i}",
+                    "url": f"https://example.com/{i}",
+                    "description": f"Desc {i}",
+                }
+                for i in range(raw_count)
+            ]
         }
-
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=mock_response)
-
-        with patch(
-            "blacki.tools.brave_search._get_shared_brave_search_client",
-            return_value=mock_client,
-        ):
-            result = await brave_search("test query", tool_context)
-
-        assert result["status"] == "success"
-        assert result["query"] == "test query"
-        assert len(result["results"]) == 2
-        assert result["results"][0]["title"] == "Test Result 1"
-        assert result["results"][0]["url"] == "https://example.com/1"
-        assert result["results"][1]["title"] == "Test Result 2"
-
-    @pytest.mark.asyncio
-    async def test_brave_search_limits_results(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Should limit results to count parameter."""
-        monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test_key")
-        tool_context = self._tool_context()
-
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {
-            "web": {
-                "results": [
-                    {
-                        "title": f"Result {i}",
-                        "url": f"https://example.com/{i}",
-                        "description": f"Desc {i}",
-                    }
-                    for i in range(20)
-                ]
-            }
-        }
-
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=mock_response)
-
-        with patch(
-            "blacki.tools.brave_search._get_shared_brave_search_client",
-            return_value=mock_client,
-        ):
-            result = await brave_search("test query", tool_context, count=5)
-
-        assert result["status"] == "success"
-        assert len(result["results"]) == 5
-
-    @pytest.mark.asyncio
-    async def test_brave_search_invalid_api_key(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Invalid API key should return error."""
-        monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "invalid_key")
-        tool_context = self._tool_context()
-
-        mock_response = MagicMock()
-        mock_response.status_code = 401
-
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=mock_response)
-
-        with patch(
-            "blacki.tools.brave_search._get_shared_brave_search_client",
-            return_value=mock_client,
-        ):
-            result = await brave_search("test query", tool_context)
-
-        assert result["status"] == "error"
-        assert "Invalid" in result["error"]
-
-    @pytest.mark.asyncio
-    async def test_brave_search_rate_limit(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Rate limit should return error."""
-        monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test_key")
-        tool_context = self._tool_context()
-
-        mock_response = MagicMock()
-        mock_response.status_code = 429
-
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=mock_response)
-
-        with patch(
-            "blacki.tools.brave_search._get_shared_brave_search_client",
-            return_value=mock_client,
-        ):
-            result = await brave_search("test query", tool_context)
-
-        assert result["status"] == "error"
-        assert "rate limit" in result["error"].lower()
-
-    @pytest.mark.asyncio
-    async def test_brave_search_timeout(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """Timeout should be handled gracefully."""
-        monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test_key")
-        caplog.set_level(logging.DEBUG)
-        tool_context = self._tool_context()
-
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(side_effect=httpx.TimeoutException("timeout"))
-
-        with patch(
-            "blacki.tools.brave_search._get_shared_brave_search_client",
-            return_value=mock_client,
-        ):
-            result = await brave_search("test query", tool_context)
-
-        assert result["status"] == "error"
-        assert "failed" in result["error"].lower()
-
-    @pytest.mark.asyncio
-    async def test_brave_search_http_error(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """HTTP errors should be handled gracefully."""
-        monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test_key")
-        caplog.set_level(logging.DEBUG)
-        tool_context = self._tool_context()
-
-        mock_response = MagicMock()
-        mock_response.status_code = 500
-        mock_response.raise_for_status.side_effect = httpx.HTTPStatusError(
-            "Server error", request=MagicMock(), response=mock_response
+    }
+    with patch(
+        "blacki.tools.brave_search._get_shared_brave_search_client",
+        return_value=_mock_client(resp),
+    ):
+        kwargs = {"count": count_arg} if count_arg is not None else {}
+        res = await brave_search("test query", _ctx(), **kwargs)
+    assert (
+        res["status"] == "success"
+        and res["query"] == "test query"
+        and len(res["results"]) == expected_len
+    )
+    if expected_len:
+        assert (
+            res["results"][0]["title"] == "Result 0"
+            and res["results"][0]["url"] == "https://example.com/0"
         )
 
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=mock_response)
 
-        with patch(
-            "blacki.tools.brave_search._get_shared_brave_search_client",
-            return_value=mock_client,
-        ):
-            result = await brave_search("test query", tool_context)
-
-        assert result["status"] == "error"
-        assert "failed" in result["error"].lower()
-
-    @pytest.mark.asyncio
-    async def test_brave_search_empty_results(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Empty results should return empty list."""
-        monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test_key")
-        tool_context = self._tool_context()
-
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {"web": {"results": []}}
-
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=mock_response)
-
-        with patch(
-            "blacki.tools.brave_search._get_shared_brave_search_client",
-            return_value=mock_client,
-        ):
-            result = await brave_search("obscure query", tool_context)
-
-        assert result["status"] == "success"
-        assert result["results"] == []
+@pytest.mark.parametrize(
+    ("status_code", "side_effect", "expected"),
+    [
+        (401, None, "invalid"),
+        (429, None, "rate limit"),
+        (None, httpx.TimeoutException("timeout"), "failed"),
+        (500, None, "failed"),
+    ],
+)
+async def test_brave_search_error_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    status_code: int | None,
+    side_effect: Exception | None,
+    expected: str,
+) -> None:
+    monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test_key")
+    caplog.set_level(logging.DEBUG)
+    resp = MagicMock(status_code=status_code) if status_code else None
+    if status_code == 500 and resp is not None:
+        resp.raise_for_status.side_effect = httpx.HTTPStatusError(
+            "Server error", request=MagicMock(), response=resp
+        )
+    client = _mock_client(response=resp, side_effect=side_effect)
+    with patch(
+        "blacki.tools.brave_search._get_shared_brave_search_client", return_value=client
+    ):
+        res = await brave_search("test query", _ctx())
+    assert res["status"] == "error" and expected in res["error"].lower()

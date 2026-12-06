@@ -36,7 +36,6 @@ async def storage(conn, lock):
 class TestSqlitePreferencesStorage:
     """Tests for SqlitePreferencesStorage."""
 
-    @pytest.mark.asyncio
     async def test_initialize_creates_tables(self, conn, lock) -> None:
         """Should create tables on initialization."""
         storage = SqlitePreferencesStorage(conn, lock)
@@ -53,7 +52,6 @@ class TestSqlitePreferencesStorage:
         row = await cursor.fetchone()
         assert row is not None
 
-    @pytest.mark.asyncio
     async def test_get_existing(self, storage) -> None:
         """Should get an existing preference."""
         await storage.set("user1", "workout_split", {"monday": "push"})
@@ -62,14 +60,12 @@ class TestSqlitePreferencesStorage:
 
         assert result == {"monday": "push"}
 
-    @pytest.mark.asyncio
     async def test_get_not_found_returns_default(self, storage) -> None:
         """Should return default when preference not found."""
         result = await storage.get("user1", "calorie_goal", 2000)
 
         assert result == 2000
 
-    @pytest.mark.asyncio
     async def test_set(self, storage) -> None:
         """Should set a preference."""
         await storage.set("user1", "calorie_goal", 2500)
@@ -77,7 +73,6 @@ class TestSqlitePreferencesStorage:
         result = await storage.get("user1", "calorie_goal")
         assert result == 2500
 
-    @pytest.mark.asyncio
     async def test_set_updates_existing(self, storage) -> None:
         """Should update an existing preference."""
         await storage.set("user1", "calorie_goal", 2000)
@@ -86,7 +81,6 @@ class TestSqlitePreferencesStorage:
         result = await storage.get("user1", "calorie_goal")
         assert result == 2500
 
-    @pytest.mark.asyncio
     async def test_update_dict_merges_fields_atomically(self, storage) -> None:
         await storage.set("user1", "inference", {"model": "model-a"})
 
@@ -100,7 +94,6 @@ class TestSqlitePreferencesStorage:
         }
         assert await storage.get("user1", "inference") == result
 
-    @pytest.mark.asyncio
     async def test_update_dict_serializes_concurrent_updates(self, storage) -> None:
         await asyncio.gather(
             *(
@@ -113,7 +106,6 @@ class TestSqlitePreferencesStorage:
         assert result is not None
         assert result == {f"field_{index}": index for index in range(20)}
 
-    @pytest.mark.asyncio
     async def test_update_dict_seeds_only_missing_default_fields(self, storage) -> None:
         await storage.set(
             "user1",
@@ -140,7 +132,6 @@ class TestSqlitePreferencesStorage:
             "reasoning": {"effort": "high"},
         }
 
-    @pytest.mark.asyncio
     async def test_update_dict_rejects_stale_expected_fields(self, storage) -> None:
         await storage.set("user1", "inference", {"model": "new-model"})
 
@@ -158,7 +149,6 @@ class TestSqlitePreferencesStorage:
 
         assert await storage.get("user1", "inference") == {"model": "new-model"}
 
-    @pytest.mark.asyncio
     async def test_update_dict_recovers_from_malformed_json(
         self, storage, conn
     ) -> None:
@@ -174,7 +164,6 @@ class TestSqlitePreferencesStorage:
 
         assert result == {"model": "new"}
 
-    @pytest.mark.asyncio
     async def test_update_dict_replaces_non_object_json(self, storage, conn) -> None:
         await conn.execute(
             """
@@ -188,7 +177,6 @@ class TestSqlitePreferencesStorage:
 
         assert result == {"model": "new"}
 
-    @pytest.mark.asyncio
     async def test_delete_success(self, storage) -> None:
         """Should delete a preference."""
         await storage.set("user1", "calorie_goal", 2500)
@@ -199,14 +187,12 @@ class TestSqlitePreferencesStorage:
         value = await storage.get("user1", "calorie_goal")
         assert value is None
 
-    @pytest.mark.asyncio
     async def test_delete_not_found(self, storage) -> None:
         """Should return False when deleting non-existent preference."""
         result = await storage.delete("user1", "calorie_goal")
 
         assert result is False
 
-    @pytest.mark.asyncio
     async def test_multiple_keys_per_user(self, storage) -> None:
         """Should handle multiple keys per user."""
         await storage.set("user1", "calorie_goal", 2500)
@@ -217,7 +203,6 @@ class TestSqlitePreferencesStorage:
         assert await storage.get("user1", "workout_split") == {"monday": "push"}
         assert await storage.get("user1", "timezone") == "America/New_York"
 
-    @pytest.mark.asyncio
     async def test_multiple_users_isolated(self, storage) -> None:
         """Should isolate preferences between users."""
         await storage.set("user1", "calorie_goal", 2000)
@@ -226,7 +211,6 @@ class TestSqlitePreferencesStorage:
         assert await storage.get("user1", "calorie_goal") == 2000
         assert await storage.get("user2", "calorie_goal") == 2500
 
-    @pytest.mark.asyncio
     async def test_complex_value(self, storage) -> None:
         """Should store and retrieve complex values."""
         complex_value = {
@@ -243,7 +227,6 @@ class TestSqlitePreferencesStorage:
 class TestGetPreferencesStorage:
     """Tests for get_preferences_storage function."""
 
-    @pytest.mark.asyncio
     async def test_get_preferences_storage_raises_when_not_initialized(
         self, conn, lock
     ) -> None:
@@ -261,7 +244,6 @@ class TestGetPreferencesStorage:
 
         reset_container_for_tests()
 
-    @pytest.mark.asyncio
     async def test_get_preferences_storage_returns_storage_when_initialized(
         self, conn, lock
     ) -> None:

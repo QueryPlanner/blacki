@@ -86,7 +86,6 @@ def _history() -> list[Event]:
     ]
 
 
-@pytest.mark.asyncio
 async def test_summary_keeps_only_message_text_without_metadata() -> None:
     llm = FakeSummaryLlm(
         model="gpt-6-luna",
@@ -121,7 +120,6 @@ async def test_summary_keeps_only_message_text_without_metadata() -> None:
     )
 
 
-@pytest.mark.asyncio
 async def test_summary_request_uses_adk_prompt_and_lowest_effort_above_none() -> None:
     llm = FakeSummaryLlm(
         model="gpt-6-luna",
@@ -142,7 +140,6 @@ async def test_summary_request_uses_adk_prompt_and_lowest_effort_above_none() ->
     assert "conversation history" in prompt_text
 
 
-@pytest.mark.asyncio
 async def test_non_catalog_model_gets_no_reasoning_override() -> None:
     llm = FakeSummaryLlm(
         model="some-other-model",
@@ -158,7 +155,6 @@ async def test_non_catalog_model_gets_no_reasoning_override() -> None:
     assert event is not None
 
 
-@pytest.mark.asyncio
 async def test_reasoning_only_summary_is_not_compacted(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -177,7 +173,6 @@ async def test_reasoning_only_summary_is_not_compacted(
     assert REASONING_SUMMARY not in caplog.text
 
 
-@pytest.mark.asyncio
 async def test_response_without_content_is_not_compacted() -> None:
     llm = FakeSummaryLlm(model="gpt-6-luna", reply=LlmResponse())
 
@@ -188,7 +183,6 @@ async def test_response_without_content_is_not_compacted() -> None:
     assert event is None
 
 
-@pytest.mark.asyncio
 async def test_model_yielding_nothing_is_not_compacted() -> None:
     llm = FakeSummaryLlm(model="gpt-6-luna", reply=None)
 
@@ -200,7 +194,6 @@ async def test_model_yielding_nothing_is_not_compacted() -> None:
     assert len(llm.requests) == 1
 
 
-@pytest.mark.asyncio
 async def test_no_events_means_no_summary_call() -> None:
     llm = FakeSummaryLlm(
         model="gpt-6-luna", reply=_model_reply(types.Part(text=SUMMARY_TEXT))

@@ -143,6 +143,47 @@ def _ensure_usage_schema(connection: sqlite3.Connection) -> None:
             )  # noqa: S608
 
 
+_COALESCE_UPDATE_COLS = (
+    "provider_response_id",
+    "input_tokens",
+    "output_tokens",
+    "total_tokens",
+    "cost_nano_usd",
+    "upstream_cost_nano_usd",
+    "estimated_cost_nano_usd",
+    "cached_tokens",
+    "cache_write_tokens",
+    "resolved_model",
+    "provider",
+)
+_UPSERT_USAGE_SQL = (
+    f"""
+    INSERT INTO {LEDGER_TABLE} (
+        dedupe_key, observed_at, user_id, session_id, invocation_id,
+        model, provider_response_id, input_tokens, output_tokens,
+        total_tokens, cost_nano_usd, upstream_cost_nano_usd,
+        estimated_cost_nano_usd, cost_kind, cost_source, currency,
+        cached_tokens, cache_write_tokens, resolved_model, provider
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(dedupe_key) DO UPDATE SET
+        """  # noqa: S608
+    + ",\n        ".join(
+        f"{col} = COALESCE(excluded.{col}, {LEDGER_TABLE}.{col})"
+        for col in _COALESCE_UPDATE_COLS
+    )
+    + f""",
+        cost_kind = CASE
+            WHEN {LEDGER_TABLE}.cost_kind = 'reported' THEN {LEDGER_TABLE}.cost_kind
+            ELSE excluded.cost_kind
+        END,
+        cost_source = CASE
+            WHEN {LEDGER_TABLE}.cost_kind = 'reported' THEN {LEDGER_TABLE}.cost_source
+            ELSE excluded.cost_source
+        END
+    """
+)  # noqa: S608
+
+
 def write_usage_record(path: Path, record: UsageRecord) -> None:
     """Upsert one usage record, preserving provider-response idempotency."""
     path = Path(path)
@@ -176,63 +217,7 @@ def write_usage_record(path: Path, record: UsageRecord) -> None:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.execute("BEGIN IMMEDIATE")
             _ensure_usage_schema(connection)
-            connection.execute(  # noqa: S608
-                f"""
-            INSERT INTO {LEDGER_TABLE} (
-                dedupe_key, observed_at, user_id, session_id, invocation_id,
-                model, provider_response_id, input_tokens, output_tokens,
-                total_tokens, cost_nano_usd, upstream_cost_nano_usd,
-                estimated_cost_nano_usd, cost_kind, cost_source, currency,
-                cached_tokens, cache_write_tokens, resolved_model, provider
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(dedupe_key) DO UPDATE SET
-                provider_response_id = COALESCE(
-                    excluded.provider_response_id,
-                    {LEDGER_TABLE}.provider_response_id
-                ),
-                input_tokens = COALESCE(
-                    excluded.input_tokens, {LEDGER_TABLE}.input_tokens
-                ),
-                output_tokens = COALESCE(
-                    excluded.output_tokens, {LEDGER_TABLE}.output_tokens
-                ),
-                total_tokens = COALESCE(
-                    excluded.total_tokens, {LEDGER_TABLE}.total_tokens
-                ),
-                cost_nano_usd = COALESCE(
-                    excluded.cost_nano_usd, {LEDGER_TABLE}.cost_nano_usd
-                ),
-                upstream_cost_nano_usd = COALESCE(
-                    excluded.upstream_cost_nano_usd,
-                    {LEDGER_TABLE}.upstream_cost_nano_usd
-                ),
-                estimated_cost_nano_usd = COALESCE(
-                    excluded.estimated_cost_nano_usd,
-                    {LEDGER_TABLE}.estimated_cost_nano_usd
-                ),
-                cached_tokens = COALESCE(
-                    excluded.cached_tokens, {LEDGER_TABLE}.cached_tokens
-                ),
-                cache_write_tokens = COALESCE(
-                    excluded.cache_write_tokens, {LEDGER_TABLE}.cache_write_tokens
-                ),
-                resolved_model = COALESCE(
-                    excluded.resolved_model, {LEDGER_TABLE}.resolved_model
-                ),
-                provider = COALESCE(excluded.provider, {LEDGER_TABLE}.provider),
-                cost_kind = CASE
-                    WHEN {LEDGER_TABLE}.cost_kind = 'reported'
-                    THEN {LEDGER_TABLE}.cost_kind
-                    ELSE excluded.cost_kind
-                END,
-                cost_source = CASE
-                    WHEN {LEDGER_TABLE}.cost_kind = 'reported'
-                    THEN {LEDGER_TABLE}.cost_source
-                    ELSE excluded.cost_source
-                END
-            """,  # noqa: S608
-                values,
-            )
+            connection.execute(_UPSERT_USAGE_SQL, values)
     finally:
         connection.close()
 
@@ -252,6 +237,10 @@ _SUMMARY_COLUMNS = """
 """
 
 
+def _opt_int(value: Any) -> int | None:
+    return int(value) if value is not None else None
+
+
 def _summary_from_row(row: sqlite3.Row | None) -> LedgerSummary:
     if row is None:
         return LedgerSummary()
@@ -262,19 +251,9 @@ def _summary_from_row(row: sqlite3.Row | None) -> LedgerSummary:
         input_tokens=int(row["input_tokens"] or 0),
         output_tokens=int(row["output_tokens"] or 0),
         total_tokens=int(row["total_tokens"] or 0),
-        cost_nano_usd=(
-            int(row["cost_nano_usd"]) if row["cost_nano_usd"] is not None else None
-        ),
-        upstream_cost_nano_usd=(
-            int(row["upstream_cost_nano_usd"])
-            if row["upstream_cost_nano_usd"] is not None
-            else None
-        ),
-        estimated_cost_nano_usd=(
-            int(row["estimated_cost_nano_usd"])
-            if row["estimated_cost_nano_usd"] is not None
-            else None
-        ),
+        cost_nano_usd=_opt_int(row["cost_nano_usd"]),
+        upstream_cost_nano_usd=_opt_int(row["upstream_cost_nano_usd"]),
+        estimated_cost_nano_usd=_opt_int(row["estimated_cost_nano_usd"]),
     )
 
 
@@ -285,21 +264,17 @@ def _where_clause(
     user_id: str | None = None,
     session_id: str | None = None,
 ) -> tuple[str, tuple[Any, ...]]:
-    clauses: list[str] = []
-    values: list[Any] = []
-    if since is not None:
-        clauses.append("observed_at >= ?")
-        values.append(since)
-    if until is not None:
-        clauses.append("observed_at <= ?")
-        values.append(until)
-    if user_id is not None:
-        clauses.append("user_id = ?")
-        values.append(user_id)
-    if session_id is not None:
-        clauses.append("session_id = ?")
-        values.append(session_id)
-    return " AND ".join(clauses) or "1 = 1", tuple(values)
+    filters = [
+        (clause, val)
+        for clause, val in (
+            ("observed_at >= ?", since),
+            ("observed_at <= ?", until),
+            ("user_id = ?", user_id),
+            ("session_id = ?", session_id),
+        )
+        if val is not None
+    ]
+    return " AND ".join(c for c, _ in filters) or "1 = 1", tuple(v for _, v in filters)
 
 
 def _query_summary(

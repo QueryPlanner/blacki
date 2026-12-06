@@ -120,6 +120,45 @@ async def _geocode_location(
     return result
 
 
+class _WeatherError(Exception):
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self.payload = payload
+
+
+async def _fetch_weather(
+    location: str, extra_params: dict[str, Any], error_message: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    if not location.strip():
+        raise _WeatherError({"status": "error", "message": "Location cannot be empty."})
+    try:
+        client = await _get_shared_client()
+        geo_data = await _geocode_location(location, client)
+        if not geo_data:
+            raise _WeatherError(
+                {
+                    "status": "error",
+                    "message": f"Could not find coordinates for location: {location}",
+                    "location": location,
+                }
+            )
+        response = await client.get(
+            WEATHER_API_URL,
+            params={
+                "latitude": geo_data["latitude"],
+                "longitude": geo_data["longitude"],
+                "timezone": geo_data["timezone"],
+                **extra_params,
+            },
+        )
+        response.raise_for_status()
+        return geo_data, response.json()
+    except (httpx.RequestError, httpx.HTTPStatusError) as exc:
+        logger.exception("Weather API error")
+        raise _WeatherError(
+            {"status": "error", "message": error_message, "location": location}
+        ) from exc
+
+
 async def get_current_weather(
     tool_context: ToolContext,
     location: str,
@@ -134,81 +173,51 @@ async def get_current_weather(
         Dictionary with status, location, and current weather data.
     """
     _ = tool_context
-
-    if not location.strip():
-        return {"status": "error", "message": "Location cannot be empty."}
-
     try:
-        client = await _get_shared_client()
-        geo_data = await _geocode_location(location, client)
+        geo_data, data = await _fetch_weather(
+            location,
+            {
+                "current": (
+                    "temperature_2m,relative_humidity_2m,"
+                    "apparent_temperature,weather_code,wind_speed_10m"
+                )
+            },
+            "Failed to fetch weather data due to a network or API error.",
+        )
+    except _WeatherError as err:
+        return err.payload
 
-        if not geo_data:
-            return {
-                "status": "error",
-                "message": f"Could not find coordinates for location: {location}",
-                "location": location,
-            }
-
-        params: dict[str, Any] = {
+    current = data.get("current", {})
+    units = data.get("current_units", {})
+    code = current.get("weather_code")
+    return {
+        "status": "success",
+        "location": {
+            "name": geo_data["name"],
+            "country": geo_data["country"],
             "latitude": geo_data["latitude"],
             "longitude": geo_data["longitude"],
-            "current": (
-                "temperature_2m,relative_humidity_2m,"
-                "apparent_temperature,weather_code,wind_speed_10m"
+        },
+        "current_weather": {
+            "temperature": (
+                f"{current.get('temperature_2m')} {units.get('temperature_2m', '°C')}"
             ),
-            "timezone": geo_data["timezone"],
-        }
-
-        response = await client.get(WEATHER_API_URL, params=params)
-        response.raise_for_status()
-        data = response.json()
-
-        current = data.get("current", {})
-        current_units = data.get("current_units", {})
-
-        weather_code = current.get("weather_code")
-        description = (
-            get_weather_description(weather_code)
-            if weather_code is not None
-            else "Unknown"
-        )
-
-        return {
-            "status": "success",
-            "location": {
-                "name": geo_data["name"],
-                "country": geo_data["country"],
-                "latitude": geo_data["latitude"],
-                "longitude": geo_data["longitude"],
-            },
-            "current_weather": {
-                "temperature": (
-                    f"{current.get('temperature_2m')} "
-                    f"{current_units.get('temperature_2m', '°C')}"
-                ),
-                "feels_like": (
-                    f"{current.get('apparent_temperature')} "
-                    f"{current_units.get('apparent_temperature', '°C')}"
-                ),
-                "humidity": (
-                    f"{current.get('relative_humidity_2m')} "
-                    f"{current_units.get('relative_humidity_2m', '%')}"
-                ),
-                "wind_speed": (
-                    f"{current.get('wind_speed_10m')} "
-                    f"{current_units.get('wind_speed_10m', 'km/h')}"
-                ),
-                "condition": description,
-            },
-        }
-
-    except (httpx.RequestError, httpx.HTTPStatusError):
-        logger.exception("Weather API error")
-        return {
-            "status": "error",
-            "message": "Failed to fetch weather data due to a network or API error.",
-            "location": location,
-        }
+            "feels_like": (
+                f"{current.get('apparent_temperature')} "
+                f"{units.get('apparent_temperature', '°C')}"
+            ),
+            "humidity": (
+                f"{current.get('relative_humidity_2m')} "
+                f"{units.get('relative_humidity_2m', '%')}"
+            ),
+            "wind_speed": (
+                f"{current.get('wind_speed_10m')} {units.get('wind_speed_10m', 'km/h')}"
+            ),
+            "condition": (
+                get_weather_description(code) if code is not None else "Unknown"
+            ),
+        },
+    }
 
 
 async def get_weather_forecast(
@@ -227,84 +236,48 @@ async def get_weather_forecast(
         Dictionary with status, location, and daily forecast data.
     """
     _ = tool_context
-
-    if not location.strip():
-        return {"status": "error", "message": "Location cannot be empty."}
-
-    days = max(1, min(14, days))
-
     try:
-        client = await _get_shared_client()
-        geo_data = await _geocode_location(location, client)
-
-        if not geo_data:
-            return {
-                "status": "error",
-                "message": f"Could not find coordinates for location: {location}",
-                "location": location,
-            }
-
-        params: dict[str, Any] = {
-            "latitude": geo_data["latitude"],
-            "longitude": geo_data["longitude"],
-            "daily": (
-                "weather_code,temperature_2m_max,temperature_2m_min,"
-                "precipitation_probability_max"
-            ),
-            "timezone": geo_data["timezone"],
-            "forecast_days": days,
-        }
-
-        response = await client.get(WEATHER_API_URL, params=params)
-        response.raise_for_status()
-        data = response.json()
-
-        daily = data.get("daily", {})
-        daily_units = data.get("daily_units", {})
-
-        forecast = []
-        times = daily.get("time", [])
-        weather_codes = daily.get("weather_code", [])
-        max_temps = daily.get("temperature_2m_max", [])
-        min_temps = daily.get("temperature_2m_min", [])
-        precip_probs = daily.get("precipitation_probability_max", [])
-
-        for i, t in enumerate(times):
-            code = weather_codes[i] if i < len(weather_codes) else None
-            max_temp = max_temps[i] if i < len(max_temps) else "N/A"
-            min_temp = min_temps[i] if i < len(min_temps) else "N/A"
-            precip_prob = precip_probs[i] if i < len(precip_probs) else "N/A"
-
-            unit_max = daily_units.get("temperature_2m_max", "°C")
-            unit_min = daily_units.get("temperature_2m_min", "°C")
-            unit_precip = daily_units.get("precipitation_probability_max", "%")
-            forecast.append(
-                {
-                    "date": t,
-                    "max_temp": f"{max_temp} {unit_max}",
-                    "min_temp": f"{min_temp} {unit_min}",
-                    "precipitation_probability": f"{precip_prob}{unit_precip}",
-                    "condition": (
-                        get_weather_description(code) if code is not None else "Unknown"
-                    ),
-                }
-            )
-
-        return {
-            "status": "success",
-            "location": {
-                "name": geo_data["name"],
-                "country": geo_data["country"],
+        geo_data, data = await _fetch_weather(
+            location,
+            {
+                "daily": (
+                    "weather_code,temperature_2m_max,temperature_2m_min,"
+                    "precipitation_probability_max"
+                ),
+                "forecast_days": max(1, min(14, days)),
             },
-            "forecast": forecast,
-        }
+            "Failed to fetch weather forecast due to a network or API error.",
+        )
+    except _WeatherError as err:
+        return err.payload
 
-    except (httpx.RequestError, httpx.HTTPStatusError):
-        logger.exception("Weather API error")
-        return {
-            "status": "error",
-            "message": (
-                "Failed to fetch weather forecast due to a network or API error."
+    daily = data.get("daily", {})
+    units = data.get("daily_units", {})
+    unit_max = units.get("temperature_2m_max", "°C")
+    unit_min = units.get("temperature_2m_min", "°C")
+    unit_precip = units.get("precipitation_probability_max", "%")
+    codes = daily.get("weather_code", [])
+    max_temps = daily.get("temperature_2m_max", [])
+    min_temps = daily.get("temperature_2m_min", [])
+    precip_probs = daily.get("precipitation_probability_max", [])
+    forecast = [
+        {
+            "date": date_str,
+            "max_temp": f"{max_temps[i] if i < len(max_temps) else 'N/A'} {unit_max}",
+            "min_temp": f"{min_temps[i] if i < len(min_temps) else 'N/A'} {unit_min}",
+            "precipitation_probability": (
+                f"{precip_probs[i] if i < len(precip_probs) else 'N/A'}{unit_precip}"
             ),
-            "location": location,
+            "condition": (
+                get_weather_description(codes[i])
+                if i < len(codes) and codes[i] is not None
+                else "Unknown"
+            ),
         }
+        for i, date_str in enumerate(daily.get("time", []))
+    ]
+    return {
+        "status": "success",
+        "location": {"name": geo_data["name"], "country": geo_data["country"]},
+        "forecast": forecast,
+    }

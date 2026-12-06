@@ -31,6 +31,14 @@ SUPPORTED_RECURRENCE_MESSAGE = (
 )
 
 
+def _user_id(tool_context: ToolContext) -> Any:
+    return getattr(tool_context, "user_id", None) or tool_context.state.get("user_id")
+
+
+def _error(message: str) -> dict[str, Any]:
+    return {"status": "error", "message": message}
+
+
 async def schedule_reminder(
     tool_context: ToolContext,
     message: str,
@@ -59,20 +67,14 @@ async def schedule_reminder(
     Returns:
         A dictionary with status, reminder_id, and confirmation message.
     """
-    user_id = getattr(tool_context, "user_id", None) or tool_context.state.get(
-        "user_id"
-    )
+    user_id = _user_id(tool_context)
     if not user_id:
         logger.error("No user_id in tool context")
-        return {
-            "status": "error",
-            "message": "Cannot schedule reminder: user not identified.",
-        }
+        return _error("Cannot schedule reminder: user not identified.")
 
     try:
-        reminder_schedule = _build_reminder_schedule(
-            reminder_datetime=reminder_datetime,
-            recurrence=recurrence,
+        schedule = _build_reminder_schedule(
+            reminder_datetime=reminder_datetime, recurrence=recurrence
         )
     except ValueError as e:
         logger.warning(
@@ -81,72 +83,58 @@ async def schedule_reminder(
             recurrence,
             e,
         )
-        error_message = str(e)
-        if not recurrence:
-            error_message = (
+        return _error(
+            str(e)
+            if recurrence
+            else (
                 "Could not understand the time. Use wall-clock time, e.g. "
                 "'2026-03-15 14:30', or relative phrases like "
                 "'in 30 minutes' / 'tomorrow at 9am'."
             )
-        return {
-            "status": "error",
-            "message": error_message,
-        }
+        )
 
     if len(message) > 500:
-        return {
-            "status": "error",
-            "message": "Reminder message too long (max 500 characters).",
-        }
-
-    if reminder_schedule["trigger_time"] <= now_utc():
-        return {
-            "status": "error",
-            "message": "The reminder time must be in the future.",
-        }
+        return _error("Reminder message too long (max 500 characters).")
+    if schedule["trigger_time"] <= now_utc():
+        return _error("The reminder time must be in the future.")
 
     try:
-        scheduler = get_scheduler()
-        reminder_id = await scheduler.schedule_reminder(
+        reminder_id = await get_scheduler().schedule_reminder(
             user_id=user_id,
             message=message,
-            trigger_time=reminder_schedule["trigger_time"],
-            recurrence_rule=reminder_schedule["recurrence_rule"],
-            recurrence_text=reminder_schedule["recurrence_text"],
-            timezone_name=reminder_schedule["timezone_name"],
+            trigger_time=schedule["trigger_time"],
+            recurrence_rule=schedule["recurrence_rule"],
+            recurrence_text=schedule["recurrence_text"],
+            timezone_name=schedule["timezone_name"],
         )
-
-        display_time = format_stored_instant_for_display(
-            utc_iso_seconds(reminder_schedule["trigger_time"])
-        )
+        trigger_iso = utc_iso_seconds(schedule["trigger_time"])
+        display_time = format_stored_instant_for_display(trigger_iso)
         logger.info(
             "Scheduled reminder %s for user %s at %s (stored as UTC)",
             reminder_id,
             user_id,
-            utc_iso_seconds(reminder_schedule["trigger_time"]),
+            trigger_iso,
         )
-
-        confirmation_prefix = "Recurring reminder scheduled"
-        if reminder_schedule["recurrence_rule"] is None:
-            confirmation_prefix = "Reminder scheduled"
-
-        recurrence_suffix = ""
-        if reminder_schedule["recurrence_text"]:
-            recurrence_suffix = f" ({reminder_schedule['recurrence_text']})"
-
+        prefix = (
+            "Reminder scheduled"
+            if schedule["recurrence_rule"] is None
+            else "Recurring reminder scheduled"
+        )
+        suffix = (
+            f" ({schedule['recurrence_text']})" if schedule["recurrence_text"] else ""
+        )
+        preview = f"{message[:50]}{'...' if len(message) > 50 else ''}"
         return {
             "status": "success",
             "reminder_id": reminder_id,
-            "message": f"{confirmation_prefix}{recurrence_suffix}. Next send: "
-            f"{display_time}. "
-            f"I'll send you: '{message[:50]}{'...' if len(message) > 50 else ''}'",
+            "message": (
+                f"{prefix}{suffix}. Next send: {display_time}. "
+                f"I'll send you: '{preview}'"
+            ),
         }
     except Exception as e:
         logger.exception("Failed to schedule reminder")
-        return {
-            "status": "error",
-            "message": f"Failed to schedule reminder: {e}",
-        }
+        return _error(f"Failed to schedule reminder: {e}")
 
 
 async def list_reminders(
@@ -162,39 +150,27 @@ async def list_reminders(
     Returns:
         A dictionary with status and list of reminders.
     """
-    user_id = getattr(tool_context, "user_id", None) or tool_context.state.get(
-        "user_id"
-    )
+    user_id = _user_id(tool_context)
     if not user_id:
-        return {
-            "status": "error",
-            "message": "Cannot list reminders: user not identified.",
-        }
+        return _error("Cannot list reminders: user not identified.")
 
     try:
-        scheduler = get_scheduler()
-        reminders = await scheduler.get_user_reminders(user_id, include_sent)
-
+        reminders = await get_scheduler().get_user_reminders(user_id, include_sent)
         if not reminders:
             return {
                 "status": "success",
                 "reminders": [],
                 "message": "You have no scheduled reminders.",
             }
-
-        formatted = [_format_reminder(r) for r in reminders]
         return {
             "status": "success",
-            "reminders": formatted,
+            "reminders": [_format_reminder(r) for r in reminders],
             "count": len(reminders),
             "message": f"You have {len(reminders)} reminder(s) scheduled.",
         }
     except Exception as e:
         logger.exception("Failed to list reminders")
-        return {
-            "status": "error",
-            "message": f"Failed to list reminders: {e}",
-        }
+        return _error(f"Failed to list reminders: {e}")
 
 
 async def cancel_reminder(
@@ -210,36 +186,23 @@ async def cancel_reminder(
     Returns:
         A dictionary with status and confirmation message.
     """
-    user_id = getattr(tool_context, "user_id", None) or tool_context.state.get(
-        "user_id"
-    )
+    user_id = _user_id(tool_context)
     if not user_id:
-        return {
-            "status": "error",
-            "message": "Cannot cancel reminder: user not identified.",
-        }
+        return _error("Cannot cancel reminder: user not identified.")
 
     try:
-        scheduler = get_scheduler()
-        deleted = await scheduler.delete_reminder(reminder_id, user_id)
-
-        if deleted:
+        if await get_scheduler().delete_reminder(reminder_id, user_id):
             return {
                 "status": "success",
                 "message": f"Reminder {reminder_id} cancelled.",
             }
-        else:
-            return {
-                "status": "error",
-                "message": f"Reminder {reminder_id} not found "
-                "or you don't have permission to cancel it.",
-            }
+        return _error(
+            f"Reminder {reminder_id} not found "
+            "or you don't have permission to cancel it."
+        )
     except Exception as e:
         logger.exception("Failed to cancel reminder")
-        return {
-            "status": "error",
-            "message": f"Failed to cancel reminder: {e}",
-        }
+        return _error(f"Failed to cancel reminder: {e}")
 
 
 def _parse_reminder_datetime(datetime_val: str | int | float) -> datetime:

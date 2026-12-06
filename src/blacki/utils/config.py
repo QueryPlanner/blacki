@@ -1,8 +1,4 @@
-"""Environment configuration models for application settings.
-
-This module provides Pydantic models for type-safe environment variable validation
-and configuration management.
-"""
+"""Environment configuration models for application settings."""
 
 import json
 import os
@@ -10,12 +6,7 @@ import sys
 from typing import Literal, TypeVar
 
 from dotenv import load_dotenv
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    ValidationError,
-)
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -25,179 +16,73 @@ def initialize_environment(
     override_dotenv: bool = True,
     print_config: bool = True,
 ) -> T:
-    """Initialize and validate environment configuration.
-
-    Factory function that handles the common initialization pattern: load environment
-    variables, validate with Pydantic model, handle errors, and optionally print
-    configuration.
-
-    Args:
-        model_class: Pydantic model class to validate environment with.
-        override_dotenv: Whether to override existing environment variables.
-            Defaults to True for consistency and predictability.
-        print_config: Whether to call print_config() method if it exists.
-            Defaults to True.
-
-    Returns:
-        Validated environment configuration instance.
-
-    Raises:
-        SystemExit: If validation fails.
-
-    Examples:
-        >>> # Simple case (most common)
-        >>> env = initialize_environment(ServerEnv)
-        >>>
-        >>> # Skip printing configuration
-        >>> env = initialize_environment(ServerEnv, print_config=False)
-    """
+    """Load, validate, and optionally print environment configuration."""
     load_dotenv(override=override_dotenv)
-
-    # Load and validate environment configuration
     try:
         env = model_class.model_validate(os.environ)
     except ValidationError as e:
         print("\n❌ Environment validation failed:\n")
         print(e)
         sys.exit(1)
-
-    # Print configuration for user verification if method exists
     if print_config and hasattr(env, "print_config"):
         env.print_config()
-
     return env
 
 
 class ServerEnv(BaseModel):
-    """Environment configuration for local server development and deployment.
+    """Environment configuration for local server development and deployment."""
 
-    Provides configuration for both local development and Cloud Run deployment,
-    with sensible defaults for local development.
-
-    Attributes:
-        google_cloud_project: GCP project ID for authentication and observability.
-        google_cloud_location: Vertex AI region (e.g., us-central1).
-        agent_name: Unique agent identifier for resources and logs.
-        log_level: Logging verbosity level.
-        serve_web_interface: Whether to serve the ADK web interface.
-        reload_agents: Whether to reload agents on file changes (local dev only).
-        agent_engine: Agent Engine instance ID for session and memory persistence.
-        artifact_service_uri: GCS bucket URI for artifact storage.
-        allow_origins: JSON array string of allowed CORS origins.
-        host: Server host (127.0.0.1 for local, 0.0.0.0 for containers).
-        port: Server port.
-        otel_capture_content: OpenTelemetry message content capture setting.
-    """
-
-    agent_name: str = Field(
-        ...,
-        alias="AGENT_NAME",
-        description="Unique agent identifier for resources and logs",
-    )
-
+    agent_name: str = Field(..., alias="AGENT_NAME")
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(
-        default="INFO",
-        alias="LOG_LEVEL",
-        description="Logging verbosity level",
+        default="INFO", alias="LOG_LEVEL"
     )
-
-    serve_web_interface: bool = Field(
-        default=False,
-        alias="SERVE_WEB_INTERFACE",
-        description="Whether to serve the ADK web interface",
-    )
-
-    agent_dir: str = Field(
-        default="src",
-        alias="AGENT_DIR",
-        description="Base directory for the agent, used for local storage paths",
-    )
-
-    reload_agents: bool = Field(
-        default=False,
-        alias="RELOAD_AGENTS",
-        description="Whether to reload agents on file changes (local dev only)",
-    )
-
-    agent_engine: str | None = Field(
-        default=None,
-        alias="AGENT_ENGINE",
-        description="Agent Engine instance ID for session and memory persistence",
-    )
-
-    sqlite_path: str | None = Field(
-        default=None,
-        alias="SQLITE_PATH",
-        description="Path to SQLite database file (default: {AGENT_DIR}/.adk/tools.db)",
-    )
-
-    openai_api_key: str | None = Field(
-        default=None,
-        alias="OPENAI_API_KEY",
-        description="OpenAI API key for model access",
-    )
-
+    serve_web_interface: bool = Field(default=False, alias="SERVE_WEB_INTERFACE")
+    agent_dir: str = Field(default="src", alias="AGENT_DIR")
+    reload_agents: bool = Field(default=False, alias="RELOAD_AGENTS")
+    agent_engine: str | None = Field(default=None, alias="AGENT_ENGINE")
+    sqlite_path: str | None = Field(default=None, alias="SQLITE_PATH")
+    openai_api_key: str | None = Field(default=None, alias="OPENAI_API_KEY")
     allow_origins: str = Field(
-        default='["http://127.0.0.1", "http://127.0.0.1:8080"]',
-        alias="ALLOW_ORIGINS",
-        description="JSON array string of allowed CORS origins",
+        default='["http://127.0.0.1", "http://127.0.0.1:8080"]', alias="ALLOW_ORIGINS"
     )
+    host: str = Field(default="127.0.0.1", alias="HOST")
+    port: int = Field(default=8080, alias="PORT")
+    telegram_enabled: bool = Field(default=False, alias="TELEGRAM_ENABLED")
+    telegram_bot_token: str | None = Field(default=None, alias="TELEGRAM_BOT_TOKEN")
+    telegram_access_code: str | None = Field(default=None, alias="TELEGRAM_ACCESS_CODE")
 
-    host: str = Field(
-        default="127.0.0.1",
-        alias="HOST",
-        description="Server host (127.0.0.1 for local, 0.0.0.0 for containers)",
-    )
-
-    port: int = Field(
-        default=8080,
-        alias="PORT",
-        description="Server port",
-    )
-
-    telegram_enabled: bool = Field(
-        default=False,
-        alias="TELEGRAM_ENABLED",
-        description="Whether Telegram bot integration is enabled",
-    )
-
-    telegram_bot_token: str | None = Field(
-        default=None,
-        alias="TELEGRAM_BOT_TOKEN",
-        description="Telegram bot token from @BotFather",
-    )
-
-    telegram_access_code: str | None = Field(
-        default=None,
-        alias="TELEGRAM_ACCESS_CODE",
-        description="Shared access code required for new private Telegram users",
-    )
-
-    model_config = ConfigDict(
-        populate_by_name=True,  # Allow both field names and aliases
-        extra="ignore",  # Ignore extra env vars (system vars, etc.)
-    )
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
     def print_config(self) -> None:
         """Print server configuration for user verification."""
+        rows = [
+            ("AGENT_NAME:           ", self.agent_name),
+            ("AGENT_DIR:            ", self.agent_dir),
+            ("LOG_LEVEL:            ", self.log_level),
+            ("SERVE_WEB_INTERFACE:  ", self.serve_web_interface),
+            ("RELOAD_AGENTS:        ", self.reload_agents),
+            ("AGENT_ENGINE:         ", self.agent_engine),
+            ("SQLITE_PATH:         ", self.sqlite_path),
+            (
+                "OPENAI_API_KEY:       ",
+                "********" if self.openai_api_key else "[not set]",
+            ),
+            ("HOST:                 ", self.host),
+            ("PORT:                 ", self.port),
+            ("ALLOW_ORIGINS:        ", self.allow_origins),
+            ("TELEGRAM_ENABLED:     ", self.telegram_enabled),
+            (
+                "TELEGRAM_BOT_TOKEN:   ",
+                "********" if self.telegram_bot_token else "[not set]",
+            ),
+            (
+                "TELEGRAM_ACCESS_CODE: ",
+                "********" if self.telegram_access_code else "[not set]",
+            ),
+        ]
         print("\n\n✅ Environment variables loaded for server:\n")
-        print(f"AGENT_NAME:            {self.agent_name}")
-        print(f"AGENT_DIR:             {self.agent_dir}")
-        print(f"LOG_LEVEL:             {self.log_level}")
-        print(f"SERVE_WEB_INTERFACE:   {self.serve_web_interface}")
-        print(f"RELOAD_AGENTS:         {self.reload_agents}")
-        print(f"AGENT_ENGINE:          {self.agent_engine}")
-        print(f"SQLITE_PATH:          {self.sqlite_path}")
-        masked_key = "********" if self.openai_api_key else "[not set]"
-        print(f"OPENAI_API_KEY:        {masked_key}")
-        print(f"HOST:                  {self.host}")
-        print(f"PORT:                  {self.port}")
-        print(f"ALLOW_ORIGINS:         {self.allow_origins}")
-        print(f"TELEGRAM_ENABLED:      {self.telegram_enabled}")
-        masked_token = "********" if self.telegram_bot_token else "[not set]"
-        print(f"TELEGRAM_BOT_TOKEN:    {masked_token}")
-        masked_access_code = "********" if self.telegram_access_code else "[not set]"
-        print(f"TELEGRAM_ACCESS_CODE:  {masked_access_code}")
+        for label, value in rows:
+            print(f"{label} {value}")
         print()
 
     @property
@@ -207,40 +92,23 @@ class ServerEnv(BaseModel):
 
     @property
     def session_uri(self) -> str | None:
-        """Session service URI (Agent Engine or in-memory).
-
-        Returns agent_engine_uri for ADK sessions, defaulting to None for
-        in-memory sessions.
-        """
+        """Session service URI (Agent Engine or in-memory)."""
         return self.agent_engine_uri
 
     @property
     def allow_origins_list(self) -> list[str]:
-        """Parse allow_origins JSON string to list.
-
-        Returns:
-            List of allowed origin strings.
-
-        Raises:
-            ValueError: If JSON parsing fails or result is not a list of strings.
-        """
+        """Parse allow_origins JSON string to list."""
         try:
             origins = json.loads(self.allow_origins)
             if not isinstance(origins, list) or not all(
                 isinstance(o, str) for o in origins
             ):
-                msg = "ALLOW_ORIGINS must be a JSON array of strings"
-                raise ValueError(msg)
+                raise ValueError("ALLOW_ORIGINS must be a JSON array of strings")
             return origins
         except json.JSONDecodeError as e:
-            msg = f"Failed to parse ALLOW_ORIGINS as JSON: {e}"
-            raise ValueError(msg) from e
+            raise ValueError(f"Failed to parse ALLOW_ORIGINS as JSON: {e}") from e
 
     @property
     def is_telegram_configured(self) -> bool:
-        """Check if Telegram bot is properly configured.
-
-        Returns:
-            True if enabled and has a bot token, False otherwise.
-        """
+        """True if Telegram is enabled and has a bot token."""
         return self.telegram_enabled and self.telegram_bot_token is not None

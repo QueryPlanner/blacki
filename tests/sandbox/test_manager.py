@@ -23,7 +23,6 @@ class TestSandboxManager:
 
         assert manager.config == config
 
-    @pytest.mark.asyncio
     async def test_get_or_create_sandbox_disabled(self) -> None:
         """Test error when sandbox is disabled."""
         config = SandboxConfig(enabled=False)
@@ -36,7 +35,6 @@ class TestSandboxManager:
         assert result["sandbox"] is None
         assert "disabled" in result["error"].lower()
 
-    @pytest.mark.asyncio
     async def test_get_or_create_sandbox_create_new(self) -> None:
         """Test creating a new sandbox."""
         config = SandboxConfig(enabled=True, domain="localhost:9090")
@@ -58,7 +56,6 @@ class TestSandboxManager:
         assert result["error"] is None
         assert tool_context.state["__sandbox_id__"] == "test-sandbox-id"
 
-    @pytest.mark.asyncio
     async def test_get_or_create_sandbox_reuse_existing(self) -> None:
         """Test reusing an existing sandbox."""
         config = SandboxConfig(enabled=True, domain="localhost:9090")
@@ -79,7 +76,6 @@ class TestSandboxManager:
         assert result["sandbox"] == mock_sandbox
         assert result["error"] is None
 
-    @pytest.mark.asyncio
     async def test_get_or_create_sandbox_reconnect_fallback(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -112,7 +108,6 @@ class TestSandboxManager:
         assert tool_context.state["__sandbox_id__"] == "new-sandbox-id"
         assert "reconnect-credential-canary" not in caplog.text
 
-    @pytest.mark.asyncio
     async def test_get_or_create_sandbox_timeout_error(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -136,7 +131,6 @@ class TestSandboxManager:
         assert "timeout-credential-canary" not in result["error"]
         assert "timeout-credential-canary" not in caplog.text
 
-    @pytest.mark.asyncio
     async def test_get_or_create_sandbox_generic_error(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -160,7 +154,6 @@ class TestSandboxManager:
         assert "sdk-credential-canary" not in result["error"]
         assert "sdk-credential-canary" not in caplog.text
 
-    @pytest.mark.asyncio
     async def test_get_or_create_sandbox_injects_only_jupyter_settings(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -193,7 +186,6 @@ class TestSandboxManager:
         assert len(sandbox_env["JUPYTER_TOKEN"]) == 32
         assert "OPENAI_API_KEY" not in sandbox_env
 
-    @pytest.mark.asyncio
     async def test_sdk_error_details_are_redacted(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -215,7 +207,6 @@ class TestSandboxManager:
         assert canary not in result["error"]
         assert canary not in caplog.text
 
-    @pytest.mark.asyncio
     async def test_close(self) -> None:
         """Test closing manager."""
         config = SandboxConfig(enabled=True)
@@ -223,7 +214,6 @@ class TestSandboxManager:
 
         await manager.close()
 
-    @pytest.mark.asyncio
     async def test_close_with_exception(self, caplog: pytest.LogCaptureFixture) -> None:
         """Test closing manager handles exceptions gracefully."""
         from unittest.mock import AsyncMock
@@ -244,7 +234,6 @@ class TestSandboxManager:
             manager._connection_config, "close_transport_if_owned", original_method
         )
 
-    @pytest.mark.asyncio
     async def test_get_or_create_sandbox_unexpected_exception(self) -> None:
         """Test handling unexpected exception during sandbox creation."""
         config = SandboxConfig(enabled=True, domain="localhost:9090")
@@ -262,7 +251,6 @@ class TestSandboxManager:
         assert result["sandbox"] is None
         assert "Unexpected error" in result["error"]
 
-    @pytest.mark.asyncio
     async def test_clear_gmail_artifacts_deletes_only_matching_files(self) -> None:
         manager = SandboxManager(SandboxConfig(enabled=True, domain="localhost:9090"))
         state = {"__sandbox_id__": "sandbox-1"}
@@ -290,7 +278,6 @@ class TestSandboxManager:
             ]
         )
 
-    @pytest.mark.asyncio
     async def test_clear_gmail_artifacts_handles_absent_sandbox_and_errors(
         self,
         caplog: pytest.LogCaptureFixture,
@@ -341,7 +328,6 @@ class TestGetSandboxManager:
 
         assert manager1 is manager2
 
-    @pytest.mark.asyncio
     async def test_reset_sandbox_manager(self) -> None:
         """Test reset_sandbox_manager clears the singleton."""
         manager1 = get_sandbox_manager()
@@ -352,7 +338,6 @@ class TestGetSandboxManager:
 
         assert manager1 is not manager2
 
-    @pytest.mark.asyncio
     async def test_reset_sandbox_manager_when_none(self) -> None:
         """Test reset_sandbox_manager when manager is None."""
         await reset_sandbox_manager()

@@ -12,6 +12,7 @@ import pytest
 from conftest import MockState, MockToolContext
 from google.adk.tools import FunctionTool, ToolContext
 
+import blacki.tools.search as exa
 from blacki.tools.search import (
     EXA_SEARCH_API_URL,
     _get_shared_exa_search_client,
@@ -21,151 +22,109 @@ from blacki.tools.search import (
 
 
 def _response(status_code: int, data: Any) -> httpx.Response:
-    request = httpx.Request("POST", EXA_SEARCH_API_URL)
-    return httpx.Response(status_code, json=data, request=request)
-
-
-def _client(response: httpx.Response) -> AsyncMock:
-    client = cast(
-        AsyncMock,
-        create_autospec(httpx.AsyncClient, instance=True, spec_set=True),
+    return httpx.Response(
+        status_code, json=data, request=httpx.Request("POST", EXA_SEARCH_API_URL)
     )
-    client.post.return_value = response
+
+
+def _client(
+    response: httpx.Response | None = None, side_effect: Any = None
+) -> AsyncMock:
+    client = cast(
+        AsyncMock, create_autospec(httpx.AsyncClient, instance=True, spec_set=True)
+    )
+    if side_effect is not None:
+        client.post.side_effect = side_effect
+    else:
+        client.post.return_value = response
     return client
 
 
-def _tool_context() -> ToolContext:
+def _ctx() -> ToolContext:
     return cast(ToolContext, MockToolContext(state=MockState({})))
 
 
 @pytest.fixture(autouse=True)
 async def reset_client() -> AsyncGenerator[None, None]:
-    """Reset the shared Exa client around every test."""
     await reset_exa_search_client_cache()
     yield
     await reset_exa_search_client_cache()
 
 
-class TestSharedExaSearchClient:
-    """Verify the shared client lifecycle."""
+async def test_shared_exa_client_lifecycle(caplog: pytest.LogCaptureFixture) -> None:
+    first = await _get_shared_exa_search_client()
+    assert first is await _get_shared_exa_search_client()
+    await reset_exa_search_client_cache()
+    assert first.is_closed and exa._exa_search_client is None
+    await reset_exa_search_client_cache()  # None client safe
 
-    @pytest.mark.asyncio
-    async def test_reuses_shared_client(self) -> None:
-        first = await _get_shared_exa_search_client()
-        second = await _get_shared_exa_search_client()
-
-        assert first is second
-
-    @pytest.mark.asyncio
-    async def test_reset_closes_shared_client(self) -> None:
-        client = await _get_shared_exa_search_client()
-
+    bad = create_autospec(httpx.AsyncClient, instance=True, spec_set=True)
+    bad.aclose.side_effect = RuntimeError("close failed")
+    exa._exa_search_client = bad
+    with caplog.at_level(logging.ERROR):
         await reset_exa_search_client_cache()
-
-        assert client.is_closed
-
-    @pytest.mark.asyncio
-    async def test_reset_handles_missing_client(self) -> None:
-        import blacki.tools.search as exa
-
-        exa._exa_search_client = None
-
-        await reset_exa_search_client_cache()
-
-        assert exa._exa_search_client is None
-
-    @pytest.mark.asyncio
-    async def test_reset_handles_close_error(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        import blacki.tools.search as exa
-
-        client = create_autospec(httpx.AsyncClient, instance=True, spec_set=True)
-        client.aclose.side_effect = RuntimeError("close failed")
-        exa._exa_search_client = client
-
-        with caplog.at_level(logging.ERROR):
-            await reset_exa_search_client_cache()
-
-        assert exa._exa_search_client is None
-        assert "Error while closing shared Exa Search client" in caplog.text
+    assert exa._exa_search_client is None
+    assert "Error while closing shared Exa Search client" in caplog.text
 
 
 class TestExaSearch:
-    """Verify Exa requests and the stable response contract."""
-
     def test_adk_declaration_exposes_only_model_arguments(self) -> None:
-        """Verify ADK omits ToolContext from the model-visible schema."""
-        declaration = FunctionTool(exa_search)._get_declaration()
+        decl = FunctionTool(exa_search)._get_declaration()
+        assert decl is not None and decl.parameters_json_schema is not None
+        assert set(decl.parameters_json_schema["properties"]) == {
+            "query",
+            "num_results",
+        }
+        assert decl.parameters_json_schema["required"] == ["query", "num_results"]
 
-        assert declaration is not None
-        parameters = declaration.parameters_json_schema
-        assert parameters is not None
-        assert set(parameters["properties"]) == {"query", "num_results"}
-        assert parameters["required"] == ["query", "num_results"]
-
-    @pytest.mark.asyncio
-    async def test_missing_api_key_returns_error(
+    async def test_missing_api_key_and_empty_query(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.delenv("EXA_API_KEY", raising=False)
-
-        result = await exa_search("test query", 5, _tool_context())
-
-        assert result == {
+        assert await exa_search("test query", 5, _ctx()) == {
             "status": "error",
             "error": "EXA_API_KEY is not set. Add an Exa API key to the environment.",
             "query": "test query",
             "results": [],
         }
-
-    @pytest.mark.asyncio
-    async def test_empty_query_returns_error(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
         monkeypatch.setenv("EXA_API_KEY", "test-key")
-
-        result = await exa_search("   ", 5, _tool_context())
-
-        assert result["status"] == "error"
-        assert "non-empty" in result["error"]
-        assert result["results"] == []
-
-    @pytest.mark.asyncio
-    async def test_success_sends_expected_request_and_normalizes_results(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("EXA_API_KEY", "test-key")
-        response = _response(
-            200,
-            {
-                "searchType": "auto",
-                "results": [
-                    {
-                        "title": "First result",
-                        "url": "https://example.com/first",
-                        "publishedDate": "2026-07-19T00:00:00.000Z",
-                        "author": "Example Author",
-                        "highlights": ["Useful excerpt", 42],
-                        "text": "Raw page text must not be returned",
-                    },
-                    {
-                        "title": None,
-                        "url": 42,
-                        "highlights": "invalid shape",
-                    },
-                    "invalid result",
-                ],
-                "costDollars": {"total": 0.01},
-            },
+        empty = await exa_search("   ", 5, _ctx())
+        assert (
+            empty["status"] == "error"
+            and "non-empty" in empty["error"]
+            and empty["results"] == []
         )
-        client = _client(response)
 
+    async def test_success_normalizes_results(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("EXA_API_KEY", "test-key")
+        client = _client(
+            _response(
+                200,
+                {
+                    "searchType": "auto",
+                    "results": [
+                        {
+                            "title": "First result",
+                            "url": "https://example.com/first",
+                            "publishedDate": "2026-07-19T00:00:00.000Z",
+                            "author": "Example Author",
+                            "highlights": ["Useful excerpt", 42],
+                            "text": "Raw page text must not be returned",
+                        },
+                        {"title": None, "url": 42, "highlights": "invalid shape"},
+                        "invalid result",
+                    ],
+                    "costDollars": {"total": 0.01},
+                },
+            )
+        )
         with patch(
             "blacki.tools.search._get_shared_exa_search_client",
             new=AsyncMock(return_value=client),
         ):
-            result = await exa_search("  current AI news  ", 3, _tool_context())
+            result = await exa_search("  current AI news  ", 3, _ctx())
 
         client.post.assert_awaited_once_with(
             EXA_SEARCH_API_URL,
@@ -202,33 +161,21 @@ class TestExaSearch:
                 },
             ],
         }
-        assert "text" not in result["results"][0]
-        assert "costDollars" not in result
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("requested", "expected"),
-        [(-5, 1), (101, 100)],
-    )
-    async def test_clamps_result_count(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        requested: int,
-        expected: int,
+    @pytest.mark.parametrize(("requested", "expected"), [(-5, 1), (101, 100)])
+    async def test_clamps_result_count_and_defaults_search_type(
+        self, monkeypatch: pytest.MonkeyPatch, requested: int, expected: int
     ) -> None:
         monkeypatch.setenv("EXA_API_KEY", "test-key")
-        client = _client(_response(200, {"results": []}))
-
+        client = _client(_response(200, {"searchType": 7, "results": []}))
         with patch(
             "blacki.tools.search._get_shared_exa_search_client",
             new=AsyncMock(return_value=client),
         ):
-            await exa_search("query", requested, _tool_context())
+            res = await exa_search("query", requested, _ctx())
+        assert client.post.await_args.kwargs["json"]["numResults"] == expected
+        assert res["search_type"] == "auto"
 
-        request_payload = client.post.await_args.kwargs["json"]
-        assert request_payload["numResults"] == expected
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("status_code", "expected_error"),
         [
@@ -240,116 +187,70 @@ class TestExaSearch:
         ],
     )
     async def test_known_http_errors(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        status_code: int,
-        expected_error: str,
+        self, monkeypatch: pytest.MonkeyPatch, status_code: int, expected_error: str
     ) -> None:
         monkeypatch.setenv("EXA_API_KEY", "test-key")
         client = _client(_response(status_code, {"error": "provider detail"}))
-
         with patch(
             "blacki.tools.search._get_shared_exa_search_client",
             new=AsyncMock(return_value=client),
         ):
-            result = await exa_search("query", 5, _tool_context())
+            res = await exa_search("query", 5, _ctx())
+        assert (
+            res["status"] == "error"
+            and expected_error in res["error"]
+            and "provider detail" not in res["error"]
+        )
 
-        assert result["status"] == "error"
-        assert expected_error in result["error"]
-        assert "provider detail" not in result["error"]
-
-    @pytest.mark.asyncio
-    async def test_server_error_does_not_log_api_key(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
+    async def test_server_timeout_and_malformed_errors(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         sensitive_value = "sensitive-test-value"
         monkeypatch.setenv("EXA_API_KEY", sensitive_value)
-        client = _client(_response(500, {"error": sensitive_value}))
-
         with (
             patch(
                 "blacki.tools.search._get_shared_exa_search_client",
-                new=AsyncMock(return_value=client),
+                new=AsyncMock(
+                    return_value=_client(_response(500, {"error": sensitive_value}))
+                ),
             ),
             caplog.at_level(logging.ERROR),
         ):
-            result = await exa_search("query", 5, _tool_context())
-
-        assert result["status"] == "error"
-        assert "request failed" in result["error"]
-        assert sensitive_value not in caplog.text
-
-    @pytest.mark.asyncio
-    async def test_request_error_returns_stable_error(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("EXA_API_KEY", "test-key")
-        client = create_autospec(httpx.AsyncClient, instance=True, spec_set=True)
-        client.post.side_effect = httpx.TimeoutException("timed out")
-
-        with patch(
-            "blacki.tools.search._get_shared_exa_search_client",
-            new=AsyncMock(return_value=client),
-        ):
-            result = await exa_search("query", 5, _tool_context())
-
-        assert result["status"] == "error"
-        assert result["results"] == []
-
-    @pytest.mark.asyncio
-    async def test_malformed_json_returns_stable_error(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("EXA_API_KEY", "test-key")
-        response = httpx.Response(
-            200,
-            content=b"not-json",
-            request=httpx.Request("POST", EXA_SEARCH_API_URL),
+            r500 = await exa_search("query", 5, _ctx())
+        assert (
+            r500["status"] == "error"
+            and "request failed" in r500["error"]
+            and sensitive_value not in caplog.text
         )
-        client = _client(response)
 
         with patch(
             "blacki.tools.search._get_shared_exa_search_client",
-            new=AsyncMock(return_value=client),
+            new=AsyncMock(
+                return_value=_client(side_effect=httpx.TimeoutException("timed out"))
+            ),
         ):
-            result = await exa_search("query", 5, _tool_context())
+            rt = await exa_search("query", 5, _ctx())
+        assert rt["status"] == "error" and rt["results"] == []
 
-        assert result["status"] == "error"
-        assert "request failed" in result["error"]
+        bad_json = httpx.Response(
+            200, content=b"not-json", request=httpx.Request("POST", EXA_SEARCH_API_URL)
+        )
+        with patch(
+            "blacki.tools.search._get_shared_exa_search_client",
+            new=AsyncMock(return_value=_client(bad_json)),
+        ):
+            rb = await exa_search("query", 5, _ctx())
+        assert rb["status"] == "error" and "request failed" in rb["error"]
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "payload",
-        [[], {}, {"results": None}],
-    )
-    async def test_invalid_response_shape_returns_stable_error(
+    @pytest.mark.parametrize("payload", [[], {}, {"results": None}])
+    async def test_invalid_response_shape(
         self, monkeypatch: pytest.MonkeyPatch, payload: Any
     ) -> None:
         monkeypatch.setenv("EXA_API_KEY", "test-key")
         client = _client(_response(200, payload))
-
         with patch(
             "blacki.tools.search._get_shared_exa_search_client",
             new=AsyncMock(return_value=client),
         ):
-            result = await exa_search("query", 5, _tool_context())
-
-        assert result["status"] == "error"
-        assert "invalid response" in result["error"]
-
-    @pytest.mark.asyncio
-    async def test_missing_search_type_defaults_to_auto(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("EXA_API_KEY", "test-key")
-        client = _client(_response(200, {"searchType": 7, "results": []}))
-
-        with patch(
-            "blacki.tools.search._get_shared_exa_search_client",
-            new=AsyncMock(return_value=client),
-        ):
-            result = await exa_search("query", 5, _tool_context())
-
-        assert result["search_type"] == "auto"
+            res = await exa_search("query", 5, _ctx())
+        assert res["status"] == "error" and "invalid response" in res["error"]
