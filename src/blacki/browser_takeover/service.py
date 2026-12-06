@@ -173,7 +173,12 @@ class BrowserTakeoverService:
         )
 
     async def _lookup_active(
-        self, token_map: dict[str, str], token: str, *, consume: bool
+        self,
+        token_map: dict[str, str],
+        token: str,
+        *,
+        consume: bool,
+        issue_digest: str | None = None,
     ) -> _TakeoverSession | None:
         expired_session: _TakeoverSession | None = None
         async with self._lock:
@@ -181,6 +186,9 @@ class BrowserTakeoverService:
             session_id = token_map.pop(key, None) if consume else token_map.get(key)
             session = self._sessions.get(session_id or "")
             if session is not None and not self._expired(session):
+                if issue_digest is not None:
+                    session.browser_token_digest = issue_digest
+                    self._browser_tokens[issue_digest] = session.session_id
                 return session
             if session is not None:
                 self._remove_session_locked(session)
@@ -193,17 +201,14 @@ class BrowserTakeoverService:
         """Consume a link token and return a cookie token exactly once."""
         if not isinstance(takeover_token, str) or not 0 < len(takeover_token) <= 256:
             return None
-        session = await self._lookup_active(
-            self._takeover_tokens, takeover_token, consume=True
-        )
-        if session is None:
-            return None
         browser_token = secrets.token_urlsafe(32)
-        digest = _digest(browser_token)
-        async with self._lock:
-            session.browser_token_digest = digest
-            self._browser_tokens[digest] = session.session_id
-        return browser_token
+        session = await self._lookup_active(
+            self._takeover_tokens,
+            takeover_token,
+            consume=True,
+            issue_digest=_digest(browser_token),
+        )
+        return browser_token if session is not None else None
 
     async def authorize(self, browser_token: str | None) -> _TakeoverSession | None:
         """Resolve an active browser cookie without exposing its value."""
@@ -256,9 +261,10 @@ class BrowserTakeoverService:
                 self._starting_owners,
             ):
                 store.clear()
-        stopped: set[int] = set()
         for session in sessions:
             session.finished.set()
+        stopped: set[int] = set()
+        for session in sessions:
             key = id(session.sandbox)
             if key not in stopped:
                 stopped.add(key)
