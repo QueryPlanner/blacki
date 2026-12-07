@@ -20,10 +20,11 @@ from blacki.tools import calories
 from blacki.tools.action_identity import MEAL_ACTION_NAMES
 
 MEAL_ACTIONS = {name: getattr(calories, name) for name in MEAL_ACTION_NAMES}
+_STRICT = ConfigDict(extra="forbid", strict=True)
 
 
 class _MealCall(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = _STRICT
 
     action: str
     arguments: dict[str, Any] = Field(default_factory=dict)
@@ -31,21 +32,19 @@ class _MealCall(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _empty_arguments_for_null(cls, data: Any) -> Any:
-        """Treat an explicit null as no arguments for zero-argument actions."""
         if isinstance(data, dict) and data.get("arguments") is None:
             return {**data, "arguments": {}}
         return data
 
 
 class _DescribeCall(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = _STRICT
 
     domain: str
     action: str
 
 
 def _invalid_arguments(error: ValidationError) -> dict[str, Any]:
-    """Return validation guidance without echoing private argument values."""
     return {
         "status": "error",
         "error": "Invalid action arguments. Use describe_action for the schema.",
@@ -67,26 +66,20 @@ class MealsTool(BaseTool):
                 "parameters are unknown. Pass its parameters in arguments."
             ),
         )
-        self._tools = {
-            name: FunctionTool(function) for name, function in MEAL_ACTIONS.items()
-        }
+        self._tools = {name: FunctionTool(fn) for name, fn in MEAL_ACTIONS.items()}
         self._validators: dict[str, type[BaseModel]] = {}
-        for name, function in MEAL_ACTIONS.items():
-            hints = get_type_hints(function)
+        for name, fn in MEAL_ACTIONS.items():
+            hints = get_type_hints(fn)
             fields: dict[str, Any] = {
                 key: (
                     hints[key],
-                    ...
-                    if parameter.default is inspect.Parameter.empty
-                    else parameter.default,
+                    ... if param.default is inspect.Parameter.empty else param.default,
                 )
-                for key, parameter in inspect.signature(function).parameters.items()
+                for key, param in inspect.signature(fn).parameters.items()
                 if key != "tool_context"
             }
             self._validators[name] = create_model(
-                f"{name}Arguments",
-                __config__=ConfigDict(extra="forbid", strict=True),
-                **fields,
+                f"{name}Arguments", __config__=_STRICT, **fields
             )
 
     def _get_declaration(self) -> types.FunctionDeclaration:
@@ -114,8 +107,6 @@ class MealsTool(BaseTool):
             validated = self._validators[call.action].model_validate(call.arguments)
         except ValidationError as error:
             return _invalid_arguments(error)
-        # The generated model forbids context/identity injection. Only ADK can
-        # supply tool_context; discovery never changes authorization or state.
         result = await self._tools[call.action].run_async(
             args=validated.model_dump(exclude_unset=True), tool_context=tool_context
         )

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -20,14 +22,7 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 
 
 def _is_image_file(filename: str) -> bool:
-    """Check if file is a common image type based on extension.
-
-    Args:
-        filename: File name or path to check.
-
-    Returns:
-        True if file has an image extension.
-    """
+    """Check if file is a common image type based on extension."""
     return Path(filename).suffix.lower() in IMAGE_EXTENSIONS
 
 
@@ -39,13 +34,33 @@ def _format_command_output(execution: Any) -> str:
     output = stdout.strip()
     if stderr:
         output = f"{output}\n[stderr]\n{stderr}".strip()
-
     if execution.error:
         output = (
             f"{output}\n[error] {execution.error.name}: {execution.error.value}".strip()
         )
-
     return output or "(no output)"
+
+
+async def _run_with_sandbox(
+    tool_context: ToolContext,
+    sandbox_error_prefix: str,
+    action: Callable[[Any], Awaitable[dict[str, Any]]],
+    **error_defaults: Any,
+) -> dict[str, Any]:
+    result = await get_sandbox_manager().get_or_create_sandbox(tool_context.state)
+    sandbox, error = result.get("sandbox"), result.get("error")
+    if error or sandbox is None:
+        return {"status": "error", "error": error, **error_defaults}
+    try:
+        return await action(sandbox)
+    except SandboxException as e:
+        error_msg = f"{sandbox_error_prefix}: {e}"
+        logger.exception(error_msg)
+        return {"status": "error", "error": error_msg, **error_defaults}
+    except Exception as e:
+        error_msg = f"Unexpected error: {e}"
+        logger.exception(error_msg)
+        return {"status": "error", "error": error_msg, **error_defaults}
 
 
 async def sandbox_run_command(
@@ -67,36 +82,20 @@ async def sandbox_run_command(
     Returns:
         Dictionary with status, output, and optional error.
     """
-    manager = get_sandbox_manager()
 
-    result = await manager.get_or_create_sandbox(tool_context.state)
-    sandbox = result.get("sandbox")
-    error = result.get("error")
-
-    if error or sandbox is None:
-        return {"status": "error", "error": error, "output": None}
-
-    try:
+    async def _run(sandbox: Any) -> dict[str, Any]:
         opts = RunCommandOpts(timeout=timedelta(seconds=timeout))
         execution = await sandbox.commands.run(command, opts=opts)
         output = _format_command_output(execution)
-
         if execution.error:
             return {
                 "status": "error",
                 "error": f"Command failed: {execution.error.value}",
                 "output": output,
             }
-
         return {"status": "success", "output": output}
-    except SandboxException as e:
-        error_msg = f"Sandbox error: {e}"
-        logger.exception(error_msg)
-        return {"status": "error", "error": error_msg, "output": None}
-    except Exception as e:
-        error_msg = f"Unexpected error: {e}"
-        logger.exception(error_msg)
-        return {"status": "error", "error": error_msg, "output": None}
+
+    return await _run_with_sandbox(tool_context, "Sandbox error", _run, output=None)
 
 
 async def sandbox_write_file(
@@ -117,26 +116,12 @@ async def sandbox_write_file(
     Returns:
         Dictionary with status and optional error.
     """
-    manager = get_sandbox_manager()
 
-    result = await manager.get_or_create_sandbox(tool_context.state)
-    sandbox = result.get("sandbox")
-    error = result.get("error")
-
-    if error or sandbox is None:
-        return {"status": "error", "error": error}
-
-    try:
+    async def _run(sandbox: Any) -> dict[str, Any]:
         await sandbox.files.write_file(path, content)
         return {"status": "success", "path": path, "bytes_written": len(content)}
-    except SandboxException as e:
-        error_msg = f"Failed to write file: {e}"
-        logger.exception(error_msg)
-        return {"status": "error", "error": error_msg}
-    except Exception as e:
-        error_msg = f"Unexpected error: {e}"
-        logger.exception(error_msg)
-        return {"status": "error", "error": error_msg}
+
+    return await _run_with_sandbox(tool_context, "Failed to write file", _run)
 
 
 async def sandbox_read_file(
@@ -152,26 +137,14 @@ async def sandbox_read_file(
     Returns:
         Dictionary with status, content, and optional error.
     """
-    manager = get_sandbox_manager()
 
-    result = await manager.get_or_create_sandbox(tool_context.state)
-    sandbox = result.get("sandbox")
-    error = result.get("error")
-
-    if error or sandbox is None:
-        return {"status": "error", "error": error, "content": None}
-
-    try:
+    async def _run(sandbox: Any) -> dict[str, Any]:
         content = await sandbox.files.read_file(path)
         return {"status": "success", "content": content, "path": path}
-    except SandboxException as e:
-        error_msg = f"Failed to read file: {e}"
-        logger.exception(error_msg)
-        return {"status": "error", "error": error_msg, "content": None}
-    except Exception as e:
-        error_msg = f"Unexpected error: {e}"
-        logger.exception(error_msg)
-        return {"status": "error", "error": error_msg, "content": None}
+
+    return await _run_with_sandbox(
+        tool_context, "Failed to read file", _run, content=None
+    )
 
 
 async def sandbox_send_file_to_user(
@@ -189,16 +162,8 @@ async def sandbox_send_file_to_user(
     Returns:
         Dictionary with status and optional error.
     """
-    manager = get_sandbox_manager()
 
-    result = await manager.get_or_create_sandbox(tool_context.state)
-    sandbox = result.get("sandbox")
-    error = result.get("error")
-
-    if error or sandbox is None:
-        return {"status": "error", "error": error}
-
-    try:
+    async def _run(sandbox: Any) -> dict[str, Any]:
         chat_id_str = tool_context.state.get("telegram_chat_id")
         if not chat_id_str:
             return {"status": "error", "error": "Not in a Telegram session"}
@@ -207,8 +172,6 @@ async def sandbox_send_file_to_user(
         thread_id_str = tool_context.state.get("telegram_thread_id")
         thread_id = int(thread_id_str) if thread_id_str else None
 
-        import os
-
         from blacki.telegram.api import TelegramApiClient
 
         token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -216,7 +179,6 @@ async def sandbox_send_file_to_user(
             return {"status": "error", "error": "TELEGRAM_BOT_TOKEN is not set"}
 
         content_bytes = await sandbox.files.read_bytes(sandbox_path)
-
         filename = Path(sandbox_path).name
 
         async with TelegramApiClient(token) as api:
@@ -236,14 +198,10 @@ async def sandbox_send_file_to_user(
                 )
 
         return {"status": "success", "message": f"File {filename} sent to user."}
-    except SandboxException as e:
-        error_msg = f"Failed to read file from sandbox: {e}"
-        logger.exception(error_msg)
-        return {"status": "error", "error": error_msg}
-    except Exception as e:
-        error_msg = f"Unexpected error: {e}"
-        logger.exception(error_msg)
-        return {"status": "error", "error": error_msg}
+
+    return await _run_with_sandbox(
+        tool_context, "Failed to read file from sandbox", _run
+    )
 
 
 async def sandbox_list_files(
@@ -262,38 +220,23 @@ async def sandbox_list_files(
         Dictionary with status, files list, and optional error.
         Each file has path, size, and modified_at fields.
     """
-    manager = get_sandbox_manager()
 
-    result = await manager.get_or_create_sandbox(tool_context.state)
-    sandbox = result.get("sandbox")
-    error = result.get("error")
-
-    if error or sandbox is None:
-        return {"status": "error", "error": error, "files": []}
-
-    try:
+    async def _run(sandbox: Any) -> dict[str, Any]:
         entries = await sandbox.files.search(
             SearchEntry(path=directory, pattern=pattern)
         )
-        files = [
-            {
-                "path": entry.path,
-                "size": entry.size,
-                "modified_at": entry.modified_at.isoformat(),
-            }
-            for entry in entries
-        ]
         return {
             "status": "success",
-            "files": files,
+            "files": [
+                {
+                    "path": entry.path,
+                    "size": entry.size,
+                    "modified_at": entry.modified_at.isoformat(),
+                }
+                for entry in entries
+            ],
             "directory": directory,
             "pattern": pattern,
         }
-    except SandboxException as e:
-        error_msg = f"Failed to list files: {e}"
-        logger.exception(error_msg)
-        return {"status": "error", "error": error_msg, "files": []}
-    except Exception as e:
-        error_msg = f"Unexpected error: {e}"
-        logger.exception(error_msg)
-        return {"status": "error", "error": error_msg, "files": []}
+
+    return await _run_with_sandbox(tool_context, "Failed to list files", _run, files=[])

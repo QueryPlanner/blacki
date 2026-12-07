@@ -7,40 +7,17 @@ from unittest.mock import MagicMock
 import pytest
 from pydantic import ValidationError
 
-from blacki.utils.config import (
-    ServerEnv,
-    initialize_environment,
-)
+from blacki.utils.config import ServerEnv, initialize_environment
 
 
 class TestServerEnv:
-    """Tests for ServerEnv model."""
-
-    def test_valid_server_env_creation(self, valid_server_env: dict[str, str]) -> None:
-        """Test creating ServerEnv with valid required fields."""
-        env = ServerEnv.model_validate(valid_server_env)
-
-        assert env.agent_name == "test-agent"
-
-    def test_server_env_missing_required_field_raises_validation_error(self) -> None:
-        """Test that missing required fields raise ValidationError."""
-        data: dict[str, str] = {
-            # Missing AGENT_NAME (the only required field)
-        }
-
-        with pytest.raises(ValidationError) as exc_info:
-            ServerEnv.model_validate(data)
-
-        errors = exc_info.value.errors()
-        assert any(error["loc"] == ("AGENT_NAME",) for error in errors)
-
-    def test_server_env_optional_fields_use_defaults(
+    def test_valid_defaults_and_ignores_extra_fields(
         self, valid_server_env: dict[str, str]
     ) -> None:
-        """Test that optional fields use default values when not provided."""
-        env = ServerEnv.model_validate(valid_server_env)
-
-        # Check defaults
+        env = ServerEnv.model_validate(
+            {**valid_server_env, "EXTRA_VAR": "extra", "PATH": "/usr/bin"}
+        )
+        assert env.agent_name == "test-agent"
         assert env.log_level == "INFO"
         assert env.serve_web_interface is False
         assert env.reload_agents is False
@@ -49,377 +26,227 @@ class TestServerEnv:
         assert env.openai_api_key is None
         assert env.allow_origins == '["http://127.0.0.1", "http://127.0.0.1:8080"]'
         assert env.host == "127.0.0.1"
-
-    def test_is_telegram_configured_true(
-        self, valid_server_env: dict[str, str]
-    ) -> None:
-        """Test is_telegram_configured returns True when enabled with token."""
-        valid_server_env["TELEGRAM_ENABLED"] = "true"
-        valid_server_env["TELEGRAM_BOT_TOKEN"] = "test-token-123"  # noqa: S105
-
-        env = ServerEnv.model_validate(valid_server_env)
-
-        assert env.is_telegram_configured is True
-
-    def test_is_telegram_configured_false_no_token(
-        self, valid_server_env: dict[str, str]
-    ) -> None:
-        """Test is_telegram_configured returns False when no token."""
-        valid_server_env["TELEGRAM_ENABLED"] = "true"
-        # Don't set TELEGRAM_BOT_TOKEN (defaults to None)
-
-        env = ServerEnv.model_validate(valid_server_env)
-
-        assert env.is_telegram_configured is False
-
-    def test_is_telegram_configured_false_disabled(
-        self, valid_server_env: dict[str, str]
-    ) -> None:
-        """Test is_telegram_configured returns False when disabled."""
-        valid_server_env["TELEGRAM_ENABLED"] = "false"
-        valid_server_env["TELEGRAM_BOT_TOKEN"] = "test-token-123"  # noqa: S105
-
-        env = ServerEnv.model_validate(valid_server_env)
-
-        assert env.is_telegram_configured is False
-
-    def test_telegram_configuration_requires_enabled_token(
-        self, valid_server_env: dict[str, str]
-    ) -> None:
-        """Telegram requires an enabled configuration and a token."""
-        valid_server_env["TELEGRAM_ENABLED"] = "true"
-        valid_server_env["TELEGRAM_BOT_TOKEN"] = "test-token-123"  # noqa: S105
-        env = ServerEnv.model_validate(valid_server_env)
-        assert env.is_telegram_configured is True
         assert env.port == 8080
-
-    def test_server_env_optional_fields_with_values(
-        self, valid_server_env: dict[str, str]
-    ) -> None:
-        """Test setting optional fields with actual values."""
-        data = {
-            **valid_server_env,
-            "AGENT_NAME": "custom-agent",
-            "LOG_LEVEL": "DEBUG",
-            "SERVE_WEB_INTERFACE": "true",
-            "RELOAD_AGENTS": "true",
-            "AGENT_ENGINE": "test-engine-id",
-            "SQLITE_PATH": "/tmp/blacki.db",
-            "OPENAI_API_KEY": "sk-test",
-            "ALLOW_ORIGINS": '["http://localhost:3000"]',
-            "HOST": "0.0.0.0",  # noqa: S104
-            "PORT": "9000",
-        }
-
-        env = ServerEnv.model_validate(data)
-
-        assert env.agent_name == "custom-agent"
-        assert env.log_level == "DEBUG"
-        assert env.serve_web_interface is True
-        assert env.reload_agents is True
-        assert env.agent_engine == "test-engine-id"
-        assert env.sqlite_path == "/tmp/blacki.db"
-        assert env.openai_api_key == "sk-test"
-        assert env.allow_origins == '["http://localhost:3000"]'
-        assert env.host == "0.0.0.0"  # noqa: S104
-        assert env.port == 9000
-
-    def test_agent_engine_uri_property(self, valid_server_env: dict[str, str]) -> None:
-        """Test that agent_engine_uri property is computed correctly."""
-        # Without agent_engine
-        env = ServerEnv.model_validate(valid_server_env)
-        assert env.agent_engine_uri is None
-
-        # With agent_engine
-        data = {**valid_server_env, "AGENT_ENGINE": "test-engine-id"}
-        env = ServerEnv.model_validate(data)
-        assert env.agent_engine_uri == "agentengine://test-engine-id"
-
-    def test_session_uri_property(self, valid_server_env: dict[str, str]) -> None:
-        """Test that session_uri property uses agent_engine_uri only.
-
-        SQLITE_PATH is used for SQLite storage, not for ADK sessions.
-        """
-        # Case 1: Neither sqlite_path nor agent_engine -> in-memory (None)
-        env = ServerEnv.model_validate(valid_server_env)
-        assert env.session_uri is None
-
-        # Case 2: Only agent_engine -> uses agent_engine_uri
-        data = {**valid_server_env, "AGENT_ENGINE": "test-engine-id"}
-        env = ServerEnv.model_validate(data)
-        assert env.session_uri == "agentengine://test-engine-id"
-
-        # Case 3: Only sqlite_path -> ignored for sessions, returns None
-        data = {**valid_server_env, "SQLITE_PATH": "/tmp/blacki.db"}
-        env = ServerEnv.model_validate(data)
-        assert env.session_uri is None
-
-        # Case 4: Both sqlite_path and agent_engine -> agent_engine wins
-        data = {
-            **valid_server_env,
-            "SQLITE_PATH": "/tmp/blacki.db",
-            "AGENT_ENGINE": "test-engine-id",
-        }
-        env = ServerEnv.model_validate(data)
-        assert env.session_uri == "agentengine://test-engine-id"
-
-    def test_allow_origins_list_property(
-        self, valid_server_env: dict[str, str]
-    ) -> None:
-        """Test that allow_origins_list property parses JSON correctly."""
-        data = {
-            **valid_server_env,
-            "ALLOW_ORIGINS": '["http://localhost:3000", "http://localhost:8080"]',
-        }
-        env = ServerEnv.model_validate(data)
-
-        origins = env.allow_origins_list
-        assert origins == ["http://localhost:3000", "http://localhost:8080"]
-
-    def test_allow_origins_list_invalid_json_raises_error(
-        self, valid_server_env: dict[str, str]
-    ) -> None:
-        """Test that invalid JSON in allow_origins raises ValueError."""
-        data = {**valid_server_env, "ALLOW_ORIGINS": "not valid json"}
-        env = ServerEnv.model_validate(data)
-
-        with pytest.raises(ValueError, match="Failed to parse ALLOW_ORIGINS"):
-            _ = env.allow_origins_list
-
-    def test_allow_origins_list_not_array_raises_error(
-        self, valid_server_env: dict[str, str]
-    ) -> None:
-        """Test that non-array JSON in allow_origins raises ValueError."""
-        data = {**valid_server_env, "ALLOW_ORIGINS": '{"key": "value"}'}
-        env = ServerEnv.model_validate(data)
-
-        with pytest.raises(ValueError, match="must be a JSON array of strings"):
-            _ = env.allow_origins_list
-
-    def test_allow_origins_list_non_string_array_raises_error(
-        self, valid_server_env: dict[str, str]
-    ) -> None:
-        """Test that array with non-strings raises ValueError."""
-        data = {**valid_server_env, "ALLOW_ORIGINS": "[123, 456]"}
-        env = ServerEnv.model_validate(data)
-
-        with pytest.raises(ValueError, match="must be a JSON array of strings"):
-            _ = env.allow_origins_list
-
-    def test_server_env_print_config(
-        self, valid_server_env: dict[str, str], capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        """Test that print_config outputs expected information."""
-        env = ServerEnv.model_validate(valid_server_env)
-        env.print_config()
-
-        captured = capsys.readouterr()
-        output = captured.out
-
-        # Check key information is printed
-        assert "test-agent" in output
-        assert "AGENT_NAME" in output
-        assert "LOG_LEVEL" in output
-
-    def test_server_env_print_config_with_sqlite(
-        self, valid_server_env: dict[str, str], capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        """Test print_config outputs SQLite path when SQLITE_PATH is set."""
-        data = {
-            **valid_server_env,
-            "SQLITE_PATH": "/tmp/blacki.db",
-        }
-        env = ServerEnv.model_validate(data)
-        env.print_config()
-
-        captured = capsys.readouterr()
-        output = captured.out
-
-        assert "SQLITE_PATH" in output
-
-    def test_server_env_ignores_extra_fields(
-        self, valid_server_env: dict[str, str]
-    ) -> None:
-        """Test that extra environment variables are ignored."""
-        data = {**valid_server_env, "EXTRA_VAR": "extra-value", "PATH": "/usr/bin"}
-
-        env = ServerEnv.model_validate(data)
-        assert env.agent_name == "test-agent"
-        # Extra fields should not be included
         assert not hasattr(env, "EXTRA_VAR")
         assert not hasattr(env, "PATH")
 
+    def test_missing_required_field_raises_validation_error(self) -> None:
+        with pytest.raises(ValidationError) as exc_info:
+            ServerEnv.model_validate({})
+        assert any(e["loc"] == ("AGENT_NAME",) for e in exc_info.value.errors())
+
+    @pytest.mark.parametrize(
+        ("overrides", "expected"),
+        [
+            (
+                {"TELEGRAM_ENABLED": "true", "TELEGRAM_BOT_TOKEN": "test-token-123"},
+                True,
+            ),
+            ({"TELEGRAM_ENABLED": "true"}, False),
+            (
+                {"TELEGRAM_ENABLED": "false", "TELEGRAM_BOT_TOKEN": "test-token-123"},
+                False,
+            ),
+        ],
+    )
+    def test_is_telegram_configured(
+        self,
+        valid_server_env: dict[str, str],
+        overrides: dict[str, str],
+        expected: bool,
+    ) -> None:
+        env = ServerEnv.model_validate({**valid_server_env, **overrides})
+        assert env.is_telegram_configured is expected
+
+    def test_optional_fields_with_values(
+        self, valid_server_env: dict[str, str]
+    ) -> None:
+        env = ServerEnv.model_validate(
+            {
+                **valid_server_env,
+                "AGENT_NAME": "custom-agent",
+                "LOG_LEVEL": "DEBUG",
+                "SERVE_WEB_INTERFACE": "true",
+                "RELOAD_AGENTS": "true",
+                "AGENT_ENGINE": "test-engine-id",
+                "SQLITE_PATH": "/tmp/blacki.db",
+                "OPENAI_API_KEY": "sk-test",
+                "ALLOW_ORIGINS": '["http://localhost:3000"]',
+                "HOST": "0.0.0.0",  # noqa: S104
+                "PORT": "9000",
+            }
+        )
+        assert (
+            env.agent_name,
+            env.log_level,
+            env.serve_web_interface,
+            env.reload_agents,
+        ) == ("custom-agent", "DEBUG", True, True)
+        assert (env.agent_engine, env.sqlite_path, env.openai_api_key) == (
+            "test-engine-id",
+            "/tmp/blacki.db",
+            "sk-test",
+        )
+        assert (env.allow_origins, env.host, env.port) == (
+            '["http://localhost:3000"]',
+            "0.0.0.0",  # noqa: S104
+            9000,
+        )
+
+    @pytest.mark.parametrize(
+        ("overrides", "expected_engine_uri", "expected_session_uri"),
+        [
+            ({}, None, None),
+            ({"AGENT_ENGINE": "id1"}, "agentengine://id1", "agentengine://id1"),
+            ({"SQLITE_PATH": "/tmp/b.db"}, None, None),
+            (
+                {"SQLITE_PATH": "/tmp/b.db", "AGENT_ENGINE": "id1"},
+                "agentengine://id1",
+                "agentengine://id1",
+            ),
+        ],
+    )
+    def test_uri_properties(
+        self,
+        valid_server_env: dict[str, str],
+        overrides: dict[str, str],
+        expected_engine_uri: str | None,
+        expected_session_uri: str | None,
+    ) -> None:
+        env = ServerEnv.model_validate({**valid_server_env, **overrides})
+        assert env.agent_engine_uri == expected_engine_uri
+        assert env.session_uri == expected_session_uri
+
+    def test_allow_origins_list_valid_and_invalid(
+        self, valid_server_env: dict[str, str]
+    ) -> None:
+        env = ServerEnv.model_validate(
+            {
+                **valid_server_env,
+                "ALLOW_ORIGINS": '["http://localhost:3000", "http://localhost:8080"]',
+            }
+        )
+        assert env.allow_origins_list == [
+            "http://localhost:3000",
+            "http://localhost:8080",
+        ]
+
+        for raw, match in [
+            ("not valid json", "Failed to parse ALLOW_ORIGINS"),
+            ('{"key": "value"}', "must be a JSON array of strings"),
+            ("[123, 456]", "must be a JSON array of strings"),
+        ]:
+            bad = ServerEnv.model_validate({**valid_server_env, "ALLOW_ORIGINS": raw})
+            with pytest.raises(ValueError, match=match):
+                _ = bad.allow_origins_list
+
+    @pytest.mark.parametrize(
+        ("overrides", "expected_tokens"),
+        [
+            ({}, ["test-agent", "AGENT_NAME", "LOG_LEVEL"]),
+            ({"SQLITE_PATH": "/tmp/blacki.db"}, ["SQLITE_PATH"]),
+        ],
+    )
+    def test_print_config(
+        self,
+        valid_server_env: dict[str, str],
+        capsys: pytest.CaptureFixture[str],
+        overrides: dict[str, str],
+        expected_tokens: list[str],
+    ) -> None:
+        ServerEnv.model_validate({**valid_server_env, **overrides}).print_config()
+        out = capsys.readouterr().out
+        for token in expected_tokens:
+            assert token in out
+
 
 class TestInitializeEnvironment:
-    """Tests for initialize_environment factory function."""
-
-    def test_initialize_environment_success(
+    def test_success_and_options(
         self,
         valid_server_env: dict[str, str],
         set_environment: Any,
         mock_load_dotenv: MagicMock,
+        mock_print_config: Any,
     ) -> None:
-        """Test successful environment initialization."""
-        # Set environment variables
         set_environment(valid_server_env)
-
-        env = initialize_environment(ServerEnv, print_config=False)
-
+        with mock_print_config(ServerEnv) as mock_print:
+            env = initialize_environment(ServerEnv)
         mock_load_dotenv.assert_called_once_with(override=True)
+        mock_print.assert_called_once()
         assert env.agent_name == "test-agent"
 
-    def test_initialize_environment_validation_failure(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        mock_load_dotenv: MagicMock,
-        mock_sys_exit: MagicMock,
-    ) -> None:
-        """Test that validation failure causes sys.exit."""
-        # Set incomplete environment (missing required field)
-        # Don't set any environment variables
-
-        with pytest.raises(SystemExit):
-            initialize_environment(ServerEnv, print_config=False)
-
-        mock_sys_exit.assert_called_once_with(1)
-
-    def test_initialize_environment_prints_config_by_default(
-        self,
-        valid_server_env: dict[str, str],
-        set_environment: Any,
-        mock_load_dotenv: MagicMock,
-        mock_print_config: Any,
-    ) -> None:
-        """Test that print_config is called by default."""
-        set_environment(valid_server_env)
-
+        mock_load_dotenv.reset_mock()
         with mock_print_config(ServerEnv) as mock_print:
-            initialize_environment(ServerEnv)
-
-        mock_print.assert_called_once()
-
-    def test_initialize_environment_skip_print_config(
-        self,
-        valid_server_env: dict[str, str],
-        set_environment: Any,
-        mock_load_dotenv: MagicMock,
-        mock_print_config: Any,
-    ) -> None:
-        """Test that print_config can be skipped."""
-        set_environment(valid_server_env)
-
-        with mock_print_config(ServerEnv) as mock_print:
-            initialize_environment(ServerEnv, print_config=False)
-
+            initialize_environment(ServerEnv, override_dotenv=False, print_config=False)
+        mock_load_dotenv.assert_called_once_with(override=False)
         mock_print.assert_not_called()
 
-    def test_initialize_environment_override_dotenv_false(
+    def test_validation_failure_prints_errors_and_exits(
         self,
-        valid_server_env: dict[str, str],
-        set_environment: Any,
-        mock_load_dotenv: MagicMock,
-    ) -> None:
-        """Test that override_dotenv can be set to False."""
-        set_environment(valid_server_env)
-
-        initialize_environment(ServerEnv, override_dotenv=False, print_config=False)
-
-        mock_load_dotenv.assert_called_once_with(override=False)
-
-    def test_initialize_environment_prints_validation_errors(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
         mock_load_dotenv: MagicMock,
         mock_sys_exit: MagicMock,
     ) -> None:
-        """Test that validation errors are printed before exit."""
-        # Set incomplete environment
-        # Missing AGENT_NAME
-
         with pytest.raises(SystemExit):
             initialize_environment(ServerEnv, print_config=False)
-
-        captured = capsys.readouterr()
-        assert "Environment validation failed" in captured.out
+        mock_sys_exit.assert_called_once_with(1)
+        assert "Environment validation failed" in capsys.readouterr().out
 
 
 class TestEdgeCases:
-    """Tests for edge cases and field parsing."""
-
     def test_boolean_field_parsing(self, valid_server_env: dict[str, str]) -> None:
-        """Test that boolean fields parse correctly from strings.
-
-        Pydantic accepts multiple truthy/falsy string representations for bool fields.
-        This test documents all accepted patterns.
-        """
-        # Test truthy values
-        for truthy in ["true", "True", "TRUE"]:
-            data = {**valid_server_env, "SERVE_WEB_INTERFACE": truthy}
-            env = ServerEnv.model_validate(data)
-            assert env.serve_web_interface is True, f"Failed for: {truthy}"
-
-        # Test more truthy values
-        for truthy in ["1", "yes", "Yes", "on", "On", "t", "y", "Y"]:
-            data = {**valid_server_env, "RELOAD_AGENTS": truthy}
-            env = ServerEnv.model_validate(data)
-            assert env.reload_agents is True, f"Failed for: {truthy}"
-
-        # Test falsy values
-        for falsy in ["false", "False", "FALSE"]:
-            data = {**valid_server_env, "SERVE_WEB_INTERFACE": falsy}
-            env = ServerEnv.model_validate(data)
-            assert env.serve_web_interface is False, f"Failed for: {falsy}"
-
-        # Test more falsy values
-        for falsy in ["0", "no", "No", "off", "Off", "f", "n", "N"]:
-            data = {**valid_server_env, "RELOAD_AGENTS": falsy}
-            env = ServerEnv.model_validate(data)
-            assert env.reload_agents is False, f"Failed for: {falsy}"
-
-    def test_boolean_field_invalid_values_raise_errors(
-        self, valid_server_env: dict[str, str]
-    ) -> None:
-        """Test that invalid boolean values raise ValidationError.
-
-        Documents what string values are NOT accepted for bool fields.
-        """
-        # Test invalid values that should raise ValidationError
-        invalid_values = [
-            "",  # Empty string
-            "maybe",  # Invalid word
-            "2",  # Invalid number (only "0" and "1" work)
-            "yep",  # Similar to "yes" but not accepted
-            "nope",  # Similar to "no" but not accepted
-            "enabled",  # Descriptive but not accepted
-            "disabled",  # Descriptive but not accepted
-            "ok",  # Common but not accepted
-            "sure",  # Informal affirmative
-            "nah",  # Informal negative
-        ]
-
-        for invalid in invalid_values:
-            data = {**valid_server_env, "SERVE_WEB_INTERFACE": invalid}
-            with pytest.raises(ValidationError) as exc_info:
-                ServerEnv.model_validate(data)
-
-            # Verify the error is about bool parsing
-            errors = exc_info.value.errors()
-            assert any(error["type"] == "bool_parsing" for error in errors), (
-                f"Expected bool_parsing error for: {invalid}"
+        for truthy in [
+            "true",
+            "True",
+            "TRUE",
+            "1",
+            "yes",
+            "Yes",
+            "on",
+            "On",
+            "t",
+            "y",
+            "Y",
+        ]:
+            assert (
+                ServerEnv.model_validate(
+                    {**valid_server_env, "RELOAD_AGENTS": truthy}
+                ).reload_agents
+                is True
             )
-
-    def test_port_field_parsing(self, valid_server_env: dict[str, str]) -> None:
-        """Test that port field parses integers from strings."""
-        data = {**valid_server_env, "PORT": "9000"}
-
-        env = ServerEnv.model_validate(data)
-        assert env.port == 9000
-        assert isinstance(env.port, int)
-
-    def test_sqlite_path_can_be_set(self, valid_server_env: dict[str, str]) -> None:
-        """Test that SQLITE_PATH can be configured."""
-        data = {**valid_server_env, "SQLITE_PATH": "/var/data/blacki.db"}
-
-        env = ServerEnv.model_validate(data)
-        assert env.sqlite_path == "/var/data/blacki.db"
+        for falsy in [
+            "false",
+            "False",
+            "FALSE",
+            "0",
+            "no",
+            "No",
+            "off",
+            "Off",
+            "f",
+            "n",
+            "N",
+        ]:
+            assert (
+                ServerEnv.model_validate(
+                    {**valid_server_env, "RELOAD_AGENTS": falsy}
+                ).reload_agents
+                is False
+            )
+        for invalid in [
+            "",
+            "maybe",
+            "2",
+            "yep",
+            "nope",
+            "enabled",
+            "disabled",
+            "ok",
+            "sure",
+            "nah",
+        ]:
+            with pytest.raises(ValidationError) as exc_info:
+                ServerEnv.model_validate(
+                    {**valid_server_env, "SERVE_WEB_INTERFACE": invalid}
+                )
+            assert any(e["type"] == "bool_parsing" for e in exc_info.value.errors())

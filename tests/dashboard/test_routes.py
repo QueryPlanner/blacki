@@ -25,7 +25,7 @@ class FakeDashboardStore:
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
         self.fail_method: str | None = None
 
-    async def _result(self, name: str, *args: Any) -> dict[str, Any] | None:
+    async def _call(self, name: str, *args: Any) -> dict[str, Any] | None:
         self.calls.append((name, args))
         if name == self.fail_method:
             raise RuntimeError("backend path must not reach the client")
@@ -34,33 +34,33 @@ class FakeDashboardStore:
         return {"method": name, "args": list(args)}
 
     async def get_overview(self, window: str) -> dict[str, Any] | None:
-        return await self._result("get_overview", window)
+        return await self._call("get_overview", window)
 
     async def list_users(
         self, search: str, limit: int, offset: int
     ) -> dict[str, Any] | None:
-        return await self._result("list_users", search, limit, offset)
+        return await self._call("list_users", search, limit, offset)
 
     async def list_sessions(
         self, user_id: str | None, limit: int, offset: int
     ) -> dict[str, Any] | None:
-        return await self._result("list_sessions", user_id, limit, offset)
+        return await self._call("list_sessions", user_id, limit, offset)
 
     async def get_session(self, user_id: str, session_id: str) -> dict[str, Any] | None:
-        return await self._result("get_session", user_id, session_id)
+        return await self._call("get_session", user_id, session_id)
 
     async def list_logs(
         self, level: str | None, search: str, limit: int
     ) -> dict[str, Any] | None:
-        return await self._result("list_logs", level, search, limit)
+        return await self._call("list_logs", level, search, limit)
 
     async def list_traces(
         self, status: str | None, search: str, limit: int
     ) -> dict[str, Any] | None:
-        return await self._result("list_traces", status, search, limit)
+        return await self._call("list_traces", status, search, limit)
 
     async def get_trace(self, trace_id: str) -> dict[str, Any] | None:
-        return await self._result("get_trace", trace_id)
+        return await self._call("get_trace", trace_id)
 
 
 def _env(tmp_path: Path) -> ServerEnv:
@@ -75,131 +75,131 @@ def _client(
     *,
     use_default_store: bool = False,
 ) -> tuple[TestClient, FakeDashboardStore]:
-    selected_store = store or FakeDashboardStore()
+    selected = store or FakeDashboardStore()
     app = FastAPI()
-    if use_default_store:
-        app.include_router(create_dashboard_router(_env(tmp_path)))
-    else:
-        app.include_router(create_dashboard_router(_env(tmp_path), selected_store))
-    return TestClient(app, base_url="http://localhost:8080"), selected_store
+    router = (
+        create_dashboard_router(_env(tmp_path))
+        if use_default_store
+        else create_dashboard_router(_env(tmp_path), selected)
+    )
+    app.include_router(router)
+    return TestClient(app, base_url="http://localhost:8080"), selected
 
 
-def _assert_dashboard_headers(response: Any) -> None:
+def _assert_headers(response: Any) -> None:
+    csp = response.headers["content-security-policy"]
     assert response.headers["cache-control"] == "no-store"
-    assert "script-src 'self'" in response.headers["content-security-policy"]
-    assert "style-src 'self'" in response.headers["content-security-policy"]
-    assert "frame-src 'none'" in response.headers["content-security-policy"]
-    assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
+    assert all(
+        part in csp
+        for part in (
+            "script-src 'self'",
+            "style-src 'self'",
+            "frame-src 'none'",
+            "frame-ancestors 'none'",
+        )
+    )
     assert response.headers["x-content-type-options"] == "nosniff"
     assert response.headers["referrer-policy"] == "no-referrer"
     assert response.headers["x-frame-options"] == "DENY"
 
 
-def test_page_assets_and_unknown_dashboard_paths_are_local_and_protected(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("path", "status", "content_type", "snippet"),
+    [
+        ("/dashboard", 200, "text/html", "Blacki observability"),
+        ("/dashboard/", 200, "text/html", "Blacki observability"),
+        ("/dashboard/static/dashboard.js", 200, "javascript", ""),
+        ("/dashboard/assets/dashboard.css", 200, "text/css", ""),
+        ("/dashboard/static/miniapp.css", 200, "text/css", "[data-theme=blacki]"),
+        ("/dashboard/static/missing.js", 404, "", ""),
+        ("/dashboard/static/", 404, "", ""),
+        ("/dashboard/api/not-a-route", 404, "", ""),
+    ],
+)
+def test_page_assets_and_unknown_paths_are_protected(
+    tmp_path: Path, path: str, status: int, content_type: str, snippet: str
 ) -> None:
     client, _ = _client(tmp_path)
-
-    page = client.get("/dashboard")
-    assert page.status_code == 200
-    assert "Blacki observability" in page.text
-    _assert_dashboard_headers(page)
-
-    script = client.get("/dashboard/static/dashboard.js")
-    assert script.status_code == 200
-    assert "javascript" in script.headers["content-type"]
-    _assert_dashboard_headers(script)
-
-    css = client.get("/dashboard/assets/dashboard.css")
-    assert css.status_code == 200
-    assert "text/css" in css.headers["content-type"]
-    _assert_dashboard_headers(css)
-
-    miniapp_css = client.get("/dashboard/static/miniapp.css")
-    assert miniapp_css.status_code == 200
-    assert "text/css" in miniapp_css.headers["content-type"]
-    assert "[data-theme=blacki]" in miniapp_css.text
-    _assert_dashboard_headers(miniapp_css)
-
-    missing = client.get("/dashboard/static/missing.js")
-    assert missing.status_code == 404
-    assert "path" not in missing.text.lower()
-    _assert_dashboard_headers(missing)
-
-    unknown = client.get("/dashboard/api/not-a-route")
-    assert unknown.status_code == 404
-    _assert_dashboard_headers(unknown)
+    response = client.get(path)
+    assert response.status_code == status
+    if content_type:
+        assert content_type in response.headers["content-type"]
+    if snippet:
+        assert snippet in response.text
+    if status == 404:
+        assert "path" not in response.text.lower()
+    _assert_headers(response)
 
 
-def test_dashboard_resource_and_data_serialization_failures_are_generic(
-    tmp_path: Path,
-) -> None:
-    store = FakeDashboardStore()
-    client, _ = _client(tmp_path, store)
-
+def test_resource_and_serialization_failures_are_generic(tmp_path: Path) -> None:
+    client, _ = _client(tmp_path, FakeDashboardStore())
     with patch(
         "blacki.dashboard.routes._asset_path",
         side_effect=RuntimeError("resource implementation detail"),
     ):
-        resource_failure = client.get("/dashboard/static/dashboard.js")
-    assert resource_failure.status_code == 503
-    assert resource_failure.json() == {"error": "Dashboard resources are unavailable."}
-    _assert_dashboard_headers(resource_failure)
+        res = client.get("/dashboard/static/dashboard.js")
+    assert (res.status_code, res.json()) == (
+        503,
+        {"error": "Dashboard resources are unavailable."},
+    )
+    _assert_headers(res)
 
     with patch(
         "blacki.dashboard.routes.jsonable_encoder",
         side_effect=[
-            RuntimeError("serialization implementation detail"),
+            RuntimeError("serialization detail"),
             {"error": "Dashboard data is temporarily unavailable."},
         ],
     ):
-        serialization_failure = client.get("/dashboard/api/overview")
-    assert serialization_failure.status_code == 503
-    assert serialization_failure.json() == {
-        "error": "Dashboard data is temporarily unavailable."
-    }
-    _assert_dashboard_headers(serialization_failure)
+        ser = client.get("/dashboard/api/overview")
+    assert (ser.status_code, ser.json()) == (
+        503,
+        {"error": "Dashboard data is temporarily unavailable."},
+    )
+    _assert_headers(ser)
 
 
 def test_api_routes_validate_and_forward_bounded_queries(tmp_path: Path) -> None:
     client, store = _client(tmp_path)
-
-    requests = (
-        ("/dashboard/api/overview?window=7d", "get_overview"),
-        ("/dashboard/api/users?search=alice&limit=12&offset=3", "list_users"),
-        ("/dashboard/api/sessions?user_id=alice&limit=12&offset=3", "list_sessions"),
+    expected = [
+        ("/dashboard/api/overview?window=7d", "get_overview", ("7d",)),
+        (
+            "/dashboard/api/users?search=alice&limit=12&offset=3",
+            "list_users",
+            ("alice", 12, 3),
+        ),
+        (
+            "/dashboard/api/sessions?user_id=alice&limit=12&offset=3",
+            "list_sessions",
+            ("alice", 12, 3),
+        ),
         (
             "/dashboard/api/session?user_id=alice&session_id=session-v2",
             "get_session",
+            ("alice", "session-v2"),
         ),
-        ("/dashboard/api/logs?level=error&search=timeout&limit=12", "list_logs"),
+        (
+            "/dashboard/api/logs?level=error&search=timeout&limit=12",
+            "list_logs",
+            ("error", "timeout", 12),
+        ),
         (
             "/dashboard/api/traces?status=error&search=llm&limit=12",
             "list_traces",
+            ("error", "llm", 12),
         ),
-        ("/dashboard/api/trace?trace_id=trace-1", "get_trace"),
-    )
-    for url, method in requests:
-        response = client.get(url)
-        assert response.status_code == 200
-        assert response.json()["method"] == method
-        _assert_dashboard_headers(response)
-
-    assert store.calls == [
-        ("get_overview", ("7d",)),
-        ("list_users", ("alice", 12, 3)),
-        ("list_sessions", ("alice", 12, 3)),
-        ("get_session", ("alice", "session-v2")),
-        ("list_logs", ("error", "timeout", 12)),
-        ("list_traces", ("error", "llm", 12)),
-        ("get_trace", ("trace-1",)),
+        ("/dashboard/api/trace?trace_id=trace-1", "get_trace", ("trace-1",)),
     ]
+    for url, method, _args in expected:
+        resp = client.get(url)
+        assert (resp.status_code, resp.json()["method"]) == (200, method)
+        _assert_headers(resp)
+    assert store.calls == [(m, a) for _, m, a in expected]
 
-    empty_limit = client.get("/dashboard/api/users?limit=")
-    assert empty_limit.status_code == 200
-    assert empty_limit.json()["args"] == [None, 50, 0]
+    empty = client.get("/dashboard/api/users?limit=")
+    assert (empty.status_code, empty.json()["args"]) == (200, [None, 50, 0])
 
-    for url in (
+    for bad_url in (
         "/dashboard/api/users?limit=not-an-integer",
         "/dashboard/api/users?limit=201",
         "/dashboard/api/users?offset=-1",
@@ -208,12 +208,14 @@ def test_api_routes_validate_and_forward_bounded_queries(tmp_path: Path) -> None
         "/dashboard/api/sessions?user_id=alice&limit=not-an-integer",
         "/dashboard/api/trace",
         "/dashboard/api/traces?limit=not-an-integer",
-        "/dashboard/api/logs?search=" + ("x" * 129),
+        "/dashboard/api/logs?search=" + "x" * 129,
     ):
-        response = client.get(url)
-        assert response.status_code == 422
-        assert response.json() == {"error": "Invalid dashboard query parameters."}
-        _assert_dashboard_headers(response)
+        resp = client.get(bad_url)
+        assert (resp.status_code, resp.json()) == (
+            422,
+            {"error": "Invalid dashboard query parameters."},
+        )
+        _assert_headers(resp)
 
 
 def test_api_routes_shield_store_errors_and_missing_records(tmp_path: Path) -> None:
@@ -222,30 +224,31 @@ def test_api_routes_shield_store_errors_and_missing_records(tmp_path: Path) -> N
     client, _ = _client(tmp_path, store)
 
     failed = client.get("/dashboard/api/logs")
-    assert failed.status_code == 503
-    assert failed.json() == {"error": "Dashboard data is temporarily unavailable."}
-    assert "backend path" not in failed.text
-    _assert_dashboard_headers(failed)
-
-    missing_session = client.get(
-        "/dashboard/api/session?user_id=alice&session_id=missing"
+    assert (failed.status_code, failed.json()) == (
+        503,
+        {"error": "Dashboard data is temporarily unavailable."},
     )
-    assert missing_session.status_code == 404
-    assert missing_session.json() == {"error": "Dashboard record not found."}
-    _assert_dashboard_headers(missing_session)
+    assert "backend path" not in failed.text
+    _assert_headers(failed)
+
+    missing = client.get("/dashboard/api/session?user_id=alice&session_id=missing")
+    assert (missing.status_code, missing.json()) == (
+        404,
+        {"error": "Dashboard record not found."},
+    )
+    _assert_headers(missing)
 
 
-def test_default_store_uses_session_db_log_dir_and_app_name(tmp_path: Path) -> None:
-    fake_store = FakeDashboardStore()
+def test_default_store_wiring_degradation_and_init_failure(tmp_path: Path) -> None:
     log_dir = tmp_path / "logs"
+    log_dir.mkdir()
     with (
         patch(
-            "blacki.dashboard.routes.DashboardStore", return_value=fake_store
+            "blacki.dashboard.routes.DashboardStore", return_value=FakeDashboardStore()
         ) as ctor,
         patch("blacki.dashboard.routes.get_log_dir", return_value=log_dir),
     ):
         client, _ = _client(tmp_path, use_default_store=True)
-
     assert client.get("/dashboard/api/overview").status_code == 200
     ctor.assert_called_once_with(
         tmp_path / ".adk" / "sessions.db",
@@ -255,6 +258,23 @@ def test_default_store_uses_session_db_log_dir_and_app_name(tmp_path: Path) -> N
         tmp_path / ".adk" / "costs.db",
     )
 
+    with patch("blacki.dashboard.routes.get_log_dir", return_value=log_dir):
+        real_client, _ = _client(tmp_path, use_default_store=True)
+    resp = real_client.get("/dashboard/api/overview")
+    assert resp.status_code == 200 and resp.json()["degraded"] is True
+    assert "temporarily unavailable" in " ".join(resp.json()["warnings"])
+    assert str(tmp_path) not in resp.text
+    _assert_headers(resp)
+
+    with patch(
+        "blacki.dashboard.routes.DashboardStore", side_effect=OSError("private path")
+    ):
+        broken_client, _ = _client(tmp_path, use_default_store=True)
+    assert broken_client.get("/dashboard").status_code == 200
+    unavail = broken_client.get("/dashboard/api/overview")
+    assert unavail.status_code == 503 and "private path" not in unavail.text
+    _assert_headers(unavail)
+
 
 @pytest.mark.parametrize("configured_override", [None, "override.db"])
 def test_dashboard_reads_the_writer_ledger_path(
@@ -262,7 +282,6 @@ def test_dashboard_reads_the_writer_ledger_path(
     monkeypatch: pytest.MonkeyPatch,
     configured_override: str | None,
 ) -> None:
-    """The dashboard and cost writer must resolve one configured ledger path."""
     agent_dir = tmp_path / "agent"
     monkeypatch.setenv("AGENT_DIR", str(agent_dir))
     if configured_override is None:
@@ -271,10 +290,8 @@ def test_dashboard_reads_the_writer_ledger_path(
         monkeypatch.setenv(
             "BLACKI_COST_LEDGER_PATH", str(tmp_path / configured_override)
         )
-
-    env = _env(agent_dir)
     writer_path = default_usage_ledger_path()
-    dashboard_path = default_usage_ledger_path(env.agent_dir)
+    dashboard_path = default_usage_ledger_path(_env(agent_dir).agent_dir)
     write_usage_record(
         writer_path,
         UsageRecord(
@@ -295,62 +312,26 @@ def test_dashboard_reads_the_writer_ledger_path(
             cost_source="provider_usage",
         ),
     )
-
-    snapshot = read_usage_ledger(
+    snap = read_usage_ledger(
         dashboard_path,
         selected_since=0.0,
         selected_until=200.0,
         month_start=0.0,
         now=200.0,
     )
-
     assert writer_path == dashboard_path
-    assert snapshot.available is True
-    assert snapshot.cumulative.records == 1
+    assert snap.available is True and snap.cumulative.records == 1
 
 
-def test_real_store_degrades_cleanly_when_local_records_are_missing(
-    tmp_path: Path,
-) -> None:
-    log_dir = tmp_path / "logs"
-    log_dir.mkdir()
+def test_dashboard_aliases_preserve_openapi_operation_ids(tmp_path: Path) -> None:
     app = FastAPI()
-    with patch("blacki.dashboard.routes.get_log_dir", return_value=log_dir):
-        app.include_router(create_dashboard_router(_env(tmp_path)))
-
-    response = TestClient(app).get("/dashboard/api/overview")
-    assert response.status_code == 200
-    assert response.json()["degraded"] is True
-    assert "temporarily unavailable" in " ".join(response.json()["warnings"])
-    assert str(tmp_path) not in response.text
-    _assert_dashboard_headers(response)
-
-
-def test_store_initialization_failure_keeps_dashboard_shell_available(
-    tmp_path: Path,
-) -> None:
-    with patch(
-        "blacki.dashboard.routes.DashboardStore",
-        side_effect=OSError("private path"),
-    ):
-        client, _ = _client(tmp_path, use_default_store=True)
-
-    assert client.get("/dashboard").status_code == 200
-    unavailable = client.get("/dashboard/api/overview")
-    assert unavailable.status_code == 503
-    assert "private path" not in unavailable.text
-    _assert_dashboard_headers(unavailable)
-
-
-@pytest.mark.parametrize("path", ["/dashboard/", "/dashboard/static/"])
-def test_dashboard_trailing_and_empty_asset_paths_are_safe(
-    tmp_path: Path, path: str
-) -> None:
-    client, _ = _client(tmp_path)
-    response = client.get(path)
-    if path == "/dashboard/":
-        assert response.status_code == 200
-        assert "Blacki observability" in response.text
-    else:
-        assert response.status_code == 404
-    _assert_dashboard_headers(response)
+    app.include_router(create_dashboard_router(_env(tmp_path)))
+    paths = app.openapi()["paths"]
+    assert (
+        paths["/dashboard/"]["get"]["operationId"]
+        == "dashboard_page_with_slash_dashboard__get"
+    )
+    assert (
+        paths["/dashboard/static/{asset_name}"]["get"]["operationId"]
+        == "dashboard_static_asset_dashboard_static__asset_name__get"
+    )

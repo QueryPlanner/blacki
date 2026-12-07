@@ -82,17 +82,38 @@ class CardCreate:
 
 StoreWrite = PageSave | PageDelete | PageMove | CardCreate
 
-
-_LIST_CARDS_ALL_SQL = (
+_CARDS_BASE_SQL = (
     "SELECT card_id, title, pinned, created_at FROM miniapp_cards "
-    "WHERE owner = ? AND (pinned = 1 OR expires_at >= ?) "
-    "ORDER BY created_at DESC LIMIT 30"
+    "WHERE owner = ? AND (pinned = 1 OR expires_at >= ?)"
 )
+_LIST_CARDS_ALL_SQL = f"{_CARDS_BASE_SQL} ORDER BY created_at DESC LIMIT 30"
 _LIST_CARDS_PINNED_SQL = (
-    "SELECT card_id, title, pinned, created_at FROM miniapp_cards "
-    "WHERE owner = ? AND (pinned = 1 OR expires_at >= ?) "
-    "AND pinned = 1 ORDER BY created_at DESC LIMIT 30"
+    f"{_CARDS_BASE_SQL} AND pinned = 1 ORDER BY created_at DESC LIMIT 30"
 )
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS miniapp_pages (
+    owner TEXT NOT NULL, page_id TEXT NOT NULL, title TEXT NOT NULL,
+    position INTEGER NOT NULL DEFAULT 100, version INTEGER NOT NULL,
+    source TEXT NOT NULL, ir TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL, PRIMARY KEY (owner, page_id)
+);
+CREATE TABLE IF NOT EXISTS miniapp_page_versions (
+    owner TEXT NOT NULL, page_id TEXT NOT NULL, version INTEGER NOT NULL,
+    title TEXT NOT NULL, source TEXT NOT NULL, created_by TEXT NOT NULL,
+    note TEXT, created_at TEXT NOT NULL, PRIMARY KEY (owner, page_id, version)
+);
+CREATE TABLE IF NOT EXISTS miniapp_cards (
+    owner TEXT NOT NULL, card_id TEXT NOT NULL, title TEXT NOT NULL,
+    source TEXT NOT NULL, ir TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+    PRIMARY KEY (owner, card_id)
+);
+CREATE TABLE IF NOT EXISTS miniapp_prefs (
+    owner TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+    updated_at TEXT NOT NULL, PRIMARY KEY (owner, key)
+);
+"""
 
 
 def _now() -> str:
@@ -112,51 +133,7 @@ class MiniAppStore(SqlStorage):
     """Owner-scoped page, card and preference storage."""
 
     async def _create_tables(self) -> None:
-        await self._conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS miniapp_pages (
-                owner TEXT NOT NULL,
-                page_id TEXT NOT NULL,
-                title TEXT NOT NULL,
-                position INTEGER NOT NULL DEFAULT 100,
-                version INTEGER NOT NULL,
-                source TEXT NOT NULL,
-                ir TEXT NOT NULL,
-                deleted INTEGER NOT NULL DEFAULT 0,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (owner, page_id)
-            );
-            CREATE TABLE IF NOT EXISTS miniapp_page_versions (
-                owner TEXT NOT NULL,
-                page_id TEXT NOT NULL,
-                version INTEGER NOT NULL,
-                title TEXT NOT NULL,
-                source TEXT NOT NULL,
-                created_by TEXT NOT NULL,
-                note TEXT,
-                created_at TEXT NOT NULL,
-                PRIMARY KEY (owner, page_id, version)
-            );
-            CREATE TABLE IF NOT EXISTS miniapp_cards (
-                owner TEXT NOT NULL,
-                card_id TEXT NOT NULL,
-                title TEXT NOT NULL,
-                source TEXT NOT NULL,
-                ir TEXT NOT NULL,
-                pinned INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                PRIMARY KEY (owner, card_id)
-            );
-            CREATE TABLE IF NOT EXISTS miniapp_prefs (
-                owner TEXT NOT NULL,
-                key TEXT NOT NULL,
-                value TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (owner, key)
-            );
-            """
-        )
+        await self._conn.executescript(_SCHEMA_SQL)
         await self._conn.commit()
 
     # ---------------------------------------------------------- pages
@@ -172,15 +149,14 @@ class MiniAppStore(SqlStorage):
             "WHERE owner = ? AND deleted = 0 ORDER BY position, page_id",
             (owner,),
         )
-        seen = {r["page_id"] for r in rows}
-        if AGENT_HOME_PAGE not in seen:
+        if AGENT_HOME_PAGE not in {r["page_id"] for r in rows}:
             pages.append(
                 {
                     "id": AGENT_HOME_PAGE,
                     "title": "For you",
                     "kind": "agent",
                     "version": 0,
-                }
+                }  # noqa: E501
             )
         pages += [
             {
@@ -188,7 +164,7 @@ class MiniAppStore(SqlStorage):
                 "title": r["title"],
                 "kind": "agent",
                 "version": r["version"],
-            }
+            }  # noqa: E501
             for r in rows
         ]
         home = next(p for p in pages if p["id"] == AGENT_HOME_PAGE)
@@ -228,16 +204,7 @@ class MiniAppStore(SqlStorage):
     ) -> int:
         """Save a new version; raises StaleVersionError on a version mismatch."""
         version: int = await self._single(
-            PageSave(
-                owner,
-                page_id,
-                title,
-                source,
-                ir,
-                base_version,
-                created_by,
-                note,
-            )
+            PageSave(owner, page_id, title, source, ir, base_version, created_by, note)
         )
         return version
 
@@ -256,12 +223,7 @@ class MiniAppStore(SqlStorage):
         return True
 
     async def apply_writes(self, writes: Sequence[StoreWrite]) -> list[Any]:
-        """Run writes in one transaction: every write commits, or none does.
-
-        Returns one result per write: the new version for a page save, the card
-        id for a card, and None for a delete or move. A failing write raises
-        WriteBatchError with its index, and nothing from this call is saved.
-        """
+        """Run writes in one transaction: every write commits, or none does."""
         await self.initialize()
         results: list[Any] = []
         async with self._lock:
@@ -291,10 +253,27 @@ class MiniAppStore(SqlStorage):
         if isinstance(write, PageSave):
             return await self._save_page_in_tx(write)
         if isinstance(write, PageDelete):
-            return await self._delete_page_in_tx(write)
+            return await self._update_page_in_tx(
+                "UPDATE miniapp_pages SET deleted = 1, updated_at = ? "
+                "WHERE owner = ? AND page_id = ? AND deleted = 0",
+                (_now(), write.owner, write.page_id),
+                write.page_id,
+            )
         if isinstance(write, PageMove):
-            return await self._move_page_in_tx(write)
+            return await self._update_page_in_tx(
+                "UPDATE miniapp_pages SET position = ? "
+                "WHERE owner = ? AND page_id = ? AND deleted = 0",
+                (write.position, write.owner, write.page_id),
+                write.page_id,
+            )
         return await self._create_card_in_tx(write)
+
+    async def _update_page_in_tx(
+        self, sql: str, params: tuple[Any, ...], page_id: str
+    ) -> None:
+        cursor = await self._conn.execute(sql, params)
+        if cursor.rowcount == 0:
+            raise LookupError(f"page {page_id} not found")
 
     async def _save_page_in_tx(self, write: PageSave) -> int:
         async with self._conn.execute(
@@ -315,19 +294,15 @@ class MiniAppStore(SqlStorage):
                 count_row = await cur.fetchone()
             if count_row and count_row[0] >= MAX_AGENT_PAGES:
                 raise ValueError(f"you can have at most {MAX_AGENT_PAGES} Blacki pages")
-        version = (int(row[0]) if row else 0) + 1
-        now = _now()
+        version, now = (int(row[0]) if row else 0) + 1, _now()
         await self._conn.execute(
-            """
-            INSERT INTO miniapp_pages
-                (owner, page_id, title, version, source, ir, deleted,
-                 updated_at, position)
-            VALUES (?, ?, ?, ?, ?, ?, 0, ?, 100)
-            ON CONFLICT(owner, page_id) DO UPDATE SET
-                title = excluded.title, version = excluded.version,
-                source = excluded.source, ir = excluded.ir, deleted = 0,
-                updated_at = excluded.updated_at
-            """,
+            "INSERT INTO miniapp_pages "
+            "(owner, page_id, title, version, source, ir, deleted, updated_at, position) "  # noqa: E501
+            "VALUES (?, ?, ?, ?, ?, ?, 0, ?, 100) "
+            "ON CONFLICT(owner, page_id) DO UPDATE SET "
+            "title = excluded.title, version = excluded.version, "
+            "source = excluded.source, ir = excluded.ir, deleted = 0, "
+            "updated_at = excluded.updated_at",
             (
                 write.owner,
                 write.page_id,
@@ -336,15 +311,12 @@ class MiniAppStore(SqlStorage):
                 write.source,
                 json.dumps(write.ir),
                 now,
-            ),
+            ),  # noqa: E501
         )
         await self._conn.execute(
-            """
-            INSERT INTO miniapp_page_versions
-                (owner, page_id, version, title, source, created_by, note,
-                 created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+            "INSERT INTO miniapp_page_versions "
+            "(owner, page_id, version, title, source, created_by, note, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 write.owner,
                 write.page_id,
@@ -354,33 +326,14 @@ class MiniAppStore(SqlStorage):
                 write.created_by,
                 write.note,
                 now,
-            ),
+            ),  # noqa: E501
         )
         await self._conn.execute(
-            """
-            DELETE FROM miniapp_page_versions
-            WHERE owner = ? AND page_id = ? AND version <= ?
-            """,
+            "DELETE FROM miniapp_page_versions "
+            "WHERE owner = ? AND page_id = ? AND version <= ?",
             (write.owner, write.page_id, version - MAX_VERSIONS),
         )
         return version
-
-    async def _delete_page_in_tx(self, write: PageDelete) -> None:
-        cursor = await self._conn.execute(
-            "UPDATE miniapp_pages SET deleted = 1, updated_at = ? "
-            "WHERE owner = ? AND page_id = ? AND deleted = 0",
-            (_now(), write.owner, write.page_id),
-        )
-        if cursor.rowcount == 0:
-            raise LookupError(f"page {write.page_id} not found")
-
-    async def _move_page_in_tx(self, write: PageMove) -> None:
-        cursor = await self._conn.execute(
-            "UPDATE miniapp_pages SET position = ? WHERE owner = ? AND page_id = ? AND deleted = 0",  # noqa: E501
-            (write.position, write.owner, write.page_id),
-        )
-        if cursor.rowcount == 0:
-            raise LookupError(f"page {write.page_id} not found")
 
     async def history(self, owner: str, page_id: str) -> list[dict[str, Any]]:
         await self.initialize()
@@ -409,35 +362,35 @@ class MiniAppStore(SqlStorage):
         return card_id
 
     async def _create_card_in_tx(self, write: CardCreate) -> str:
-        card_id = secrets.token_urlsafe(9)
-        now = datetime.now(UTC)
+        card_id, now = secrets.token_urlsafe(9), datetime.now(UTC)
+        now_s = now.isoformat(timespec="seconds")
+        exp_s = (now + timedelta(days=CARD_TTL_DAYS)).isoformat(timespec="seconds")
         await self._conn.execute(
             "DELETE FROM miniapp_cards WHERE owner = ? AND pinned = 0 AND expires_at < ?",  # noqa: E501
-            (write.owner, now.isoformat(timespec="seconds")),
+            (write.owner, now_s),
         )
         await self._conn.execute(
-            """
-            INSERT INTO miniapp_cards
-                (owner, card_id, title, source, ir, created_at, expires_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
+            "INSERT INTO miniapp_cards "
+            "(owner, card_id, title, source, ir, created_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 write.owner,
                 card_id,
                 write.title,
                 write.source,
                 json.dumps(write.ir),
-                now.isoformat(timespec="seconds"),
-                (now + timedelta(days=CARD_TTL_DAYS)).isoformat(timespec="seconds"),
-            ),
+                now_s,
+                exp_s,
+            ),  # noqa: E501
         )
         return card_id
 
     async def get_card(self, owner: str, card_id: str) -> dict[str, Any] | None:
         await self.initialize()
         row = await self._fetch_one(
-            "SELECT card_id, title, source, ir, pinned, created_at, expires_at FROM miniapp_cards "  # noqa: E501
-            "WHERE owner = ? AND card_id = ? AND (pinned = 1 OR expires_at >= ?)",
+            "SELECT card_id, title, source, ir, pinned, created_at, expires_at "
+            "FROM miniapp_cards WHERE owner = ? AND card_id = ? "
+            "AND (pinned = 1 OR expires_at >= ?)",
             (owner, card_id, _now()),
         )
         if row is None:
@@ -470,25 +423,24 @@ class MiniAppStore(SqlStorage):
             for r in rows
         ]
 
-    async def set_card_pinned(self, owner: str, card_id: str, pinned: bool) -> bool:
+    async def _exec_changed(self, sql: str, params: tuple[Any, ...]) -> bool:
         await self.initialize()
         async with self._lock:
-            cursor = await self._conn.execute(
-                "UPDATE miniapp_cards SET pinned = ? WHERE owner = ? AND card_id = ?",
-                (1 if pinned else 0, owner, card_id),
-            )
+            cursor = await self._conn.execute(sql, params)
             await self._conn.commit()
             return cursor.rowcount > 0
 
+    async def set_card_pinned(self, owner: str, card_id: str, pinned: bool) -> bool:
+        return await self._exec_changed(
+            "UPDATE miniapp_cards SET pinned = ? WHERE owner = ? AND card_id = ?",
+            (1 if pinned else 0, owner, card_id),
+        )
+
     async def delete_card(self, owner: str, card_id: str) -> bool:
-        await self.initialize()
-        async with self._lock:
-            cursor = await self._conn.execute(
-                "DELETE FROM miniapp_cards WHERE owner = ? AND card_id = ?",
-                (owner, card_id),
-            )
-            await self._conn.commit()
-            return cursor.rowcount > 0
+        return await self._exec_changed(
+            "DELETE FROM miniapp_cards WHERE owner = ? AND card_id = ?",
+            (owner, card_id),
+        )
 
     # ---------------------------------------------------------- preferences
 
@@ -500,15 +452,9 @@ class MiniAppStore(SqlStorage):
         return json.loads(row["value"]) if row else None
 
     async def set_pref(self, owner: str, key: str, value: Any) -> None:
-        await self.initialize()
-        async with self._lock:
-            await self._conn.execute(
-                """
-                INSERT INTO miniapp_prefs (owner, key, value, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(owner, key) DO UPDATE SET value = excluded.value,
-                    updated_at = excluded.updated_at
-                """,
-                (owner, key, json.dumps(value), _now()),
-            )
-            await self._conn.commit()
+        await self._exec_changed(
+            "INSERT INTO miniapp_prefs (owner, key, value, updated_at) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT(owner, key) DO UPDATE SET "
+            "value = excluded.value, updated_at = excluded.updated_at",
+            (owner, key, json.dumps(value), _now()),
+        )

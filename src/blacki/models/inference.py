@@ -182,50 +182,35 @@ def parse_inference_profile(value: Any) -> InferenceProfile | None:
         return None
 
 
+async def _load_legacy_model(
+    storage: SqlitePreferencesStorage, chat_id: str
+) -> str | None:
+    legacy_model = await storage.get(chat_id, LEGACY_MODEL_PREFERENCE_KEY)
+    if legacy_model not in (None, "", "default"):
+        return str(legacy_model)
+    return None
+
+
 async def load_inference_profile(
     storage: SqlitePreferencesStorage,
     chat_id: str,
 ) -> InferenceProfile:
-    """Load a chat profile with canonical and legacy preference fallback.
-
-    An explicit canonical ``null`` or ``model: null`` takes precedence over
-    the legacy model-only key so an old override is not resurrected. Partial
-    or malformed canonical values recover a legacy model when one exists. A
-    profile without explicit reasoning still inherits the process fallback.
-    """
-
+    """Load a chat profile with canonical and legacy preference fallback."""
     missing = object()
     stored_profile = await storage.get(
-        chat_id,
-        INFERENCE_PROFILE_PREFERENCE_KEY,
-        missing,
+        chat_id, INFERENCE_PROFILE_PREFERENCE_KEY, missing
     )
     if stored_profile is not missing:
-        profile = parse_inference_profile(stored_profile)
-        resolved_profile = profile or InferenceProfile()
-        should_backfill_legacy = stored_profile is not None and (
+        resolved = parse_inference_profile(stored_profile) or InferenceProfile()
+        should_backfill = stored_profile is not None and (
             not isinstance(stored_profile, Mapping) or "model" not in stored_profile
         )
-        if should_backfill_legacy:
-            legacy_model = await storage.get(
-                chat_id,
-                LEGACY_MODEL_PREFERENCE_KEY,
-                missing,
-            )
-            if legacy_model is not missing and legacy_model not in (
-                None,
-                "",
-                "default",
-            ):
-                resolved_profile = resolved_profile.model_copy(
-                    update={"model": str(legacy_model)}
-                )
-        return _merge_environment_reasoning(resolved_profile)
+        if should_backfill and (legacy := await _load_legacy_model(storage, chat_id)):
+            resolved = resolved.model_copy(update={"model": legacy})
+        return _merge_environment_reasoning(resolved)
 
-    legacy_model = await storage.get(chat_id, LEGACY_MODEL_PREFERENCE_KEY, missing)
-    if legacy_model is not missing and legacy_model not in (None, "", "default"):
-        return _merge_environment_reasoning(InferenceProfile(model=str(legacy_model)))
-
+    if legacy := await _load_legacy_model(storage, chat_id):
+        return _merge_environment_reasoning(InferenceProfile(model=legacy))
     return inference_profile_from_environment()
 
 

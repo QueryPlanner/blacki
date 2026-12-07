@@ -387,20 +387,17 @@ class AdkRuntime:
         state: dict[str, Any] | None = None,
     ) -> Session:
         """Create the next versioned session for a locator."""
-        existing_session = await self._get_latest_session(locator=locator)
-        next_version = 1
-
-        if existing_session is not None:
-            current_version = _extract_session_version(
-                session_id=existing_session.id,
-                session_id_prefix=locator.session_id_prefix,
+        existing = await self._get_latest_session(locator=locator)
+        next_version = (
+            _extract_session_version(
+                session_id=existing.id, session_id_prefix=locator.session_id_prefix
             )
-            next_version = current_version + 1
-
+            + 1
+            if existing is not None
+            else 1
+        )
         return await self._create_versioned_session(
-            locator=locator,
-            version=next_version,
-            state=state,
+            locator=locator, version=next_version, state=state
         )
 
     async def has_existing_session(self, *, locator: SessionLocator) -> bool:
@@ -651,16 +648,11 @@ class AdkRuntime:
         version: int,
         state: dict[str, Any] | None = None,
     ) -> Session:
-        session_state = _build_session_state(user_id=locator.user_id, state=state)
-        session_id = _build_versioned_session_id(
-            session_id_prefix=locator.session_id_prefix,
-            version=version,
-        )
         return await self.session_service.create_session(
             app_name=self.app_name,
             user_id=locator.user_id,
-            session_id=session_id,
-            state=session_state,
+            session_id=f"{locator.session_id_prefix}{SESSION_VERSION_SEPARATOR}{version}",
+            state={"user_id": locator.user_id, **(state or {})},
         )
 
     def _build_event_error(
@@ -702,24 +694,10 @@ def create_adk_runtime(
     return AdkRuntime(session_service=session_service, agent_app=agent_app)
 
 
-def _build_session_state(
-    *,
-    user_id: str,
-    state: dict[str, Any] | None,
-) -> dict[str, Any]:
-    session_state = dict(state or {})
-    session_state.setdefault("user_id", user_id)
-    return session_state
-
-
-def _build_versioned_session_id(*, session_id_prefix: str, version: int) -> str:
-    return f"{session_id_prefix}{SESSION_VERSION_SEPARATOR}{version}"
-
-
 def _extract_session_version(*, session_id: str, session_id_prefix: str) -> int:
-    version_prefix = f"{session_id_prefix}{SESSION_VERSION_SEPARATOR}"
-    version_text = session_id.removeprefix(version_prefix)
+    version_text = session_id.removeprefix(
+        f"{session_id_prefix}{SESSION_VERSION_SEPARATOR}"
+    )
     if not version_text.isdigit():
-        msg = f"Unexpected session id format: {session_id}"
-        raise ValueError(msg)
+        raise ValueError(f"Unexpected session id format: {session_id}")
     return int(version_text)

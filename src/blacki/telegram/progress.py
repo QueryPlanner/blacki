@@ -11,18 +11,6 @@ _MAX_ARG_LENGTH = 60
 
 
 def _format_salient_arg(value: Any) -> str:
-    """Format and escape a salient argument for MarkdownV2 insertion.
-
-    Truncates values longer than 60 characters with '…' (U+2026). Escapes all
-    MarkdownV2 control characters using ``escape_markdown_plain``.
-    Returns an empty string if the value is empty or whitespace-only.
-
-    Args:
-        value: The argument value to format.
-
-    Returns:
-        MarkdownV2-escaped and length-bounded string.
-    """
     if value is None:
         return ""
     text = str(value).strip()
@@ -34,12 +22,10 @@ def _format_salient_arg(value: Any) -> str:
 
 
 def _humanize_symbol(symbol: str) -> str:
-    """Convert an internal symbol into human words (e.g. 'mcp.tool-name')."""
     cleaned = (
         symbol.replace("_", " ").replace("-", " ").replace(".", " ").strip().lower()
     )
-    normalized = " ".join(cleaned.split())
-    return escape_markdown_plain(normalized)
+    return escape_markdown_plain(" ".join(cleaned.split()))
 
 
 # Tool name -> (salient argument, phrase with that argument, phrase without it).
@@ -74,7 +60,6 @@ _ARGUMENT_PHRASES: dict[str, tuple[str, str, str]] = {
         "Advancing training cycle for *{}*…",
         "Advancing training cycle…",
     ),
-    # Legacy workout tools
     "log_workout": ("split_day", "Logging workout for *{}*…", "Logging workout…"),
     "get_last_workout": (
         "split_day",
@@ -169,20 +154,17 @@ _PLAIN_PHRASES: dict[str, str] = {
     "send_text_to_speech": "Generating speech…",
 }
 
+_GMAIL_PLAIN_PHRASES: dict[str, str] = {
+    "get_thread": "Reading email…",
+    "get_message": "Reading email…",
+    "create_draft": "Drafting email…",
+    "list_drafts": "Checking drafts…",
+    "get_draft": "Checking drafts…",
+}
+
 
 def describe_tool(tool_name: str, args: dict[str, Any]) -> str:
-    """Generate a human-readable present-participle progress phrase for a tool call.
-
-    Produces strictly valid Telegram MarkdownV2 formatted strings with bold emphasis
-    markers where salient arguments are present.
-
-    Args:
-        tool_name: Name of the tool being executed.
-        args: Keyword arguments passed to the tool.
-
-    Returns:
-        A MarkdownV2-ready status description ending in '…'.
-    """
+    """Generate a MarkdownV2-ready present-participle progress phrase."""
     tool_name = meal_action_name(tool_name, args)
 
     if tool_name in _ARGUMENT_PHRASES:
@@ -191,26 +173,22 @@ def describe_tool(tool_name: str, args: dict[str, Any]) -> str:
         return with_arg.format(value) if value else without_arg
     if tool_name in _PLAIN_PHRASES:
         return _PLAIN_PHRASES[tool_name]
-
     if tool_name == "get_training_history":
-        if history := _format_salient_arg(
+        history = _format_salient_arg(
             args.get("exercise_name") or args.get("program_name")
-        ):
-            return f"Checking training history for *{history}*…"
-        return "Checking training history…"
-
+        )
+        return (
+            f"Checking training history for *{history}*…"
+            if history
+            else "Checking training history…"
+        )
     if tool_name.startswith("gmail_"):
         action = tool_name.removeprefix("gmail_")
         if action == "search_messages":
-            if query := _format_salient_arg(args.get("query")):
-                return f"Searching Gmail for *{query}*…"
-            return "Searching Gmail…"
-        if action in ("get_thread", "get_message"):
-            return "Reading email…"
-        if action == "create_draft":
-            return "Drafting email…"
-        if action in ("list_drafts", "get_draft"):
-            return "Checking drafts…"
+            query = _format_salient_arg(args.get("query"))
+            return f"Searching Gmail for *{query}*…" if query else "Searching Gmail…"
+        if action in _GMAIL_PLAIN_PHRASES:
+            return _GMAIL_PLAIN_PHRASES[action]
         if "label" in action:
             return "Updating Gmail labels…"
         return f"Working with Gmail ({_humanize_symbol(action)})…"

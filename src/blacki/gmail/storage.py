@@ -9,8 +9,32 @@ from typing import Any
 
 from blacki.storage.base import SqlStorage
 
-from .config import GMAIL_SCOPE, canonical_gmail_user_id
+from .config import GMAIL_SCOPE, canonical_gmail_user_id, is_sha256
 from .errors import GmailAlreadyConnectedError, GmailCredentialError
+
+_SCHEMA_SQL = (
+    """
+    CREATE TABLE IF NOT EXISTS gmail_connections (
+        telegram_user_id TEXT PRIMARY KEY,
+        encrypted_refresh_token TEXT,
+        scopes_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        connected_at REAL NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS gmail_oauth_states (
+        state_hash TEXT PRIMARY KEY,
+        telegram_user_id TEXT NOT NULL,
+        expires_at REAL NOT NULL,
+        created_at REAL NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_gmail_oauth_states_expires_at
+    ON gmail_oauth_states (expires_at)
+    """,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,33 +52,8 @@ class SqliteGmailStorage(SqlStorage):
     """Store hashed OAuth state and encrypted refresh tokens in shared SQLite."""
 
     async def _create_tables(self) -> None:
-        await self._conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS gmail_connections (
-                telegram_user_id TEXT PRIMARY KEY,
-                encrypted_refresh_token TEXT,
-                scopes_json TEXT NOT NULL,
-                status TEXT NOT NULL,
-                connected_at REAL NOT NULL
-            )
-            """
-        )
-        await self._conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS gmail_oauth_states (
-                state_hash TEXT PRIMARY KEY,
-                telegram_user_id TEXT NOT NULL,
-                expires_at REAL NOT NULL,
-                created_at REAL NOT NULL
-            )
-            """
-        )
-        await self._conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_gmail_oauth_states_expires_at
-            ON gmail_oauth_states (expires_at)
-            """
-        )
+        for statement in _SCHEMA_SQL:
+            await self._conn.execute(statement)
 
     async def store_oauth_state(
         self,
@@ -66,24 +65,20 @@ class SqliteGmailStorage(SqlStorage):
     ) -> None:
         """Store only a hash of a short-lived, single-use OAuth state."""
         user_id = _require_user_id(telegram_user_id)
-        if len(state_hash) != 64 or any(
-            char not in "0123456789abcdef" for char in state_hash
-        ):
+        if not is_sha256(state_hash):
             raise GmailCredentialError("Gmail OAuth state hash is invalid")
         reference_time = time.time() if now is None else now
         if expires_at <= reference_time:
             raise GmailCredentialError("Gmail OAuth state expiry is invalid")
-        async with self._lock:
+        async with self._transaction():
             await self._conn.execute(
                 "DELETE FROM gmail_oauth_states WHERE expires_at <= ?",
                 (reference_time,),
             )
             await self._conn.execute(
-                """
-                INSERT INTO gmail_oauth_states
-                    (state_hash, telegram_user_id, expires_at, created_at)
-                VALUES (?, ?, ?, ?)
-                """,
+                "INSERT INTO gmail_oauth_states "
+                "(state_hash, telegram_user_id, expires_at, created_at) "
+                "VALUES (?, ?, ?, ?)",
                 (state_hash, user_id, expires_at, reference_time),
             )
 
@@ -95,13 +90,10 @@ class SqliteGmailStorage(SqlStorage):
     ) -> str | None:
         """Consume one valid state atomically and return its bound user ID."""
         reference_time = time.time() if now is None else now
-        async with self._lock:
+        async with self._transaction():
             row = await self._fetch_one(
-                """
-                SELECT telegram_user_id, expires_at
-                FROM gmail_oauth_states
-                WHERE state_hash = ?
-                """,
+                "SELECT telegram_user_id, expires_at "
+                "FROM gmail_oauth_states WHERE state_hash = ?",
                 (state_hash,),
             )
             if row is None:
@@ -116,25 +108,18 @@ class SqliteGmailStorage(SqlStorage):
 
     async def get_connection(self, telegram_user_id: str) -> GmailConnection | None:
         """Return one connection without decrypting its refresh token."""
-        user_id = _require_user_id(telegram_user_id)
         row = await self._fetch_one(
-            """
-            SELECT telegram_user_id, encrypted_refresh_token, scopes_json,
-                   status, connected_at
-            FROM gmail_connections
-            WHERE telegram_user_id = ?
-            """,
-            (user_id,),
+            "SELECT telegram_user_id, encrypted_refresh_token, scopes_json, "
+            "status, connected_at FROM gmail_connections WHERE telegram_user_id = ?",
+            (_require_user_id(telegram_user_id),),
         )
         return _connection_from_row(row) if row is not None else None
 
     async def has_connection(self, telegram_user_id: str) -> bool:
         """Return whether a user has a usable connected Gmail account."""
-        connection = await self.get_connection(telegram_user_id)
+        conn = await self.get_connection(telegram_user_id)
         return bool(
-            connection
-            and connection.status == "connected"
-            and connection.encrypted_refresh_token
+            conn and conn.status == "connected" and conn.encrypted_refresh_token
         )
 
     async def save_connection(
@@ -152,13 +137,10 @@ class SqliteGmailStorage(SqlStorage):
         if GMAIL_SCOPE not in scopes:
             raise GmailCredentialError("Gmail connection is missing the required scope")
         timestamp = time.time() if connected_at is None else connected_at
-        async with self._lock:
+        async with self._transaction():
             existing = await self._fetch_one(
-                """
-                SELECT encrypted_refresh_token, status
-                FROM gmail_connections
-                WHERE telegram_user_id = ?
-                """,
+                "SELECT encrypted_refresh_token, status "
+                "FROM gmail_connections WHERE telegram_user_id = ?",
                 (user_id,),
             )
             if existing is not None and (
@@ -169,17 +151,13 @@ class SqliteGmailStorage(SqlStorage):
                     "another account."
                 )
             await self._conn.execute(
-                """
-                INSERT INTO gmail_connections (
-                    telegram_user_id, encrypted_refresh_token, scopes_json,
-                    status, connected_at
-                ) VALUES (?, ?, ?, 'connected', ?)
-                ON CONFLICT (telegram_user_id) DO UPDATE SET
-                    encrypted_refresh_token = excluded.encrypted_refresh_token,
-                    scopes_json = excluded.scopes_json,
-                    status = 'connected',
-                    connected_at = excluded.connected_at
-                """,
+                "INSERT INTO gmail_connections "
+                "(telegram_user_id, encrypted_refresh_token, scopes_json, "
+                "status, connected_at) VALUES (?, ?, ?, 'connected', ?) "
+                "ON CONFLICT (telegram_user_id) DO UPDATE SET "
+                "encrypted_refresh_token = excluded.encrypted_refresh_token, "
+                "scopes_json = excluded.scopes_json, status = 'connected', "
+                "connected_at = excluded.connected_at",
                 (
                     user_id,
                     encrypted_refresh_token,
@@ -199,49 +177,28 @@ class SqliteGmailStorage(SqlStorage):
         user_id = _require_user_id(telegram_user_id)
         if not encrypted_refresh_token:
             raise GmailCredentialError("Gmail refresh token is empty")
-        async with self._lock:
-            params: tuple[str, ...]
-            if expected_encrypted_refresh_token is None:
-                query = """
-                    UPDATE gmail_connections
-                    SET encrypted_refresh_token = ?, status = 'connected'
-                    WHERE telegram_user_id = ? AND status = 'connected'
-                """
-                params = (encrypted_refresh_token, user_id)
-            else:
-                query = """
-                    UPDATE gmail_connections
-                    SET encrypted_refresh_token = ?, status = 'connected'
-                    WHERE telegram_user_id = ?
-                      AND status = 'connected'
-                      AND encrypted_refresh_token = ?
-                """
-                params = (
-                    encrypted_refresh_token,
-                    user_id,
-                    expected_encrypted_refresh_token,
-                )
-            async with self._conn.execute(query, params) as cursor:
-                return cursor.rowcount == 1
+        query = (
+            "UPDATE gmail_connections SET encrypted_refresh_token = ?, "
+            "status = 'connected' WHERE telegram_user_id = ? AND status = 'connected'"
+        )
+        params: tuple[str, ...] = (encrypted_refresh_token, user_id)
+        if expected_encrypted_refresh_token is not None:
+            query += " AND encrypted_refresh_token = ?"
+            params += (expected_encrypted_refresh_token,)
+        return await self._execute_write(query, params) == 1
 
     async def mark_reauthorization_required(self, telegram_user_id: str) -> None:
         """Disable a connection after invalid_grant or a missing scope."""
-        user_id = _require_user_id(telegram_user_id)
-        async with self._lock:
-            await self._conn.execute(
-                """
-                UPDATE gmail_connections
-                SET encrypted_refresh_token = NULL,
-                    status = 'reauthorization_required'
-                WHERE telegram_user_id = ?
-                """,
-                (user_id,),
-            )
+        await self._execute_write(
+            "UPDATE gmail_connections SET encrypted_refresh_token = NULL, "
+            "status = 'reauthorization_required' WHERE telegram_user_id = ?",
+            (_require_user_id(telegram_user_id),),
+        )
 
     async def remove_connection(self, telegram_user_id: str) -> GmailConnection | None:
         """Remove exactly one user's connection and return its prior metadata."""
         user_id = _require_user_id(telegram_user_id)
-        async with self._lock:
+        async with self._transaction():
             connection = await self.get_connection(user_id)
             await self._conn.execute(
                 "DELETE FROM gmail_connections WHERE telegram_user_id = ?",
@@ -259,23 +216,20 @@ def _require_user_id(user_id: str) -> str:
 
 def _connection_from_row(row: dict[str, Any]) -> GmailConnection:
     raw_scopes = row.get("scopes_json")
-    if not isinstance(raw_scopes, str):
-        raise GmailCredentialError("Stored Gmail connection metadata is corrupt")
+    token = row.get("encrypted_refresh_token")
+    status = row.get("status")
     try:
-        scopes_value = json.loads(raw_scopes)
+        scopes_value = json.loads(raw_scopes) if isinstance(raw_scopes, str) else None
     except (TypeError, json.JSONDecodeError) as exc:
         raise GmailCredentialError(
             "Stored Gmail connection metadata is corrupt"
         ) from exc
-    if not isinstance(scopes_value, list) or not all(
-        isinstance(scope, str) for scope in scopes_value
+    if (
+        not isinstance(scopes_value, list)
+        or not all(isinstance(scope, str) for scope in scopes_value)
+        or (token is not None and not isinstance(token, str))
+        or not isinstance(status, str)
     ):
-        raise GmailCredentialError("Stored Gmail connection metadata is corrupt")
-    token = row.get("encrypted_refresh_token")
-    if token is not None and not isinstance(token, str):
-        raise GmailCredentialError("Stored Gmail connection metadata is corrupt")
-    status = row.get("status")
-    if not isinstance(status, str):
         raise GmailCredentialError("Stored Gmail connection metadata is corrupt")
     return GmailConnection(
         telegram_user_id=_require_user_id(str(row["telegram_user_id"])),

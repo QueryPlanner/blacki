@@ -3,7 +3,6 @@
 from pathlib import Path
 from typing import cast
 
-import pytest
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.models.llm_request import LlmRequest
 
@@ -17,7 +16,6 @@ from blacki.wiki.tools import (
 )
 
 
-@pytest.mark.asyncio
 async def test_memory_write_appears_in_next_turn(tmp_path: Path) -> None:
     store = WikiStore(tmp_path / "wiki.sqlite")
     plugin = WikiMemoryPlugin(name="owner_memory")
@@ -49,7 +47,6 @@ async def test_memory_write_appears_in_next_turn(tmp_path: Path) -> None:
         assert "<owner_memory>" not in await prompt()
 
 
-@pytest.mark.asyncio
 async def test_memory_prompt_legacy_limit_and_storage_error(tmp_path: Path) -> None:
     store = WikiStore(tmp_path / "wiki.sqlite")
     plugin = WikiMemoryPlugin(name="owner_memory")

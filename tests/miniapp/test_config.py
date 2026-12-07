@@ -4,139 +4,110 @@ import pytest
 
 from blacki.miniapp.config import MiniAppConfig, MiniAppConfigurationError
 
+_ENV_KEYS = (
+    "MINIAPP_PORT",
+    "MINIAPP_HOST",
+    "MINIAPP_PUBLIC_URL",
+    "MINIAPP_DEV_TELEGRAM_USER_ID",
+    "MINIAPP_ALLOW_DEV_SIGN_IN",
+    "MINIAPP_INIT_DATA_MAX_AGE_SECONDS",
+)
+
 
 @pytest.mark.parametrize("legacy_flag", [None, "false", "0"])
-def test_from_environment_is_always_on(
+def test_from_environment_always_on(
     monkeypatch: pytest.MonkeyPatch, legacy_flag: str | None
 ) -> None:
-    """MINIAPP_ENABLED is retired: the Mini App is configured whatever it says."""
     if legacy_flag is None:
         monkeypatch.delenv("MINIAPP_ENABLED", raising=False)
     else:
         monkeypatch.setenv("MINIAPP_ENABLED", legacy_flag)
     monkeypatch.delenv("MINIAPP_PORT", raising=False)
-
     assert MiniAppConfig.from_environment().port == 8090
 
 
-def test_from_environment_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("MINIAPP_PORT", raising=False)
-    monkeypatch.delenv("MINIAPP_HOST", raising=False)
-    monkeypatch.delenv("MINIAPP_PUBLIC_URL", raising=False)
-    monkeypatch.delenv("MINIAPP_DEV_TELEGRAM_USER_ID", raising=False)
-    monkeypatch.delenv("MINIAPP_INIT_DATA_MAX_AGE_SECONDS", raising=False)
-
-    cfg = MiniAppConfig.from_environment()
-    assert cfg.host == "127.0.0.1"
-    assert cfg.port == 8090
-    assert cfg.public_url is None
-    assert cfg.dev_telegram_user_id is None
-    assert cfg.init_data_max_age_seconds == 900
-    assert cfg.session_ttl_seconds == 7200
-    assert not cfg.dev_shortcut_enabled
-    assert cfg.launch_url is None
-
-
-def test_from_environment_custom_and_dev_shortcut(
+def test_from_environment_defaults_custom_and_public_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("MINIAPP_HOST", "::1")
-    monkeypatch.setenv("MINIAPP_PORT", "8888")
-    monkeypatch.setenv("MINIAPP_INIT_DATA_MAX_AGE_SECONDS", "300")
-    monkeypatch.setenv("MINIAPP_DEV_TELEGRAM_USER_ID", "123456")
-    monkeypatch.setenv("MINIAPP_ALLOW_DEV_SIGN_IN", "true")
-    monkeypatch.delenv("MINIAPP_PUBLIC_URL", raising=False)
-
+    for k in _ENV_KEYS:
+        monkeypatch.delenv(k, raising=False)
     cfg = MiniAppConfig.from_environment()
-    assert cfg.host == "::1"
-    assert cfg.port == 8888
-    assert cfg.init_data_max_age_seconds == 300
-    assert cfg.dev_telegram_user_id == 123456
-    assert cfg.dev_shortcut_enabled is True
-    assert cfg.launch_url is None
+    assert (cfg.host, cfg.port, cfg.public_url, cfg.dev_telegram_user_id) == (
+        "127.0.0.1",
+        8090,
+        None,
+        None,
+    )
+    assert (cfg.init_data_max_age_seconds, cfg.session_ttl_seconds) == (900, 7200)
+    assert not cfg.dev_shortcut_enabled and cfg.launch_url is None
 
-
-def test_dev_user_id_alone_does_not_enable_dev_sign_in(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A stray user id must not open a local sign-in without the explicit flag."""
+    # Stray user id without explicit opt-in flag stays disabled
     monkeypatch.setenv("MINIAPP_DEV_TELEGRAM_USER_ID", "123456")
-    monkeypatch.delenv("MINIAPP_ALLOW_DEV_SIGN_IN", raising=False)
-    monkeypatch.delenv("MINIAPP_PUBLIC_URL", raising=False)
+    cfg_no_opt = MiniAppConfig.from_environment()
+    assert (
+        cfg_no_opt.dev_telegram_user_id == 123456
+        and not cfg_no_opt.dev_shortcut_enabled
+    )  # noqa: E501
 
-    cfg = MiniAppConfig.from_environment()
-    assert cfg.dev_telegram_user_id == 123456
-    assert cfg.allow_dev_sign_in is False
-    assert cfg.dev_shortcut_enabled is False
+    # Custom settings + dev shortcut enabled
+    for k, v in (
+        ("MINIAPP_HOST", "::1"),
+        ("MINIAPP_PORT", "8888"),
+        ("MINIAPP_INIT_DATA_MAX_AGE_SECONDS", "300"),
+        ("MINIAPP_ALLOW_DEV_SIGN_IN", "true"),
+    ):
+        monkeypatch.setenv(k, v)
+    cfg2 = MiniAppConfig.from_environment()
+    assert (cfg2.host, cfg2.port, cfg2.init_data_max_age_seconds) == ("::1", 8888, 300)
+    assert cfg2.dev_shortcut_enabled is True and cfg2.launch_url is None
 
-
-@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "localhost"])
-def test_dev_sign_in_allowed_on_loopback_hosts(host: str) -> None:
-    cfg = MiniAppConfig(host=host, dev_telegram_user_id=123456, allow_dev_sign_in=True)
-    cfg.validate()
-    assert cfg.dev_shortcut_enabled is True
-
-
-@pytest.mark.parametrize("host", ["0.0.0.0", "10.0.0.5", "miniapp.internal"])  # noqa: S104
-def test_dev_sign_in_property_fails_closed_on_non_loopback(host: str) -> None:
-    """Even a hand-built config never enables dev sign-in on a reachable bind."""
-    cfg = MiniAppConfig(host=host, dev_telegram_user_id=123456, allow_dev_sign_in=True)
-    assert cfg.dev_shortcut_enabled is False
-
-
-def test_public_url_and_launch_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Public URL sets launch_url and disables dev shortcut
     monkeypatch.setenv("MINIAPP_PUBLIC_URL", "https://miniapp.example.com/")
-    monkeypatch.setenv("MINIAPP_DEV_TELEGRAM_USER_ID", "123456")
-
-    cfg = MiniAppConfig.from_environment()
-    assert cfg.public_url == "https://miniapp.example.com"
-    assert cfg.launch_url == "https://miniapp.example.com/miniapp/"
-    # dev shortcut disabled when public_url is configured
-    assert cfg.dev_shortcut_enabled is False
+    cfg3 = MiniAppConfig.from_environment()
+    assert cfg3.public_url == "https://miniapp.example.com"
+    assert cfg3.launch_url == "https://miniapp.example.com/miniapp/"
+    assert cfg3.dev_shortcut_enabled is False
 
 
 @pytest.mark.parametrize(
-    "env_vars,err_msg",
+    ("host", "expected"),
+    [
+        ("127.0.0.1", True),
+        ("::1", True),
+        ("localhost", True),
+        ("0.0.0.0", False),  # noqa: S104
+        ("10.0.0.5", False),
+        ("miniapp.internal", False),
+    ],
+)
+def test_dev_sign_in_loopback_gate(host: str, expected: bool) -> None:
+    cfg = MiniAppConfig(host=host, dev_telegram_user_id=123456, allow_dev_sign_in=True)
+    if expected:
+        cfg.validate()
+    assert cfg.dev_shortcut_enabled is expected
+
+
+@pytest.mark.parametrize(
+    ("env_vars", "err_msg"),
     [
         ({"MINIAPP_PORT": "invalid"}, "MINIAPP_PORT must be an integer"),
-        ({"MINIAPP_PORT": "80"}, "MINIAPP_PORT must be between 1024 and 65535"),
-        ({"MINIAPP_PORT": "70000"}, "MINIAPP_PORT must be between 1024 and 65535"),
-        (
-            {"MINIAPP_INIT_DATA_MAX_AGE_SECONDS": "50"},
-            "MINIAPP_INIT_DATA_MAX_AGE_SECONDS must be between 60 and 86400",
-        ),
-        (
-            {"MINIAPP_INIT_DATA_MAX_AGE_SECONDS": "90000"},
-            "MINIAPP_INIT_DATA_MAX_AGE_SECONDS must be between 60 and 86400",
-        ),
-        (
-            {"MINIAPP_PUBLIC_URL": "http://insecure.com"},
-            "MINIAPP_PUBLIC_URL must be an https URL",
-        ),
-        ({"MINIAPP_PUBLIC_URL": "https://"}, "MINIAPP_PUBLIC_URL must be an https URL"),
-        (
-            {"MINIAPP_PUBLIC_URL": "https://user:pass@example.com"},
-            "MINIAPP_PUBLIC_URL can't contain credentials, a query or a fragment",
-        ),
-        (
-            {"MINIAPP_PUBLIC_URL": "https://example.com?query=1"},
-            "MINIAPP_PUBLIC_URL can't contain credentials, a query or a fragment",
-        ),
-        (
-            {"MINIAPP_PUBLIC_URL": "https://example.com#frag"},
-            "MINIAPP_PUBLIC_URL can't contain credentials, a query or a fragment",
-        ),
-        (
-            {"MINIAPP_ALLOW_DEV_SIGN_IN": "true"},
-            "MINIAPP_ALLOW_DEV_SIGN_IN needs MINIAPP_DEV_TELEGRAM_USER_ID",
-        ),
+        ({"MINIAPP_PORT": "80"}, "between 1024 and 65535"),
+        ({"MINIAPP_PORT": "70000"}, "between 1024 and 65535"),
+        ({"MINIAPP_INIT_DATA_MAX_AGE_SECONDS": "50"}, "between 60 and 86400"),
+        ({"MINIAPP_INIT_DATA_MAX_AGE_SECONDS": "90000"}, "between 60 and 86400"),
+        ({"MINIAPP_PUBLIC_URL": "http://insecure.com"}, "must be an https URL"),
+        ({"MINIAPP_PUBLIC_URL": "https://"}, "must be an https URL"),
+        ({"MINIAPP_PUBLIC_URL": "https://u:p@example.com"}, "credentials, a query"),
+        ({"MINIAPP_PUBLIC_URL": "https://example.com?q=1"}, "credentials, a query"),
+        ({"MINIAPP_PUBLIC_URL": "https://example.com#f"}, "credentials, a query"),
+        ({"MINIAPP_ALLOW_DEV_SIGN_IN": "true"}, "needs MINIAPP_DEV_TELEGRAM_USER_ID"),
         (
             {
                 "MINIAPP_ALLOW_DEV_SIGN_IN": "true",
                 "MINIAPP_DEV_TELEGRAM_USER_ID": "123456",
                 "MINIAPP_HOST": "0.0.0.0",  # noqa: S104
             },
-            "MINIAPP_ALLOW_DEV_SIGN_IN needs MINIAPP_HOST to be a loopback address",
+            "needs MINIAPP_HOST to be a loopback address",
         ),
     ],
 )

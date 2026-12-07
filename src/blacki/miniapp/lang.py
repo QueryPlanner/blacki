@@ -11,14 +11,14 @@ validates against the component catalog.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 MAX_SOURCE_BYTES = 16 * 1024
 MAX_STATEMENTS = 200
 MAX_DEPTH = 8
-# Operators (unary -, binary ops, field access) per statement. Bounds the
-# recursion the parser and compiler use on left-deep chains like 1+1+1+...
+# Operators (unary -, binary ops, field access) per statement.
 MAX_EXPRESSION_OPERATORS = 250
 
 
@@ -181,10 +181,7 @@ def tokenize(source: str) -> list[Token]:
     if len(source.encode("utf-8")) > MAX_SOURCE_BYTES:
         raise LangError(f"code is larger than {MAX_SOURCE_BYTES // 1024} KB")
     tokens: list[Token] = []
-    depth = 0
-    line = 1
-    i = 0
-    n = len(source)
+    depth, line, i, n = 0, 1, 0, len(source)
     while i < n:
         ch = source[i]
         if ch == "\n":
@@ -192,15 +189,12 @@ def tokenize(source: str) -> list[Token]:
                 tokens.append(Token("newline", "\n", line))
             line += 1
             i += 1
-            continue
-        if ch in " \t\r":
+        elif ch in " \t\r":
             i += 1
-            continue
-        if ch == "#":
+        elif ch == "#":
             while i < n and source[i] != "\n":
                 i += 1
-            continue
-        if ch == '"':
+        elif ch == '"':
             i += 1
             out: list[str] = []
             while True:
@@ -214,14 +208,12 @@ def tokenize(source: str) -> list[Token]:
                     out.append(_ESCAPES[esc])
                     i += 2
                     continue
+                i += 1
                 if c == '"':
-                    i += 1
                     break
                 out.append(c)
-                i += 1
             tokens.append(Token("string", "".join(out), line))
-            continue
-        if ch.isdigit():
+        elif ch.isdigit():
             start = i
             while i < n and (source[i].isdigit() or source[i] in "._"):
                 i += 1
@@ -229,24 +221,26 @@ def tokenize(source: str) -> list[Token]:
             if text.count(".") > 1 or text.endswith("."):
                 raise LangError(f"bad number {source[start:i]}", line)
             tokens.append(Token("number", text, line))
-            continue
-        if ch.isalpha() or ch == "_":
+        elif ch.isalpha() or ch == "_":
             start = i
             while i < n and (source[i].isalnum() or source[i] == "_"):
                 i += 1
             tokens.append(Token("name", source[start:i], line))
-            continue
-        for op in _OPERATORS:
-            if source.startswith(op, i):
-                if op in "([{":
-                    depth += 1
-                elif op in ")]}":
-                    depth = max(0, depth - 1)
-                tokens.append(Token("op", op, line))
-                i += len(op)
-                break
         else:
-            raise LangError(f"unexpected character {ch!r}", line)
+            for op in _OPERATORS:
+                if source.startswith(op, i):
+                    depth = (
+                        depth + 1
+                        if op in "([{"
+                        else max(0, depth - 1)
+                        if op in ")]}"
+                        else depth
+                    )  # noqa: E501
+                    tokens.append(Token("op", op, line))
+                    i += len(op)
+                    break
+            else:
+                raise LangError(f"unexpected character {ch!r}", line)
     if depth:
         raise LangError("a bracket is never closed", line)
     tokens.append(Token("eof", "", line))
@@ -287,16 +281,14 @@ class _Parser:
 
     def program(self) -> Program:
         program = Program()
-        while True:
-            tok = self.peek()
-            if tok.kind == "eof":
-                return program
+        while (tok := self.peek()).kind != "eof":
             if tok.kind == "newline":
                 self.pos += 1
                 continue
             program.set(self.statement())
             if len(program.statements) > MAX_STATEMENTS:
                 raise LangError(f"more than {MAX_STATEMENTS} statements", tok.line)
+        return program
 
     def spend_operator(self, line: int) -> None:
         """Count an operator against the per-statement budget."""
@@ -334,6 +326,21 @@ class _Parser:
         finally:
             self.depth -= 1
 
+    def _bin_loop(self, parse_side: Callable[[], Expr], ops: set[str]) -> Expr:
+        left = parse_side()
+        while self.peek().kind == "op" and self.peek().value in ops:
+            tok = self.next()
+            self.spend_operator(tok.line)
+            left = BinaryOp(tok.line, tok.value, left, parse_side())
+        return left
+
+    def _delimited(self, close: str, parse_item: Callable[[], None]) -> None:
+        while not self.accept(close):
+            parse_item()
+            if not self.accept(","):
+                self.expect(close)
+                break
+
     def comparison(self) -> Expr:
         left = self.additive()
         tok = self.peek()
@@ -344,20 +351,10 @@ class _Parser:
         return left
 
     def additive(self) -> Expr:
-        left = self.term()
-        while self.peek().kind == "op" and self.peek().value in {"+", "-"}:
-            tok = self.next()
-            self.spend_operator(tok.line)
-            left = BinaryOp(tok.line, tok.value, left, self.term())
-        return left
+        return self._bin_loop(self.term, {"+", "-"})
 
     def term(self) -> Expr:
-        left = self.unary()
-        while self.peek().kind == "op" and self.peek().value in {"*", "/"}:
-            tok = self.next()
-            self.spend_operator(tok.line)
-            left = BinaryOp(tok.line, tok.value, left, self.unary())
-        return left
+        return self._bin_loop(self.unary, {"*", "/"})
 
     def unary(self) -> Expr:
         tok = self.peek()
@@ -380,8 +377,9 @@ class _Parser:
     def primary(self) -> Expr:
         tok = self.next()
         if tok.kind == "number":
-            value = float(tok.value) if "." in tok.value else int(tok.value)
-            return Literal(tok.line, value)
+            return Literal(
+                tok.line, float(tok.value) if "." in tok.value else int(tok.value)
+            )
         if tok.kind == "string":
             return Literal(tok.line, tok.value)
         if tok.kind == "name":
@@ -409,23 +407,19 @@ class _Parser:
                 return inner
             if tok.value == "[":
                 items: list[Expr] = []
-                while not self.accept("]"):
-                    items.append(self.expr())
-                    if not self.accept(","):
-                        self.expect("]")
-                        break
+                self._delimited("]", lambda: items.append(self.expr()))
                 return ListExpr(tok.line, tuple(items))
             if tok.value == "{":
                 pairs: list[tuple[str, Expr]] = []
-                while not self.accept("}"):
+
+                def _pair() -> None:
                     key = self.next()
                     if key.kind not in {"name", "string"}:
                         raise LangError("object keys must be names", key.line)
                     self.expect(":")
                     pairs.append((key.value, self.expr()))
-                    if not self.accept(","):
-                        self.expect("}")
-                        break
+
+                self._delimited("}", _pair)
                 return ObjectExpr(tok.line, tuple(pairs))
         shown = "end of line" if tok.kind in {"newline", "eof"} else repr(tok.value)
         raise LangError(f"unexpected {shown}", tok.line)
@@ -434,9 +428,9 @@ class _Parser:
         self.expect("(")
         args: list[Expr] = []
         kwargs: list[tuple[str, Expr]] = []
-        while not self.accept(")"):
-            tok = self.peek()
-            nxt = self.peek(1)
+
+        def _arg() -> None:
+            tok, nxt = self.peek(), self.peek(1)
             if tok.kind == "name" and nxt.kind == "op" and nxt.value == ":":
                 self.pos += 2
                 if any(k == tok.value for k, _ in kwargs):
@@ -446,18 +440,13 @@ class _Parser:
                 if kwargs:
                     raise LangError("put named settings after the others", tok.line)
                 args.append(self.expr())
-            if not self.accept(","):
-                self.expect(")")
-                break
+
+        self._delimited(")", _arg)
         return Call(name.line, name.value, tuple(args), tuple(kwargs), is_action)
 
 
 def parse(source: str) -> Program:
-    """Parse source text into a program. Raises LangError on bad syntax.
-
-    Recursion is bounded by the depth and operator budgets; a RecursionError
-    that still gets through is reported as a LangError, never as a crash.
-    """
+    """Parse source text into a program. Raises LangError on bad syntax."""
     try:
         return _Parser(tokenize(source)).program()
     except RecursionError as exc:
@@ -470,10 +459,8 @@ def parse(source: str) -> Program:
 def _format_value(value: Any) -> str:
     if value is None:
         return "null"
-    if value is True:
-        return "true"
-    if value is False:
-        return "false"
+    if isinstance(value, bool):
+        return "true" if value else "false"
     if isinstance(value, str):
         escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
         return f'"{escaped}"'
@@ -482,27 +469,28 @@ def _format_value(value: Any) -> str:
 
 def format_expr(expr: Expr) -> str:
     """Render an expression as canonical source."""
-    if isinstance(expr, Literal):
-        return _format_value(expr.value)
-    if isinstance(expr, ListExpr):
-        return "[" + ", ".join(format_expr(i) for i in expr.items) + "]"
-    if isinstance(expr, ObjectExpr):
-        return "{" + ", ".join(f"{k}: {format_expr(v)}" for k, v in expr.items) + "}"
-    if isinstance(expr, Ref):
-        return expr.name
-    if isinstance(expr, VarRef):
-        return f"${expr.name}"
-    if isinstance(expr, Call):
-        parts = [format_expr(a) for a in expr.args]
-        parts += [f"{k}: {format_expr(v)}" for k, v in expr.kwargs]
-        return f"{'@' if expr.is_action else ''}{expr.name}({', '.join(parts)})"
-    if isinstance(expr, FieldAccess):
-        return f"{format_expr(expr.base)}.{expr.name}"
-    if isinstance(expr, BinaryOp):
-        return f"{_wrap(expr.left)} {expr.op} {_wrap(expr.right)}"
-    if isinstance(expr, Negate):
-        return f"-{_wrap(expr.operand)}"
-    raise TypeError(f"unknown node {expr!r}")  # pragma: no cover
+    match expr:
+        case Literal(value=v):
+            return _format_value(v)
+        case ListExpr(items=items):
+            return "[" + ", ".join(format_expr(i) for i in items) + "]"
+        case ObjectExpr(items=items):
+            return "{" + ", ".join(f"{k}: {format_expr(v)}" for k, v in items) + "}"
+        case Ref(name=name):
+            return name
+        case VarRef(name=name):
+            return f"${name}"
+        case Call(name=name, args=args, kwargs=kwargs, is_action=is_action):
+            parts = [format_expr(a) for a in args] + [
+                f"{k}: {format_expr(v)}" for k, v in kwargs
+            ]
+            return f"{'@' if is_action else ''}{name}({', '.join(parts)})"
+        case FieldAccess(base=base, name=name):
+            return f"{format_expr(base)}.{name}"
+        case BinaryOp(op=op, left=left, right=right):
+            return f"{_wrap(left)} {op} {_wrap(right)}"
+        case _:
+            return f"-{_wrap(expr.operand)}"
 
 
 def _wrap(expr: Expr) -> str:

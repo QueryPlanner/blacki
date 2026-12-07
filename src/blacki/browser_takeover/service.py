@@ -15,7 +15,7 @@ from opensandbox.models.execd import RunCommandOpts
 
 from blacki.sandbox.manager import get_sandbox_manager
 
-from .config import BrowserTakeoverConfig
+from .config import BrowserTakeoverConfig, format_origin
 
 _START_COMMAND = (
     'agent-browser open "$BLACKI_BROWSER_TAKEOVER_URL" '
@@ -74,8 +74,7 @@ def _validated_login_url(login_url: str) -> str:
 
 def _origin(url: str) -> str:
     parsed = urlsplit(url)
-    host = parsed.hostname
-    if host is None:
+    if parsed.hostname is None:
         raise BrowserTakeoverError("Browser takeover requires a valid login host")
     try:
         port = parsed.port
@@ -83,14 +82,7 @@ def _origin(url: str) -> str:
         raise BrowserTakeoverError(
             "Browser takeover login URL has an invalid port"
         ) from exc
-    host = host.lower()
-    if ":" in host:
-        host = f"[{host}]"
-    default_port = (parsed.scheme == "https" and port == 443) or (
-        parsed.scheme == "http" and port == 80
-    )
-    port_suffix = "" if port is None or default_port else f":{port}"
-    return f"{parsed.scheme.lower()}://{host}{port_suffix}"
+    return format_origin(parsed.scheme, parsed.hostname, port)
 
 
 class BrowserTakeoverService:
@@ -113,8 +105,7 @@ class BrowserTakeoverService:
         owner_key = self._owner_key(state)
         expired_session: _TakeoverSession | None = None
         async with self._lock:
-            active_id = self._owners.get(owner_key)
-            active = self._sessions.get(active_id or "")
+            active = self._sessions.get(self._owners.get(owner_key) or "")
             if active is not None and not self._expired(active):
                 raise BrowserTakeoverError(
                     "A browser takeover is already active for this conversation"
@@ -132,12 +123,10 @@ class BrowserTakeoverService:
         try:
             if expired_session is not None:
                 await self._stop_stream(expired_session.sandbox)
-            manager = get_sandbox_manager()
-            result = await manager.get_or_create_sandbox(state)
+            result = await get_sandbox_manager().get_or_create_sandbox(state)
             sandbox = result.get("sandbox")
             if sandbox is None:
                 raise BrowserTakeoverError("The browser sandbox is unavailable")
-
             opts = RunCommandOpts(
                 timeout=timedelta(seconds=60),
                 envs={
@@ -149,10 +138,7 @@ class BrowserTakeoverService:
             if execution.error:
                 raise BrowserTakeoverError("Agent Browser takeover could not start")
             endpoint = await sandbox.get_endpoint(self.config.stream_port)
-        except BrowserTakeoverError:
-            await self._abort_start(owner_key, sandbox)
-            raise
-        except asyncio.CancelledError:
+        except (BrowserTakeoverError, asyncio.CancelledError):
             await self._abort_start(owner_key, sandbox)
             raise
         except Exception as exc:
@@ -161,8 +147,10 @@ class BrowserTakeoverService:
                 "Agent Browser takeover could not start"
             ) from exc
 
-        session_id = secrets.token_urlsafe(24)
-        takeover_token = secrets.token_urlsafe(32)
+        session_id, takeover_token = (
+            secrets.token_urlsafe(24),
+            secrets.token_urlsafe(32),
+        )
         session = _TakeoverSession(
             session_id=session_id,
             owner_key=owner_key,
@@ -184,47 +172,51 @@ class BrowserTakeoverService:
             expires_in_seconds=self.config.ttl_seconds,
         )
 
-    async def redeem(self, takeover_token: str) -> str | None:
-        """Consume a link token and return a cookie token exactly once."""
-        if not isinstance(takeover_token, str) or not takeover_token:
-            return None
-        if len(takeover_token) > 256:
-            return None
+    async def _lookup_active(
+        self,
+        token_map: dict[str, str],
+        token: str,
+        *,
+        consume: bool,
+        issue_digest: str | None = None,
+    ) -> _TakeoverSession | None:
         expired_session: _TakeoverSession | None = None
         async with self._lock:
-            session_id = self._takeover_tokens.pop(_digest(takeover_token), None)
+            key = _digest(token)
+            session_id = token_map.pop(key, None) if consume else token_map.get(key)
             session = self._sessions.get(session_id or "")
-            if session is None or self._expired(session):
-                if session is not None:
-                    self._remove_session_locked(session)
-                    expired_session = session
-            else:
-                browser_token = secrets.token_urlsafe(32)
-                digest = _digest(browser_token)
-                session.browser_token_digest = digest
-                self._browser_tokens[digest] = session.session_id
-                return browser_token
+            if session is not None and not self._expired(session):
+                if issue_digest is not None:
+                    session.browser_token_digest = issue_digest
+                    self._browser_tokens[issue_digest] = session.session_id
+                return session
+            if session is not None:
+                self._remove_session_locked(session)
+                expired_session = session
         if expired_session is not None:
             await self._stop_stream(expired_session.sandbox)
         return None
+
+    async def redeem(self, takeover_token: str) -> str | None:
+        """Consume a link token and return a cookie token exactly once."""
+        if not isinstance(takeover_token, str) or not 0 < len(takeover_token) <= 256:
+            return None
+        browser_token = secrets.token_urlsafe(32)
+        session = await self._lookup_active(
+            self._takeover_tokens,
+            takeover_token,
+            consume=True,
+            issue_digest=_digest(browser_token),
+        )
+        return browser_token if session is not None else None
 
     async def authorize(self, browser_token: str | None) -> _TakeoverSession | None:
         """Resolve an active browser cookie without exposing its value."""
         if not browser_token:
             return None
-        expired_session: _TakeoverSession | None = None
-        async with self._lock:
-            session_id = self._browser_tokens.get(_digest(browser_token))
-            session = self._sessions.get(session_id or "")
-            if session is None or self._expired(session):
-                if session is not None:
-                    self._remove_session_locked(session)
-                    expired_session = session
-            else:
-                return session
-        if expired_session is not None:
-            await self._stop_stream(expired_session.sandbox)
-        return None
+        return await self._lookup_active(
+            self._browser_tokens, browser_token, consume=False
+        )
 
     async def complete(self, browser_token: str | None) -> bool:
         """End human control and wake the waiting agent tool."""
@@ -254,28 +246,29 @@ class BrowserTakeoverService:
             session = self._sessions.get(lease.session_id)
             if session is not None:
                 self._remove_session_locked(session)
-        if session is None:
-            return
-        await self._stop_stream(session.sandbox)
+        if session is not None:
+            await self._stop_stream(session.sandbox)
 
     async def close_all(self) -> None:
         """Invalidate all links during application shutdown."""
         async with self._lock:
             sessions = list(self._sessions.values())
-            self._sessions.clear()
-            self._takeover_tokens.clear()
-            self._browser_tokens.clear()
-            self._owners.clear()
-            self._starting_owners.clear()
+            for store in (
+                self._sessions,
+                self._takeover_tokens,
+                self._browser_tokens,
+                self._owners,
+                self._starting_owners,
+            ):
+                store.clear()
         for session in sessions:
             session.finished.set()
         stopped: set[int] = set()
         for session in sessions:
-            sandbox_key = id(session.sandbox)
-            if sandbox_key in stopped:
-                continue
-            stopped.add(sandbox_key)
-            await self._stop_stream(session.sandbox)
+            key = id(session.sandbox)
+            if key not in stopped:
+                stopped.add(key)
+                await self._stop_stream(session.sandbox)
 
     async def _abort_start(self, owner_key: str, sandbox: Any | None) -> None:
         if sandbox is not None:
@@ -295,9 +288,11 @@ class BrowserTakeoverService:
 
     @staticmethod
     def _owner_key(state: Any) -> str:
-        chat_type = state.get("telegram_chat_type")
-        chat_id = state.get("telegram_chat_id")
-        sender_id = state.get("temp:telegram_sender_user_id")
+        chat_type, chat_id, sender_id = (
+            state.get("telegram_chat_type"),
+            state.get("telegram_chat_id"),
+            state.get("temp:telegram_sender_user_id"),
+        )
         if chat_type != "private" or not chat_id or not sender_id:
             raise BrowserTakeoverError(
                 "Browser takeover is available only in an authenticated "
@@ -305,8 +300,7 @@ class BrowserTakeoverService:
             )
         if str(chat_id) != str(sender_id):
             raise BrowserTakeoverError("Telegram browser takeover identity mismatch")
-        thread_id = state.get("telegram_thread_id", "")
-        return f"{chat_id}:{thread_id}"
+        return f"{chat_id}:{state.get('telegram_thread_id', '')}"
 
     @staticmethod
     def _expired(session: _TakeoverSession) -> bool:
@@ -315,12 +309,9 @@ class BrowserTakeoverService:
     def _remove_session_locked(self, session: _TakeoverSession) -> None:
         self._sessions.pop(session.session_id, None)
         self._owners.pop(session.owner_key, None)
-        stale_takeover = [
-            token
-            for token, session_id in self._takeover_tokens.items()
-            if session_id == session.session_id
-        ]
-        for token in stale_takeover:
+        for token in [
+            t for t, sid in self._takeover_tokens.items() if sid == session.session_id
+        ]:
             self._takeover_tokens.pop(token, None)
         if session.browser_token_digest:
             self._browser_tokens.pop(session.browser_token_digest, None)
@@ -333,19 +324,17 @@ _service: BrowserTakeoverService | None = None
 def get_browser_takeover_service() -> BrowserTakeoverService | None:
     """Return the configured process-wide takeover service."""
     global _service
-    if _service is not None:
-        return _service
-    config = BrowserTakeoverConfig.from_environment()
-    if config is None:
-        return None
-    _service = BrowserTakeoverService(config)
+    if (
+        _service is None
+        and (config := BrowserTakeoverConfig.from_environment()) is not None
+    ):
+        _service = BrowserTakeoverService(config)
     return _service
 
 
 async def reset_browser_takeover_service() -> None:
     """Close and clear the process-wide service."""
     global _service
-    service = _service
-    _service = None
+    service, _service = _service, None
     if service is not None:
         await service.close_all()

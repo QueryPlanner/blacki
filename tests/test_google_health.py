@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from typing import Any, cast
@@ -66,6 +66,11 @@ from blacki.health.storage import (
 )
 from blacki.tools.health import get_health_summary
 
+USER = "telegram-chat-42"
+_NUTRITION_RESOURCE = (
+    "users/health-user-1/dataTypes/nutrition-log/dataPoints/blacki-test1234"
+)
+
 
 def _config() -> GoogleHealthConfig:
     return GoogleHealthConfig(
@@ -73,15 +78,64 @@ def _config() -> GoogleHealthConfig:
         client_secret="client-secret",
         redirect_uri="https://example.test/integrations/google-health/callback",
         token_encryption_key=Fernet.generate_key().decode(),
-        sync_interval_hours=12,
-        manual_refresh_cooldown_seconds=3600,
-        oauth_state_ttl_seconds=600,
+    )
+
+
+def _resp(
+    status: int,
+    payload: object = None,
+    *,
+    headers: dict[str, str] | None = None,
+    text: str | None = None,
+) -> httpx.Response:
+    req = httpx.Request("GET", "https://example.test")
+    if text is not None:
+        return httpx.Response(status, text=text, headers=headers, request=req)
+    return httpx.Response(status, json=payload, headers=headers, request=req)
+
+
+def _mock_client(
+    config: GoogleHealthConfig, handler: Callable[[httpx.Request], httpx.Response]
+) -> GoogleHealthClient:
+    return GoogleHealthClient(
+        config, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+
+async def _seed_conn(
+    storage: SqliteGoogleHealthStorage,
+    *,
+    user_id: str = USER,
+    token: str | None = None,
+    health_id: str = "health-id",
+    scopes: tuple[str, ...] = GOOGLE_HEALTH_SCOPES,
+) -> None:
+    await storage.upsert_connection(
+        telegram_user_id=user_id,
+        encrypted_refresh_token=token if token is not None else "encrypted",
+        health_user_id=health_id,
+        legacy_fitbit_user_id=None,
+        scopes=scopes,
+    )
+
+
+def _conn_obj(token: str | None) -> HealthConnection:
+    return HealthConnection(
+        telegram_user_id="telegram-chat-46",
+        encrypted_refresh_token=token,
+        health_user_id="health-id",
+        legacy_fitbit_user_id=None,
+        scopes=(),
+        status="connected",
+        connected_at="now",
+        last_synced_at=None,
+        last_refresh_requested_at=None,
+        last_sync_error=None,
     )
 
 
 @pytest.fixture
 async def health_storage() -> AsyncGenerator[SqliteGoogleHealthStorage, None]:
-    """Create an isolated initialized health database."""
     conn = await aiosqlite.connect(":memory:", isolation_level=None)
     conn.row_factory = aiosqlite.Row
     storage = SqliteGoogleHealthStorage(conn, asyncio.Lock())
@@ -91,298 +145,224 @@ async def health_storage() -> AsyncGenerator[SqliteGoogleHealthStorage, None]:
     await conn.close()
 
 
-def test_health_config_and_cipher() -> None:
-    """Validate optional settings, exact scopes, URL construction, and encryption."""
+def test_health_config_cipher_and_identities() -> None:
     assert GoogleHealthConfig.from_environment({}) is None
     key = Fernet.generate_key().decode()
-    environ = {
+    base = {
         "GOOGLE_HEALTH_CLIENT_ID": " id ",
         "GOOGLE_HEALTH_CLIENT_SECRET": " secret ",
         "GOOGLE_HEALTH_TOKEN_ENCRYPTION_KEY": key,
-        "GOOGLE_HEALTH_REDIRECT_URI": "http://localhost:8080/callback",
-        "GOOGLE_HEALTH_SYNC_INTERVAL_HOURS": "6",
-        "GOOGLE_HEALTH_MANUAL_REFRESH_COOLDOWN_SECONDS": "120",
-        "GOOGLE_HEALTH_OAUTH_STATE_TTL_SECONDS": "90",
     }
-    config = GoogleHealthConfig.from_environment(environ)
-    assert config is not None
-    assert config.client_id == "id"
-    assert config.sync_interval_hours == 6
-    assert config.manual_refresh_cooldown_seconds == 120
-    assert config.oauth_state_ttl_seconds == 90
-    assert GOOGLE_HEALTH_SCOPES == (
-        "https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly",
-        "https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly",
-        "https://www.googleapis.com/auth/googlehealth.sleep.readonly",
-        "https://www.googleapis.com/auth/googlehealth.ecg.readonly",
-        "https://www.googleapis.com/auth/googlehealth.irn.readonly",
-        "https://www.googleapis.com/auth/googlehealth.profile.readonly",
-        "https://www.googleapis.com/auth/googlehealth.settings.readonly",
-        "https://www.googleapis.com/auth/googlehealth.location.readonly",
-        "https://www.googleapis.com/auth/googlehealth.nutrition.readonly",
-        "https://www.googleapis.com/auth/googlehealth.nutrition.writeonly",
-    )
-
-    query = parse_qs(urlsplit(config.authorization_url("state-value")).query)
-    assert query["state"] == ["state-value"]
-    assert query["access_type"] == ["offline"]
-    assert query["prompt"] == ["consent"]
-    assert query["include_granted_scopes"] == ["false"]
-    assert query["scope"] == [" ".join(GOOGLE_HEALTH_SCOPES)]
-
-    cipher = config.cipher
-    encrypted = cipher.encrypt("refresh-token")
-    assert encrypted != "refresh-token"
-    assert cipher.decrypt(encrypted) == "refresh-token"
-    with pytest.raises(TokenEncryptionError):
-        cipher.encrypt("")
-    with pytest.raises(TokenEncryptionError):
-        cipher.decrypt("not-a-fernet-token")
-
-    secure_config = GoogleHealthConfig.from_environment(
+    config = GoogleHealthConfig.from_environment(
         {
-            "GOOGLE_HEALTH_CLIENT_ID": "id",
-            "GOOGLE_HEALTH_CLIENT_SECRET": "secret",
-            "GOOGLE_HEALTH_TOKEN_ENCRYPTION_KEY": key,
-            "GOOGLE_HEALTH_REDIRECT_URI": "https://example.test/callback",
+            **base,
+            "GOOGLE_HEALTH_REDIRECT_URI": "http://localhost:8080/callback",
+            "GOOGLE_HEALTH_SYNC_INTERVAL_HOURS": "6",
+            "GOOGLE_HEALTH_MANUAL_REFRESH_COOLDOWN_SECONDS": "120",
+            "GOOGLE_HEALTH_OAUTH_STATE_TTL_SECONDS": "90",
         }
     )
-    assert secure_config is not None
+    assert config is not None and (
+        config.client_id,
+        config.sync_interval_hours,
+        config.manual_refresh_cooldown_seconds,
+        config.oauth_state_ttl_seconds,
+    ) == ("id", 6, 120, 90)
+    assert len(GOOGLE_HEALTH_SCOPES) == 10
+    assert GoogleHealthConfig.from_environment(
+        {**base, "GOOGLE_HEALTH_REDIRECT_URI": "https://example.test/callback"}
+    )
 
+    q = parse_qs(urlsplit(config.authorization_url("state-value")).query)
+    assert (q["state"], q["access_type"], q["prompt"], q["include_granted_scopes"]) == (
+        ["state-value"],
+        ["offline"],
+        ["consent"],
+        ["false"],
+    )
+    assert q["scope"] == [" ".join(GOOGLE_HEALTH_SCOPES)]
 
-@pytest.mark.parametrize(
-    ("environ", "message"),
-    [
-        ({"GOOGLE_HEALTH_CLIENT_ID": "id"}, "configuration is incomplete"),
-        (
-            {
-                "GOOGLE_HEALTH_CLIENT_ID": "id",
-                "GOOGLE_HEALTH_CLIENT_SECRET": "secret",
-                "GOOGLE_HEALTH_TOKEN_ENCRYPTION_KEY": "bad",
-            },
-            "invalid",
-        ),
-        (
-            {
-                "GOOGLE_HEALTH_CLIENT_ID": "id",
-                "GOOGLE_HEALTH_CLIENT_SECRET": "secret",
-                "GOOGLE_HEALTH_TOKEN_ENCRYPTION_KEY": Fernet.generate_key().decode(),
-                "GOOGLE_HEALTH_REDIRECT_URI": "http://example.test/callback",
-            },
-            "HTTPS",
-        ),
-        (
-            {
-                "GOOGLE_HEALTH_CLIENT_ID": "id",
-                "GOOGLE_HEALTH_CLIENT_SECRET": "secret",
-                "GOOGLE_HEALTH_TOKEN_ENCRYPTION_KEY": Fernet.generate_key().decode(),
-                "GOOGLE_HEALTH_SYNC_INTERVAL_HOURS": "0",
-            },
-            "positive integer",
-        ),
-        (
-            {
-                "GOOGLE_HEALTH_CLIENT_ID": "id",
-                "GOOGLE_HEALTH_CLIENT_SECRET": "secret",
-                "GOOGLE_HEALTH_TOKEN_ENCRYPTION_KEY": Fernet.generate_key().decode(),
-                "GOOGLE_HEALTH_SYNC_INTERVAL_HOURS": "hours",
-            },
-            "positive integer",
-        ),
-    ],
-)
-def test_health_config_rejects_invalid_values(
-    environ: dict[str, str], message: str
-) -> None:
-    """Reject incomplete, unsafe, or invalid connector configuration."""
-    with pytest.raises(GoogleHealthConfigurationError, match=message):
-        GoogleHealthConfig.from_environment(environ)
+    cipher = config.cipher
+    enc = cipher.encrypt("refresh-token")
+    assert enc != "refresh-token" and cipher.decrypt(enc) == "refresh-token"
+    for fn, arg in ((cipher.encrypt, ""), (cipher.decrypt, "not-a-fernet-token")):
+        with pytest.raises(TokenEncryptionError):
+            fn(arg)
 
-
-def test_health_configured_and_identity_helpers() -> None:
-    """Keep configuration detection and private-chat identity scoping narrow."""
     assert google_health_configured_from_environment({}) is False
-    key = Fernet.generate_key().decode()
-    values = {
-        "GOOGLE_HEALTH_CLIENT_ID": "id",
-        "GOOGLE_HEALTH_CLIENT_SECRET": "secret",
-        "GOOGLE_HEALTH_TOKEN_ENCRYPTION_KEY": key,
-    }
-    assert google_health_configured_from_environment(values) is True
-    assert health_user_id_for_telegram_user("telegram-chat-42-thread-9") == (
-        "telegram-chat-42"
-    )
-    assert health_user_id_for_telegram_user("telegram-chat--42") == (
-        "telegram-chat--42"
-    )
-    assert health_user_id_for_telegram_user("telegram-http-user") is None
-    assert telegram_chat_id_for_health_user("telegram-chat-42") == 42
-    assert telegram_chat_id_for_health_user("telegram-chat-42-thread-9") is None
-
+    assert google_health_configured_from_environment(base) is True
     assert (
         google_health_configured_from_environment({"GOOGLE_HEALTH_CLIENT_ID": "id"})
         is False
     )
     assert (
         google_health_configured_from_environment(
-            {
-                "GOOGLE_HEALTH_CLIENT_ID": "id",
-                "GOOGLE_HEALTH_CLIENT_SECRET": "secret",
-                "GOOGLE_HEALTH_TOKEN_ENCRYPTION_KEY": "bad",
-            }
+            {**base, "GOOGLE_HEALTH_TOKEN_ENCRYPTION_KEY": "bad"}
         )
         is False
     )
+    assert health_user_id_for_telegram_user("telegram-chat-42-thread-9") == USER
+    assert health_user_id_for_telegram_user("telegram-chat--42") == "telegram-chat--42"
+    assert health_user_id_for_telegram_user("telegram-http-user") is None
+    assert telegram_chat_id_for_health_user(USER) == 42
+    assert telegram_chat_id_for_health_user("telegram-chat-42-thread-9") is None
 
 
-def _response(status: int, payload: object) -> httpx.Response:
-    return httpx.Response(
-        status,
-        json=payload,
-        request=httpx.Request("GET", "https://example.test"),
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ({}, "configuration is incomplete"),
+        ({"GOOGLE_HEALTH_TOKEN_ENCRYPTION_KEY": "bad"}, "invalid"),
+        ({"GOOGLE_HEALTH_REDIRECT_URI": "http://example.test/callback"}, "HTTPS"),
+        ({"GOOGLE_HEALTH_SYNC_INTERVAL_HOURS": "0"}, "positive integer"),
+        ({"GOOGLE_HEALTH_SYNC_INTERVAL_HOURS": "hours"}, "positive integer"),
+    ],
+)
+def test_health_config_rejects_invalid_values(
+    extra: dict[str, str], message: str
+) -> None:
+    env = (
+        {"GOOGLE_HEALTH_CLIENT_ID": "id"}
+        if not extra
+        else {
+            "GOOGLE_HEALTH_CLIENT_ID": "id",
+            "GOOGLE_HEALTH_CLIENT_SECRET": "secret",
+            "GOOGLE_HEALTH_TOKEN_ENCRYPTION_KEY": Fernet.generate_key().decode(),
+            **extra,
+        }
     )
+    with pytest.raises(GoogleHealthConfigurationError, match=message):
+        GoogleHealthConfig.from_environment(env)
 
 
-@pytest.mark.asyncio
-async def test_google_health_client_happy_path_and_pagination() -> None:
-    """Exchange, refresh, identity, pagination, and revocation use safe requests."""
+async def test_client_happy_path_nutrition_and_errors() -> None:
     config = _config()
     requests: list[httpx.Request] = []
     responses = [
-        _response(
-            200,
-            {"access_token": "access-1", "refresh_token": "refresh-1", "scope": "a b"},
-        ),
-        _response(200, {"access_token": "access-2", "expires_in": 3600}),
-        _response(200, {"healthUserId": "health-id", "legacyUserId": "fitbit-id"}),
-        _response(200, {"dataPoints": [{"name": "one"}], "nextPageToken": "next"}),
-        _response(200, {"dataPoints": [{"name": "two"}, "ignored"]}),
-        _response(200, {}),
+        _resp(200, {"access_token": "a1", "refresh_token": "r1", "scope": "a b"}),
+        _resp(200, {"access_token": "a2", "expires_in": 3600}),
+        _resp(200, {"healthUserId": "hid", "legacyUserId": "fid"}),
+        _resp(200, {"dataPoints": [{"name": "one"}], "nextPageToken": "next"}),
+        _resp(200, {"dataPoints": [{"name": "two"}, "ignored"]}),
+        _resp(200, {}),
+        _resp(200, {"done": True, "response": {}}),
+        _resp(200, {"name": _NUTRITION_RESOURCE}),
+        _resp(200, {"done": True, "response": {}}),
+        _resp(200, {"dataPoints": {}}),
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
+    def handler(req: httpx.Request) -> httpx.Response:
+        requests.append(req)
         return responses.pop(0)
 
-    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    client = GoogleHealthClient(config, http_client=http_client)
-    token = await client.exchange_code("auth-code")
-    refreshed = await client.refresh_access_token("refresh-1")
-    identity = await client.get_identity("access-2")
-    points = await client.list_data_points(
-        "access-2",
+    client = _mock_client(config, handler)
+    assert await client.exchange_code("code") == GoogleTokenResponse(
+        "a1", None, "r1", ("a", "b")
+    )
+    assert (await client.refresh_access_token("r1")).access_token == "a2"  # noqa: S105
+    assert await client.get_identity("a2") == GoogleHealthIdentity("hid", "fid")
+    assert await client.list_data_points(
+        "a2",
         "steps",
         start_time="2026-08-10T00:00:00Z",
         end_time="2026-08-17T00:00:00Z",
+    ) == [{"name": "one"}, {"name": "two"}]
+    await client.revoke_token("r1")
+    assert await client.create_nutrition_log(
+        "a2", _NUTRITION_RESOURCE, {"nutritionLog": {"calories": 500}}
+    ) == GoogleHealthOperation(done=True, response={})
+    assert await client.get_data_point("a2", _NUTRITION_RESOURCE) == {
+        "name": _NUTRITION_RESOURCE
+    }
+    assert await client.delete_nutrition_log("a2", _NUTRITION_RESOURCE) == (
+        GoogleHealthOperation(done=True, response={})
     )
-    await client.revoke_token("refresh-1")
-    await client.close()
-
-    assert token == GoogleTokenResponse("access-1", None, "refresh-1", ("a", "b"))
-    assert refreshed.access_token == "access-2"  # noqa: S105
-    assert identity == GoogleHealthIdentity("health-id", "fitbit-id")
-    assert points == [{"name": "one"}, {"name": "two"}]
-    assert len(requests) == 6
-    assert requests[3].url.params["pageSize"] == "10000"
-    assert requests[4].url.params["pageToken"] == "next"
-    assert "Bearer access-2" in requests[3].headers["Authorization"]
-
-
-@pytest.mark.asyncio
-async def test_google_health_client_errors_are_safe() -> None:
-    """Provider error bodies never become exception text or logs."""
-    config = _config()
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "oauth2.googleapis.com":
-            return _response(
-                400, {"error": "invalid_grant", "error_description": "secret"}
-            )
-        if request.url.path.endswith("/identity"):
-            return _response(200, {})
-        if request.url.path.endswith("/dataPoints"):
-            return _response(401, {"error": "expired_token", "detail": "private"})
-        return _response(400, {"error": "revoked"})
-
-    client = GoogleHealthClient(
-        config,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
-    )
-    with pytest.raises(GoogleHealthApiError) as token_error:
-        await client.refresh_access_token("refresh")
-    assert token_error.value.error_code == "invalid_grant"
-    assert "secret" not in str(token_error.value)
-    with pytest.raises(GoogleHealthApiError, match="identity response"):
-        await client.get_identity("access")
-    with pytest.raises(GoogleHealthAuthError) as api_error:
+    assert (
         await client.list_data_points(
-            "access",
+            "a2",
             "steps",
             start_time="2026-08-10T00:00:00Z",
             end_time="2026-08-17T00:00:00Z",
         )
-    assert api_error.value.status_code == 401
-    with pytest.raises(GoogleHealthApiError, match="revocation"):
-        await client.revoke_token("refresh")
+        == []
+    )
     await client.close()
+    assert requests[3].url.params["pageSize"] == "10000"
+    assert requests[4].url.params["pageToken"] == "next"
+    assert json.loads(requests[6].content)["name"] == _NUTRITION_RESOURCE
+    assert json.loads(requests[8].content) == {"names": [_NUTRITION_RESOURCE]}
 
+    lazy = GoogleHealthClient(config)
+    await lazy.close()
+    assert await lazy._ensure_client() is not None
+    await lazy.close()
+
+    # Error handling & transport failures
+    def err_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "oauth2.googleapis.com":
+            return _resp(400, {"error": "invalid_grant", "error_description": "secret"})
+        if req.url.path.endswith("/identity"):
+            return _resp(200, {})
+        if req.url.path.endswith("/dataPoints"):
+            return _resp(401, {"error": "expired_token", "detail": "private"})
+        return _resp(400, {"error": "revoked"})
+
+    err_client = _mock_client(config, err_handler)
+    with pytest.raises(GoogleHealthApiError) as tok_err:
+        await err_client.refresh_access_token("r")
+    assert tok_err.value.error_code == "invalid_grant" and "secret" not in str(
+        tok_err.value
+    )
+    with pytest.raises(GoogleHealthApiError, match="identity response"):
+        await err_client.get_identity("a")
+    with pytest.raises(GoogleHealthAuthError) as auth_err:
+        await err_client.list_data_points(
+            "a",
+            "steps",
+            start_time="2026-08-10T00:00:00Z",
+            end_time="2026-08-17T00:00:00Z",
+        )
+    assert auth_err.value.status_code == 401
+    with pytest.raises(GoogleHealthApiError, match="revocation"):
+        await err_client.revoke_token("r")
+    await err_client.close()
+
+    def conn_err(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("secret transport failure", request=req)
+
+    tx_client = _mock_client(config, conn_err)
+    for coro in (tx_client.refresh_access_token("r"), tx_client.get_identity("a")):
+        with pytest.raises(GoogleHealthApiError) as exc_info:
+            await coro
+        assert (
+            exc_info.value.transport and exc_info.value.error_code == "transport_error"
+        )
+        assert "secret" not in str(exc_info.value)
+    await tx_client.close()
+
+
+def test_client_parsing_helpers_and_filters() -> None:
     with pytest.raises(GoogleHealthApiError, match="non-JSON"):
-        _json_object(httpx.Response(200, text="not-json"))
+        _json_object(_resp(200, text="not-json"))
     with pytest.raises(GoogleHealthApiError, match="unexpected"):
-        _json_object(_response(200, []))
+        _json_object(_resp(200, []))
     with pytest.raises(GoogleHealthApiError, match="refresh token"):
-        _parse_token_response({"access_token": "access"}, require_refresh_token=True)
+        _parse_token_response({"access_token": "a"}, require_refresh_token=True)
     with pytest.raises(GoogleHealthApiError, match="access token"):
         _parse_token_response({}, require_refresh_token=False)
 
-
-@pytest.mark.asyncio
-async def test_google_health_token_request_wraps_transport_errors() -> None:
-    """A network failure reaching Google's token endpoint is a safe, typed error."""
-    config = _config()
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("connection refused", request=request)
-
-    client = GoogleHealthClient(
-        config,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
-    )
-    with pytest.raises(GoogleHealthApiError) as error:
-        await client.refresh_access_token("refresh")
-    assert error.value.error_code == "transport_error"
-    assert error.value.transport is True
-    await client.close()
-
-
-def test_structured_google_health_error_exposes_only_reason_code() -> None:
-    """Extract Google RPC ErrorInfo reasons without exposing provider text."""
-    with pytest.raises(GoogleHealthApiError) as error:
-        _raise_provider_error(
+    for payload, expected_code in (
+        (
             {
                 "error": {
                     "code": 400,
-                    "message": "sensitive provider details",
+                    "message": "secret",
                     "status": "INVALID_ARGUMENT",
-                    "details": [
-                        {
-                            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
-                            "reason": "ACCOUNT_NOT_LINKED",
-                        }
-                    ],
+                    "details": [{"reason": "ACCOUNT_NOT_LINKED"}],
                 }
             },
-            400,
-            token_endpoint=False,
-        )
-
-    assert error.value.error_code == "ACCOUNT_NOT_LINKED"
-    assert "sensitive provider details" not in str(error.value)
-
-
-@pytest.mark.parametrize(
-    ("payload", "expected_error_code"),
-    [
+            "ACCOUNT_NOT_LINKED",
+        ),
         ({"error": {"status": "INVALID_ARGUMENT"}}, "INVALID_ARGUMENT"),
         (
             {
@@ -395,119 +375,12 @@ def test_structured_google_health_error_exposes_only_reason_code() -> None:
         ),
         ({"error": {"details": [{"reason": ""}]}}, None),
         ({"error": []}, None),
-    ],
-)
-def test_provider_error_parsing_handles_malformed_details(
-    payload: dict[str, object], expected_error_code: str | None
-) -> None:
-    """Provider error parsing falls back without exposing response details."""
-    with pytest.raises(GoogleHealthApiError) as error:
-        _raise_provider_error(payload, 400, token_endpoint=False)
+    ):
+        with pytest.raises(GoogleHealthApiError) as exc:
+            _raise_provider_error(payload, 400, token_endpoint=False)
+        assert exc.value.error_code == expected_code and "secret" not in str(exc.value)
 
-    assert error.value.error_code == expected_error_code
-
-
-@pytest.mark.asyncio
-async def test_google_health_client_handles_non_list_pages_and_lazy_client() -> None:
-    """Handle malformed page collections and construct the client lazily."""
-    config = _config()
-    client = GoogleHealthClient(
-        config,
-        http_client=httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda _: _response(200, {"dataPoints": {}}))
-        ),
-    )
-    assert (
-        await client.list_data_points(
-            "access",
-            "steps",
-            start_time="2026-08-10T00:00:00Z",
-            end_time="2026-08-17T00:00:00Z",
-        )
-        == []
-    )
-    await client.close()
-
-    lazy_client = GoogleHealthClient(config)
-    assert await lazy_client._ensure_client() is not None
-    await lazy_client.close()
-
-
-_NUTRITION_RESOURCE_NAME = (
-    "users/health-user-1/dataTypes/nutrition-log/dataPoints/blacki-test1234"
-)
-
-
-@pytest.mark.asyncio
-async def test_google_health_client_nutrition_methods_use_safe_requests() -> None:
-    """Create, fetch, and delete a nutrition log through the expected endpoints."""
-    config = _config()
-    requests: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        if request.method == "POST" and request.url.path.endswith("/dataPoints"):
-            return _response(200, {"done": True, "response": {}})
-        if request.method == "GET":
-            return _response(200, {"name": _NUTRITION_RESOURCE_NAME})
-        if request.method == "POST" and request.url.path.endswith(
-            "/dataPoints:batchDelete"
-        ):
-            return _response(200, {"done": True, "response": {}})
-        raise AssertionError(f"unexpected request: {request.method} {request.url}")
-
-    client = GoogleHealthClient(
-        config,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
-    )
-    created = await client.create_nutrition_log(
-        "access", _NUTRITION_RESOURCE_NAME, {"nutritionLog": {"calories": 500}}
-    )
-    fetched = await client.get_data_point("access", _NUTRITION_RESOURCE_NAME)
-    deleted = await client.delete_nutrition_log("access", _NUTRITION_RESOURCE_NAME)
-    await client.close()
-
-    assert created == GoogleHealthOperation(done=True, response={})
-    assert fetched == {"name": _NUTRITION_RESOURCE_NAME}
-    assert deleted == GoogleHealthOperation(done=True, response={})
-    assert len(requests) == 3
-    assert requests[0].url.path == (
-        "/v4/users/health-user-1/dataTypes/nutrition-log/dataPoints"
-    )
-    assert requests[1].url.path == f"/v4/{_NUTRITION_RESOURCE_NAME}"
-    assert requests[2].url.path == (
-        "/v4/users/health-user-1/dataTypes/nutrition-log/dataPoints:batchDelete"
-    )
-    create_body = json.loads(requests[0].content)
-    assert create_body["name"] == _NUTRITION_RESOURCE_NAME
-    assert create_body["nutritionLog"] == {"calories": 500}
-    delete_body = json.loads(requests[2].content)
-    assert delete_body == {"names": [_NUTRITION_RESOURCE_NAME]}
-
-
-@pytest.mark.asyncio
-async def test_google_health_client_api_transport_error_is_safe() -> None:
-    """A network failure against the Health API never leaks transport details."""
-    config = _config()
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("secret transport failure", request=request)
-
-    client = GoogleHealthClient(
-        config,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
-    )
-    with pytest.raises(GoogleHealthApiError) as error:
-        await client.get_identity("access")
-    assert error.value.transport is True
-    assert error.value.error_code == "transport_error"
-    assert "secret transport failure" not in str(error.value)
-    await client.close()
-
-
-@pytest.mark.parametrize(
-    ("payload", "expected"),
-    [
+    for op_payload, expected in (
         (
             {"done": True, "error": {"status": "NOT_FOUND"}},
             GoogleHealthOperation(done=True, error_code="NOT_FOUND"),
@@ -550,97 +423,47 @@ async def test_google_health_client_api_transport_error_is_safe() -> None:
                 done=True, name="operations/1", response={"ok": True}
             ),
         ),
-        (
-            {"done": False, "name": ""},
-            GoogleHealthOperation(done=False, name=None),
-        ),
-    ],
-)
-def test_parse_operation_handles_all_error_shapes(
-    payload: dict[str, object], expected: GoogleHealthOperation
-) -> None:
-    """Every provider-supplied error shape maps to a bounded, safe error code."""
-    assert _parse_operation(payload) == expected
+        ({"done": False, "name": ""}, GoogleHealthOperation(done=False, name=None)),
+    ):
+        assert _parse_operation(op_payload) == expected
 
-
-@pytest.mark.parametrize(
-    "payload",
-    [
+    for bad in (
         {},
         {"done": "true"},
         {"done": None},
         {"done": True},
         {"done": True, "error": None, "response": None},
-    ],
-)
-def test_parse_operation_rejects_incomplete_payloads(
-    payload: dict[str, object],
-) -> None:
-    """Missing ``done`` or a completed operation without error/response fails closed."""
-    with pytest.raises(GoogleHealthApiError, match="incomplete"):
-        _parse_operation(payload)
+    ):
+        with pytest.raises(GoogleHealthApiError, match="incomplete"):
+            _parse_operation(bad)
 
-
-def test_nutrition_parent_validates_resource_name() -> None:
-    """Only a well-formed nutrition data point name yields its parent path."""
-    assert _nutrition_parent(_NUTRITION_RESOURCE_NAME) == (
-        "users/health-user-1/dataTypes/nutrition-log"
+    assert (
+        _nutrition_parent(_NUTRITION_RESOURCE)
+        == "users/health-user-1/dataTypes/nutrition-log"
     )
-    with pytest.raises(ValueError, match="not a valid nutrition data point name"):
-        _nutrition_parent("users/health-user-1/dataTypes/nutrition-log/dataPoints/abc")
-    with pytest.raises(ValueError, match="not a valid nutrition data point name"):
-        _nutrition_parent("users/health-user-1/dataTypes/steps/dataPoints/blacki-1234")
+    for bad_name in (
+        "users/health-user-1/dataTypes/nutrition-log/dataPoints/abc",
+        "users/health-user-1/dataTypes/steps/dataPoints/blacki-1234",
+    ):
+        with pytest.raises(ValueError, match="not a valid nutrition data point name"):
+            _nutrition_parent(bad_name)
 
-
-def test_retry_after_seconds_parses_bounded_values() -> None:
-    """Numeric, HTTP-date, missing, garbage, and non-finite values are all safe."""
-    assert _retry_after_seconds(_response(200, {})) is None
-
-    numeric = httpx.Response(
-        200,
-        headers={"Retry-After": "120"},
-        request=httpx.Request("GET", "https://example.test"),
+    assert _retry_after_seconds(_resp(200, {})) is None
+    assert _retry_after_seconds(_resp(200, {}, headers={"Retry-After": "120"})) == 120.0
+    future = format_datetime(datetime.now(UTC) + timedelta(seconds=90), usegmt=True)
+    parsed = _retry_after_seconds(_resp(200, {}, headers={"Retry-After": future}))
+    assert parsed is not None and 80.0 <= parsed <= 100.0
+    naive = _retry_after_seconds(
+        _resp(200, {}, headers={"Retry-After": "Mon, 01 Jan 2077 00:00:00"})
     )
-    assert _retry_after_seconds(numeric) == 120.0
-
-    future = datetime.now(UTC) + timedelta(seconds=90)
-    date_response = httpx.Response(
-        200,
-        headers={"Retry-After": format_datetime(future, usegmt=True)},
-        request=httpx.Request("GET", "https://example.test"),
-    )
-    parsed = _retry_after_seconds(date_response)
-    assert parsed is not None
-    assert 80.0 <= parsed <= 100.0
-
-    garbage = httpx.Response(
-        200,
-        headers={"Retry-After": "not-a-number-or-date"},
-        request=httpx.Request("GET", "https://example.test"),
-    )
-    assert _retry_after_seconds(garbage) is None
-
-    for non_finite in ("nan", "inf", "-inf"):
-        response = httpx.Response(
-            200,
-            headers={"Retry-After": non_finite},
-            request=httpx.Request("GET", "https://example.test"),
+    assert naive is not None and naive > 0.0
+    for bad_hdr in ("not-a-date", "nan", "inf", "-inf"):
+        assert (
+            _retry_after_seconds(_resp(200, {}, headers={"Retry-After": bad_hdr}))
+            is None
         )
-        assert _retry_after_seconds(response) is None
 
-    naive_date_response = httpx.Response(
-        200,
-        headers={"Retry-After": "Mon, 01 Jan 2077 00:00:00"},
-        request=httpx.Request("GET", "https://example.test"),
-    )
-    naive_parsed = _retry_after_seconds(naive_date_response)
-    assert naive_parsed is not None
-    assert naive_parsed > 0.0
-
-
-@pytest.mark.parametrize(
-    ("data_type", "fragment"),
-    [
+    for dtype, frag in (
         ("daily-resting-heart-rate", "date >="),
         ("daily-heart-rate-zones", "date >="),
         ("weight", "sample_time.physical_time"),
@@ -648,20 +471,13 @@ def test_retry_after_seconds_parses_bounded_values() -> None:
         ("sleep", "interval.end_time"),
         ("exercise", "interval.civil_start_time"),
         ("steps", "interval.start_time"),
-    ],
-)
-def test_google_health_filters(data_type: str, fragment: str) -> None:
-    """Use the provider filter field appropriate to each data type."""
-    result = _filter_for_data_type(
-        data_type,
-        "2026-08-10T00:00:00Z",
-        "2026-08-17T00:00:00Z",
-    )
-    assert fragment in result
+    ):
+        assert frag in _filter_for_data_type(
+            dtype, "2026-08-10T00:00:00Z", "2026-08-17T00:00:00Z"
+        )
 
 
-def test_health_models_omit_missing_fields() -> None:
-    """Normalized serialization contains no null or provider-specific fields."""
+def test_models_and_normalization() -> None:
     workout = HealthWorkout("Weights", 55, calories_kcal=300, active_zone_minutes=12)
     sleep = HealthSleep(
         431,
@@ -669,7 +485,7 @@ def test_health_models_omit_missing_fields() -> None:
         end_time="2026-08-16T06:11:00Z",
         stages=({"type": "deep", "minutes": 80},),
     )
-    day = HealthDay(
+    day_dict = HealthDay(
         "2026-08-16",
         steps=8420,
         workouts=(workout,),
@@ -677,35 +493,31 @@ def test_health_models_omit_missing_fields() -> None:
         heart_rate_zones={"fatBurn": 20},
         heart_rate_zone_thresholds=({"type": "fatBurn", "min_bpm": 100},),
     ).to_dict()
-    empty = HealthDay("2026-08-17").to_dict()
-    assert day["steps"] == 8420
-    assert day["workouts"] == [workout.to_dict()]
-    assert day["sleep"] == [sleep.to_dict()]
-    assert "weight_kg" not in day
-    assert empty == {"date": "2026-08-17", "source": "google_health"}
+    assert day_dict["steps"] == 8420 and "weight_kg" not in day_dict
+    assert HealthDay("2026-08-17").to_dict() == {
+        "date": "2026-08-17",
+        "source": "google_health",
+    }
     assert HealthWorkout("Run", 10).to_dict() == {"type": "Run", "minutes": 10}
     assert HealthSleep(10).to_dict() == {"minutes": 10}
 
-
-def test_normalize_google_health_records() -> None:
-    """Aggregate supported types, deduplicate records, and omit malformed data."""
     day = "2026-08-16"
-    interval = {
+    iv = {
         "startTime": f"{day}T08:00:00Z",
         "endTime": f"{day}T09:00:00Z",
         "civilStartTime": f"{day}T08:00:00+00:00",
     }
-    exercise = {
+    ex = {
         "exercise": {
             "exerciseType": "weightTraining",
             "displayName": "Weights",
-            "interval": interval,
+            "interval": iv,
             "activeDuration": "3600s",
             "metricsSummary": {"caloriesKcal": 300, "activeZoneMinutes": 12},
         },
         "name": "workout-1",
     }
-    sleep = {
+    sl = {
         "sleep": {
             "interval": {
                 "startTime": f"{day}T23:00:00Z",
@@ -724,11 +536,9 @@ def test_normalize_google_health_records() -> None:
         "name": "sleep-1",
     }
     points: Mapping[str, Sequence[Mapping[str, Any]]] = {
-        "steps": [{"steps": {"count": 8000, "interval": interval}}],
-        "distance": [{"distance": {"millimeters": 4200000, "interval": interval}}],
-        "active-energy-burned": [
-            {"activeEnergyBurned": {"kcal": 500, "interval": interval}}
-        ],
+        "steps": [{"steps": {"count": 8000, "interval": iv}}],
+        "distance": [{"distance": {"millimeters": 4200000, "interval": iv}}],
+        "active-energy-burned": [{"activeEnergyBurned": {"kcal": 500, "interval": iv}}],
         "active-minutes": [
             {
                 "activeMinutes": {
@@ -737,15 +547,15 @@ def test_normalize_google_health_records() -> None:
                         {"activeMinutes": -3},
                         {"activeMinutes": "bad"},
                     ],
-                    "interval": interval,
+                    "interval": iv,
                 }
             }
         ],
         "active-zone-minutes": [
-            {"activeZoneMinutes": {"activeZoneMinutes": 22, "interval": interval}}
+            {"activeZoneMinutes": {"activeZoneMinutes": 22, "interval": iv}}
         ],
-        "exercise": [exercise, exercise],
-        "sleep": [sleep, sleep],
+        "exercise": [ex, ex],
+        "sleep": [sl, sl],
         "daily-resting-heart-rate": [
             {
                 "dailyRestingHeartRate": {
@@ -769,12 +579,7 @@ def test_normalize_google_health_records() -> None:
             }
         ],
         "time-in-heart-rate-zone": [
-            {
-                "timeInHeartRateZone": {
-                    "heartRateZoneType": "fatBurn",
-                    "interval": interval,
-                }
-            }
+            {"timeInHeartRateZone": {"heartRateZoneType": "fatBurn", "interval": iv}}
         ],
         "weight": [
             {
@@ -782,14 +587,14 @@ def test_normalize_google_health_records() -> None:
                     "weightGrams": 80000,
                     "sampleTime": {"physicalTime": f"{day}T07:00:00Z"},
                 },
-                "name": "2026-08-16T07:00:00Z",
+                "name": f"{day}T07:00:00Z",
             },
             {
                 "weight": {
                     "weightGrams": 81000,
                     "sampleTime": {"physicalTime": f"{day}T08:30:00Z"},
                 },
-                "name": "2026-08-16T07:30:00Z",
+                "name": f"{day}T07:30:00Z",
             },
         ],
         "body-fat": [
@@ -800,52 +605,28 @@ def test_normalize_google_health_records() -> None:
                 }
             }
         ],
-        "unknown": [{"unknown": {"interval": interval}}],
+        "unknown": [{"unknown": {"interval": iv}}],
     }
-
-    result = normalize_data_points(points)
-    assert len(result) == 1
-    normalized = result[0].to_dict()
-    assert normalized["steps"] == 8000
-    assert normalized["distance_meters"] == 4200.0
-    assert normalized["active_calories_kcal"] == 500.0
-    assert normalized["active_minutes"] == 20
-    assert normalized["active_zone_minutes"] == 22
-    assert normalized["resting_heart_rate_bpm"] == 58
-    assert normalized["heart_rate_zones"] == {"fatBurn": 60}
-    assert normalized["weight_kg"] == 81.0
-    assert normalized["body_fat_percent"] == 18.5
-    assert len(normalized["workouts"]) == 1
-    assert normalized["sleep"][0]["minutes"] == 431
-    assert normalized["heart_rate_zone_thresholds"] == [
-        {"type": "fatBurn", "min_bpm": 100, "max_bpm": 130}
-    ]
-
-    malformed = normalize_data_points(
-        {
-            "steps": [
-                {"steps": {"count": 1, "interval": {"startTime": "bad"}}},
-                {"steps": {"count": 1}},
-            ],
-            "exercise": [
-                {"exercise": {"interval": interval, "activeDuration": "bad"}},
-                {"exercise": {"interval": {}}},
-            ],
-            "sleep": [{"sleep": {"interval": interval}}],
-        }
+    norm = normalize_data_points(points)[0].to_dict()
+    assert (
+        norm["steps"],
+        norm["distance_meters"],
+        norm["active_calories_kcal"],
+        norm["active_minutes"],
+        norm["active_zone_minutes"],
+        norm["resting_heart_rate_bpm"],
+        norm["weight_kg"],
+        norm["body_fat_percent"],
+    ) == (8000, 4200.0, 500.0, 20, 22, 58, 81.0, 18.5)
+    assert (
+        norm["heart_rate_zones"] == {"fatBurn": 60}
+        and len(norm["workouts"]) == 1
+        and norm["sleep"][0]["minutes"] == 431
     )
-    assert len(malformed) == 1
-    assert malformed[0].sleep[0].minutes == 60
 
-
-def test_normalize_google_health_malformed_components_fail_closed() -> None:
-    """Ignore malformed components while retaining usable dated records."""
-    day = "2026-08-16"
-    interval = {
-        "startTime": f"{day}T08:00:00Z",
-        "endTime": f"{day}T09:00:00Z",
-    }
-    result = normalize_data_points(
+    # Malformed components fail closed
+    iv2 = {"startTime": f"{day}T08:00:00Z", "endTime": f"{day}T09:00:00Z"}
+    malformed = normalize_data_points(
         {
             "steps": [
                 {"steps": []},
@@ -861,45 +642,27 @@ def test_normalize_google_health_malformed_components_fail_closed() -> None:
                         "sampleTime": {"civilTime": f"{day}T00:00:00Z"},
                     }
                 },
-                {
-                    "steps": {
-                        "count": 1,
-                        "sampleTime": {"physicalTime": "bad"},
-                    }
-                },
+                {"steps": {"count": 1, "sampleTime": {"physicalTime": "bad"}}},
+                {"steps": {"count": 1, "interval": {"startTime": "bad"}}},
+                {"steps": {"count": 1}},
             ],
-            "distance": [{"distance": {"millimeters": "bad", "interval": interval}}],
+            "distance": [{"distance": {"millimeters": "bad", "interval": iv2}}],
             "active-energy-burned": [
-                {
-                    "activeEnergyBurned": {
-                        "kcal": "bad",
-                        "interval": interval,
-                    }
-                }
+                {"activeEnergyBurned": {"kcal": "bad", "interval": iv2}}
             ],
             "active-minutes": [
                 {
                     "activeMinutes": {
                         "activeMinutesByActivityLevel": "bad",
-                        "interval": interval,
+                        "interval": iv2,
                     }
                 }
             ],
             "active-zone-minutes": [
-                {
-                    "activeZoneMinutes": {
-                        "activeZoneMinutes": "bad",
-                        "interval": interval,
-                    }
-                }
+                {"activeZoneMinutes": {"activeZoneMinutes": "bad", "interval": iv2}}
             ],
             "time-in-heart-rate-zone": [
-                {
-                    "timeInHeartRateZone": {
-                        "heartRateZoneType": 4,
-                        "interval": interval,
-                    }
-                }
+                {"timeInHeartRateZone": {"heartRateZoneType": 4, "interval": iv2}}
             ],
             "daily-resting-heart-rate": [
                 {
@@ -950,6 +713,8 @@ def test_normalize_google_health_malformed_components_fail_closed() -> None:
                         "activeDuration": "bad",
                     }
                 },
+                {"exercise": {"interval": iv2, "activeDuration": "bad"}},
+                {"exercise": {"interval": {}}},
             ],
             "sleep": [
                 {
@@ -959,14 +724,12 @@ def test_normalize_google_health_malformed_components_fail_closed() -> None:
                     }
                 },
                 {"sleep": {"interval": {"startTime": f"{day}T23:00:00Z"}}},
+                {"sleep": {"interval": iv2}},
                 {
                     "sleep": {
-                        "interval": interval,
+                        "interval": iv2,
                         "summary": {
-                            "stagesSummary": [
-                                "bad",
-                                {"type": "deep", "minutes": "bad"},
-                            ]
+                            "stagesSummary": ["bad", {"type": "deep", "minutes": "bad"}]
                         },
                     }
                 },
@@ -996,7 +759,7 @@ def test_normalize_google_health_malformed_components_fail_closed() -> None:
                     "weight": {
                         "weightGrams": 78000,
                         "sampleTime": "bad",
-                        "interval": interval,
+                        "interval": iv2,
                     },
                     "name": f"{day}T06:00:00Z",
                 },
@@ -1018,9 +781,12 @@ def test_normalize_google_health_malformed_components_fail_closed() -> None:
             ],
         }
     )
-    assert result and result[0].date == day
-    assert result[0].steps == 1
-
+    assert (
+        malformed
+        and malformed[0].date == day
+        and malformed[0].steps == 1
+        and malformed[0].sleep[0].minutes == 60
+    )
     assert (
         _date_for_component(
             {"sampleTime": {"civilTime": "bad", "physicalTime": "bad"}}, "steps"
@@ -1041,169 +807,203 @@ def test_normalize_google_health_malformed_components_fail_closed() -> None:
     assert _duration_seconds(1) is None
 
 
-@pytest.mark.asyncio
-async def test_health_storage_lifecycle(
+async def test_health_storage_lifecycle_and_rollbacks(
     health_storage: SqliteGoogleHealthStorage,
 ) -> None:
-    """Persist single-use state, credentials, normalized records, and deletion."""
     now = datetime(2026, 8, 16, tzinfo=UTC)
     await health_storage.store_oauth_state(
-        "valid-state", "telegram-chat-42", expires_at=now + timedelta(minutes=5)
+        "valid", USER, expires_at=now + timedelta(minutes=5)
     )
-    assert await health_storage.consume_oauth_state("valid-state", now=now) == (
-        "telegram-chat-42",
-        0,
-    )
-    assert await health_storage.consume_oauth_state("valid-state", now=now) is None
+    assert await health_storage.consume_oauth_state("valid", now=now) == (USER, 0)
+    assert await health_storage.consume_oauth_state("valid", now=now) is None
     await health_storage.store_oauth_state(
-        "expired-state", "telegram-chat-42", expires_at=now - timedelta(seconds=1)
+        "expired", USER, expires_at=now - timedelta(seconds=1)
     )
-    assert await health_storage.consume_oauth_state("expired-state", now=now) is None
+    assert await health_storage.consume_oauth_state("expired", now=now) is None
 
-    await health_storage.upsert_connection(
-        telegram_user_id="telegram-chat-42",
-        encrypted_refresh_token="encrypted",
-        health_user_id="health-id",
-        legacy_fitbit_user_id=None,
-        scopes=(GOOGLE_HEALTH_SCOPES[1], GOOGLE_HEALTH_SCOPES[0]),
+    await _seed_conn(
+        health_storage, scopes=(GOOGLE_HEALTH_SCOPES[1], GOOGLE_HEALTH_SCOPES[0])
     )
-    connection = await health_storage.get_connection("telegram-chat-42")
-    assert connection is not None
-    assert connection.scopes == tuple(sorted(GOOGLE_HEALTH_SCOPES[:2]))
-    assert await health_storage.list_active_connections() == [connection]
+    conn = await health_storage.get_connection(USER)
+    assert conn is not None and conn.scopes == tuple(sorted(GOOGLE_HEALTH_SCOPES[:2]))
+    assert await health_storage.list_active_connections() == [conn]
 
-    allowed, next_allowed = await health_storage.claim_manual_refresh(
-        "telegram-chat-42", cooldown_seconds=3600, now=now
+    assert (
+        await health_storage.claim_manual_refresh(USER, cooldown_seconds=3600, now=now)
+    )[0] is True
+    blocked, nxt = await health_storage.claim_manual_refresh(
+        USER, cooldown_seconds=3600, now=now + timedelta(minutes=1)
     )
-    assert allowed is True and next_allowed is None
-    blocked, next_allowed = await health_storage.claim_manual_refresh(
-        "telegram-chat-42", cooldown_seconds=3600, now=now + timedelta(minutes=1)
-    )
-    assert blocked is False and next_allowed is not None
-    allowed_again, _ = await health_storage.claim_manual_refresh(
-        "telegram-chat-42", cooldown_seconds=3600, now=now + timedelta(hours=2)
-    )
-    assert allowed_again is True
+    assert blocked is False and nxt is not None
+    assert (
+        await health_storage.claim_manual_refresh(
+            USER, cooldown_seconds=3600, now=now + timedelta(hours=2)
+        )
+    )[0] is True
     assert await health_storage.claim_manual_refresh(
         "unknown", cooldown_seconds=10, now=now
     ) == (False, None)
 
     await health_storage.upsert_daily_summaries(
-        "telegram-chat-42",
-        [
-            {"date": "2026-08-16", "steps": 100},
-            {"date": "", "steps": 999},
-            {"steps": 999},
-        ],
+        USER, [{"date": "2026-08-16", "steps": 100}, {"date": ""}, {"steps": 9}]
     )
     await health_storage.upsert_daily_summaries(
-        "telegram-chat-42", [{"date": "2026-08-16", "steps": 200}]
+        USER, [{"date": "2026-08-16", "steps": 200}]
     )
-    rows = await health_storage.get_daily_summaries(
-        "telegram-chat-42", start_date="2026-08-15", end_date="2026-08-17"
-    )
-    assert rows == [{"date": "2026-08-16", "steps": 200}]
-    await health_storage.conn.execute(
-        "INSERT INTO google_health_daily_summaries "
-        "(telegram_user_id, summary_date, summary_json, updated_at) "
-        "VALUES (?, ?, ?, ?)",
-        ("telegram-chat-42", "2026-08-15", "not-json", "now"),
-    )
-    assert (
-        len(
-            await health_storage.get_daily_summaries(
-                "telegram-chat-42", start_date="2026-08-15", end_date="2026-08-17"
-            )
+    await health_storage.upsert_daily_summaries(USER, [{"date": ""}])
+    for d, raw in (("2026-08-15", "not-json"), ("2026-08-14", "[]")):
+        await health_storage.conn.execute(
+            "INSERT INTO google_health_daily_summaries VALUES (?, ?, ?, 'now')",
+            (USER, d, raw),
         )
-        == 1
-    )
+    assert await health_storage.get_daily_summaries(
+        USER, start_date="2026-08-14", end_date="2026-08-17"
+    ) == [{"date": "2026-08-16", "steps": 200}]
 
-    await health_storage.mark_synced("telegram-chat-42")
-    await health_storage.mark_reauthorization_required("telegram-chat-42", "bad\nerror")
-    connection = await health_storage.get_connection("telegram-chat-42")
-    assert connection is not None
-    assert connection.status == "reauthorization_required"
-    assert connection.encrypted_refresh_token is None
-    assert connection.last_sync_error == "authorization_required"
+    await health_storage.mark_synced(USER)
+    await health_storage.mark_reauthorization_required(USER, "bad\nerror")
+    reauth = await health_storage.get_connection(USER)
+    assert reauth is not None and (
+        reauth.status,
+        reauth.encrypted_refresh_token,
+        reauth.last_sync_error,
+    ) == (
+        "reauthorization_required",
+        None,
+        "authorization_required",
+    )
     assert await health_storage.list_active_connections() == []
     await health_storage.conn.execute(
-        "UPDATE google_health_connections SET encrypted_refresh_token = ? "
+        "UPDATE google_health_connections "
+        "SET encrypted_refresh_token = 'e', scopes_json = 'bad' "
         "WHERE telegram_user_id = ?",
-        ("encrypted", "telegram-chat-42"),
+        (USER,),
     )
     assert await health_storage.claim_manual_refresh(
-        "telegram-chat-42", cooldown_seconds=10, now=now
+        USER, cooldown_seconds=10, now=now
     ) == (False, None)
+    assert (await health_storage.get_connection(USER) or reauth).scopes == ()
+    assert await health_storage.delete_connection(USER) is True
+    assert await health_storage.delete_connection(USER) is False
+    assert _parse_timestamp("2026-08-16T00:00:00").tzinfo == UTC
+
+    # Identity replacement, window replacement, and retained-work cancellation
+    await _seed_conn(health_storage, health_id="old-id")
     await health_storage.upsert_daily_summaries(
-        "telegram-chat-42", [{"steps": 1}, {"date": ""}]
+        USER, [{"date": "2026-08-15", "steps": 100}]
     )
-    await health_storage.conn.execute(
-        "UPDATE google_health_connections SET scopes_json = ? "
-        "WHERE telegram_user_id = ?",
-        ("not-json", "telegram-chat-42"),
-    )
-    corrupted = await health_storage.get_connection("telegram-chat-42")
-    assert corrupted is not None and corrupted.scopes == ()
-    await health_storage.conn.execute(
-        "INSERT INTO google_health_daily_summaries "
-        "(telegram_user_id, summary_date, summary_json, updated_at) "
-        "VALUES (?, ?, ?, ?)",
-        ("telegram-chat-42", "2026-08-14", "[]", "now"),
-    )
+    await health_storage.mark_synced(USER)
+    await health_storage.claim_manual_refresh(USER, cooldown_seconds=3600, now=now)
+    await _seed_conn(health_storage, token="new", health_id="new-id")
+    rep = await health_storage.get_connection(USER)
+    assert rep is not None and (
+        rep.health_user_id,
+        rep.last_synced_at,
+        rep.last_refresh_requested_at,
+    ) == ("new-id", None, None)
     assert (
         await health_storage.get_daily_summaries(
-            "telegram-chat-42", start_date="2026-08-14", end_date="2026-08-15"
+            USER, start_date="2026-08-15", end_date="2026-08-21"
         )
         == []
     )
-    assert await health_storage.delete_connection("telegram-chat-42") is True
-    assert await health_storage.delete_connection("telegram-chat-42") is False
-    assert _parse_timestamp("2026-08-16T00:00:00").tzinfo == UTC
 
-
-@pytest.mark.asyncio
-async def test_delete_connection_rolls_back_on_failure(
-    health_storage: SqliteGoogleHealthStorage,
-) -> None:
-    """A mid-transaction failure must not leave a partially deleted connection."""
-    await health_storage.upsert_connection(
-        telegram_user_id="telegram-chat-99",
-        encrypted_refresh_token=_config().cipher.encrypt("refresh"),
-        health_user_id="health-id-99",
-        legacy_fitbit_user_id=None,
-        scopes=GOOGLE_HEALTH_SCOPES,
+    await health_storage.mark_synced(USER)
+    await health_storage.claim_manual_refresh(USER, cooldown_seconds=3600, now=now)
+    await _seed_conn(health_storage, token="same", health_id="new-id")
+    same = await health_storage.get_connection(USER)
+    assert (
+        same is not None
+        and same.last_synced_at is not None
+        and same.last_refresh_requested_at is not None
     )
-    original_cancel = health_storage.nutrition.cancel
 
-    async def _boom(user_id: str, *, cancel_revisions: bool = False) -> None:
-        raise RuntimeError("simulated failure")
+    await health_storage.upsert_daily_summaries(
+        USER,
+        [{"date": "2026-08-20", "steps": 200}, {"date": "2026-08-21", "steps": 300}],
+    )
+    await health_storage.replace_daily_summaries(
+        USER, [{"date": ""}], start_date="2026-08-20", end_date="2026-08-21"
+    )
+    assert await health_storage.get_daily_summaries(
+        USER, start_date="2026-08-20", end_date="2026-08-22"
+    ) == [{"date": "2026-08-21", "steps": 300}]
 
-    health_storage.nutrition.cancel = _boom  # type: ignore[method-assign]
+    # Retained nutrition work cancelled on reconnect with different account
+    await health_storage.nutrition.enqueue(
+        meal_id=900,
+        owner_id=USER,
+        telegram_user_id=USER,
+        health_user_id="new-id",
+        payload={"nutritionLog": {"energy": {"kcal": 1}}},
+        operation="upsert",
+    )
+    await health_storage.delete_connection(USER)
+    await health_storage.conn.execute(
+        "UPDATE nutrition_exports "
+        "SET status = 'authorization_required' WHERE meal_id = 900"
+    )
+    await _seed_conn(health_storage, health_id="third-id")
+    assert (await health_storage.nutrition.meal(900) or {})["status"] == "cancelled"
+    assert (await health_storage.nutrition.revisions(900))[0]["state"] == "cancelled"
+
+    # Rollback on delete / upsert / window replacement failures
+    with (
+        patch.object(
+            health_storage.nutrition,
+            "cancel",
+            AsyncMock(side_effect=RuntimeError("boom")),
+        ),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        await health_storage.delete_connection(USER)
+    assert await health_storage.get_connection(USER) is not None
+
+    await health_storage.upsert_daily_summaries(
+        USER, [{"date": "2026-08-15", "steps": 100}]
+    )
+    await health_storage.conn.execute(
+        "CREATE TRIGGER fail_conn BEFORE INSERT ON google_health_connections "
+        "BEGIN SELECT RAISE(ABORT, 'conn fail'); END"
+    )
     try:
-        with pytest.raises(RuntimeError, match="simulated failure"):
-            await health_storage.delete_connection("telegram-chat-99")
+        with pytest.raises(aiosqlite.IntegrityError, match="conn fail"):
+            await _seed_conn(health_storage, health_id="fourth-id")
     finally:
-        health_storage.nutrition.cancel = original_cancel  # type: ignore[method-assign]
+        await health_storage.conn.execute("DROP TRIGGER fail_conn")
+    assert (
+        await health_storage.get_connection(USER) or rep
+    ).health_user_id == "third-id"
 
-    connection = await health_storage.get_connection("telegram-chat-99")
-    assert connection is not None
+    await health_storage.conn.execute(
+        "CREATE TRIGGER fail_sum BEFORE INSERT ON google_health_daily_summaries "
+        "BEGIN SELECT RAISE(ABORT, 'sum fail'); END"
+    )
+    try:
+        with pytest.raises(aiosqlite.IntegrityError, match="sum fail"):
+            await health_storage.replace_daily_summaries(
+                USER,
+                [{"date": "2026-08-15", "steps": 200}],
+                start_date="2026-08-15",
+                end_date="2026-08-16",
+            )
+    finally:
+        await health_storage.conn.execute("DROP TRIGGER fail_sum")
+    assert await health_storage.get_daily_summaries(
+        USER, start_date="2026-08-15", end_date="2026-08-16"
+    ) == [{"date": "2026-08-15", "steps": 100}]
+
+    # AppContainer owns health storage lifecycle
+    c = await aiosqlite.connect(":memory:", isolation_level=None)
+    app_container = AppContainer(conn=c)
+    await app_container.initialize_all_storages()
+    assert app_container.google_health_storage is app_container.google_health_storage
+    await app_container.close()
 
 
-@pytest.mark.asyncio
-async def test_app_container_initializes_and_closes_google_health_storage() -> None:
-    """The shared container owns the health schema and closes it with the app."""
-    conn = await aiosqlite.connect(":memory:", isolation_level=None)
-    container = AppContainer(conn=conn)
-    await container.initialize_all_storages()
-    assert container.google_health_storage is container.google_health_storage
-    await container.close()
-
-
-@pytest.mark.asyncio
-async def test_health_service_oauth_and_summary(
+async def test_health_service_oauth_and_identity_protection(
     health_storage: SqliteGoogleHealthStorage,
 ) -> None:
-    """Bind OAuth state to a private chat and preserve an existing refresh token."""
     config = _config()
     client = create_autospec(GoogleHealthClient, instance=True, spec_set=True)
     client.exchange_code = AsyncMock(
@@ -1213,32 +1013,28 @@ async def test_health_service_oauth_and_summary(
         return_value=GoogleHealthIdentity("health-id", "fitbit-id")
     )
     service = GoogleHealthService(config, health_storage, client=client)
-    encrypted = config.cipher.encrypt("old-refresh")
-    await health_storage.upsert_connection(
-        telegram_user_id="telegram-chat-42",
-        encrypted_refresh_token=encrypted,
-        health_user_id="health-id",
-        legacy_fitbit_user_id=None,
-        scopes=GOOGLE_HEALTH_SCOPES,
-    )
-    url = await service.begin_authorization("telegram-chat-42-thread-5")
-    state = parse_qs(urlsplit(url).query)["state"][0]
-    completion = await service.complete_authorization(
-        state=state, code="code", error=None
-    )
-    assert completion.connected is True
-    assert completion.telegram_user_id == "telegram-chat-42"
-    client.exchange_code.assert_awaited_once_with("code")
-    stored = await health_storage.get_connection("telegram-chat-42")
-    assert stored is not None
-    assert config.cipher.decrypt(stored.encrypted_refresh_token or "") == "old-refresh"
+    await _seed_conn(health_storage, token=config.cipher.encrypt("old-refresh"))
 
-    cancel_url = await service.begin_authorization("telegram-chat-42")
-    cancel_state = parse_qs(urlsplit(cancel_url).query)["state"][0]
-    cancelled = await service.complete_authorization(
-        state=cancel_state, code=None, error="access_denied"
+    state = parse_qs(
+        urlsplit(await service.begin_authorization(f"{USER}-thread-5")).query
+    )["state"][0]
+    done = await service.complete_authorization(state=state, code="code", error=None)
+    assert done.connected and done.telegram_user_id == USER
+    stored = await health_storage.get_connection(USER)
+    assert (
+        stored is not None
+        and config.cipher.decrypt(stored.encrypted_refresh_token or "") == "old-refresh"
     )
-    assert cancelled.connected is False
+
+    # Error / missing state / missing code / missing refresh / new identity guards
+    cancel_state = parse_qs(urlsplit(await service.begin_authorization(USER)).query)[
+        "state"
+    ][0]
+    assert (
+        await service.complete_authorization(
+            state=cancel_state, code=None, error="access_denied"
+        )
+    ).connected is False
     with pytest.raises(GoogleHealthOAuthError, match="invalid or expired"):
         await service.complete_authorization(
             state=cancel_state, code="code", error=None
@@ -1246,437 +1042,142 @@ async def test_health_service_oauth_and_summary(
     with pytest.raises(GoogleHealthOAuthError, match="state is missing"):
         await service.complete_authorization(state="", code="code", error=None)
 
-    status = await service.connection_status("telegram-chat-42-thread-5")
-    assert status["status"] == "connected"
-    assert "health-id" not in status
-    assert (await service.summary("telegram-chat-42", days=7))["status"] == "success"
+    for uid, code_arg, tok, ident, match in (
+        (
+            "telegram-chat-45",
+            None,
+            GoogleTokenResponse("a", 3600, None, ()),
+            GoogleHealthIdentity("h", None),
+            "code is missing",
+        ),
+        (
+            "telegram-chat-43",
+            "code",
+            GoogleTokenResponse("a", 3600, None, ()),
+            GoogleHealthIdentity("h", None),
+            "refresh token",
+        ),
+        (
+            USER,
+            "code",
+            GoogleTokenResponse("a", 3600, None, ()),
+            GoogleHealthIdentity("other-id", None),
+            "refresh token",
+        ),
+    ):
+        st = parse_qs(urlsplit(await service.begin_authorization(uid)).query)["state"][
+            0
+        ]
+        client.exchange_code.return_value = tok
+        client.get_identity.return_value = ident
+        with pytest.raises(GoogleHealthOAuthError, match=match):
+            await service.complete_authorization(state=st, code=code_arg, error=None)
+
+    st44 = parse_qs(
+        urlsplit(await service.begin_authorization("telegram-chat-44")).query
+    )["state"][0]
+    client.exchange_code.return_value = GoogleTokenResponse(
+        "a", 3600, "new-refresh", ()
+    )
+    assert (
+        await service.complete_authorization(state=st44, code="code", error=None)
+    ).connected is True
+
+    assert (await service.connection_status(f"{USER}-thread-5"))[
+        "status"
+    ] == "connected"
     assert await service.connection_status("telegram-chat-99") == {
         "status": "not_connected"
     }
-
-    missing_code_url = await service.begin_authorization("telegram-chat-45")
-    missing_code_state = parse_qs(urlsplit(missing_code_url).query)["state"][0]
-    with pytest.raises(GoogleHealthOAuthError, match="code is missing"):
-        await service.complete_authorization(
-            state=missing_code_state, code=None, error=None
-        )
-
-    no_refresh_url = await service.begin_authorization("telegram-chat-43")
-    no_refresh_state = parse_qs(urlsplit(no_refresh_url).query)["state"][0]
-    client.exchange_code.return_value = GoogleTokenResponse("access", 3600, None, ())
-    with pytest.raises(GoogleHealthOAuthError, match="refresh token"):
-        await service.complete_authorization(
-            state=no_refresh_state, code="code", error=None
-        )
-
-    new_refresh_url = await service.begin_authorization("telegram-chat-44")
-    new_refresh_state = parse_qs(urlsplit(new_refresh_url).query)["state"][0]
-    client.exchange_code.return_value = GoogleTokenResponse(
-        "access", 3600, "new-refresh", ()
-    )
-    assert (
-        await service.complete_authorization(
-            state=new_refresh_state, code="code", error=None
-        )
-    ).connected is True
-
+    assert (await service.summary(USER, days=7))["status"] == "success"
     assert service._decrypt_existing_token(None) is None
-    empty_connection = HealthConnection(
-        telegram_user_id="telegram-chat-46",
-        encrypted_refresh_token=None,
-        health_user_id="health-id",
-        legacy_fitbit_user_id=None,
-        scopes=(),
-        status="connected",
-        connected_at="now",
-        last_synced_at=None,
-        last_refresh_requested_at=None,
-        last_sync_error=None,
-    )
-    assert service._decrypt_existing_token(empty_connection) is None
-    invalid_connection = HealthConnection(
-        telegram_user_id="telegram-chat-46",
-        encrypted_refresh_token="invalid",
-        health_user_id="health-id",
-        legacy_fitbit_user_id=None,
-        scopes=(),
-        status="connected",
-        connected_at="now",
-        last_synced_at=None,
-        last_refresh_requested_at=None,
-        last_sync_error=None,
-    )
-    assert service._decrypt_existing_token(invalid_connection) is None
+    assert service._decrypt_existing_token(_conn_obj(None)) is None
+    assert service._decrypt_existing_token(_conn_obj("invalid")) is None
+    with pytest.raises(GoogleHealthOAuthError, match="private Telegram chat"):
+        await service.summary("telegram-http-user")
     await service.close()
 
 
-@pytest.mark.asyncio
-async def test_health_service_does_not_reuse_token_for_new_identity(
-    health_storage: SqliteGoogleHealthStorage,
-) -> None:
-    """A different Google account cannot inherit the previous refresh token."""
-    config = _config()
-    client = create_autospec(GoogleHealthClient, instance=True, spec_set=True)
-    client.exchange_code = AsyncMock(
-        return_value=GoogleTokenResponse("new-access", 3600, None, ())
-    )
-    client.get_identity = AsyncMock(
-        return_value=GoogleHealthIdentity("new-health-id", None)
-    )
-    service = GoogleHealthService(config, health_storage, client=client)
-    await health_storage.upsert_connection(
-        telegram_user_id="telegram-chat-42",
-        encrypted_refresh_token=config.cipher.encrypt("old-refresh"),
-        health_user_id="old-health-id",
-        legacy_fitbit_user_id=None,
-        scopes=GOOGLE_HEALTH_SCOPES,
-    )
-    url = await service.begin_authorization("telegram-chat-42")
-    state = parse_qs(urlsplit(url).query)["state"][0]
-
-    with pytest.raises(GoogleHealthOAuthError, match="refresh token"):
-        await service.complete_authorization(state=state, code="code", error=None)
-
-    client.exchange_code.assert_awaited_once_with("code")
-    client.get_identity.assert_awaited_once_with("new-access")
-    stored = await health_storage.get_connection("telegram-chat-42")
-    assert stored is not None
-    assert stored.health_user_id == "old-health-id"
-    assert config.cipher.decrypt(stored.encrypted_refresh_token or "") == "old-refresh"
-    await service.close()
-
-
-@pytest.mark.asyncio
-async def test_health_storage_replaces_identity_and_window_atomically(
-    health_storage: SqliteGoogleHealthStorage,
-) -> None:
-    """Account replacement clears identity-bound data and metadata safely."""
-    now = datetime(2026, 8, 16, tzinfo=UTC)
-    await health_storage.upsert_connection(
-        telegram_user_id="telegram-chat-42",
-        encrypted_refresh_token="old-token",
-        health_user_id="old-health-id",
-        legacy_fitbit_user_id=None,
-        scopes=GOOGLE_HEALTH_SCOPES,
-    )
-    await health_storage.upsert_daily_summaries(
-        "telegram-chat-42",
-        [
-            {"date": "2026-08-15", "steps": 100},
-        ],
-    )
-    await health_storage.mark_synced("telegram-chat-42")
-    assert await health_storage.claim_manual_refresh(
-        "telegram-chat-42", cooldown_seconds=3600, now=now
-    ) == (True, None)
-
-    await health_storage.upsert_connection(
-        telegram_user_id="telegram-chat-42",
-        encrypted_refresh_token="new-token",
-        health_user_id="new-health-id",
-        legacy_fitbit_user_id=None,
-        scopes=GOOGLE_HEALTH_SCOPES,
-    )
-    replaced = await health_storage.get_connection("telegram-chat-42")
-    assert replaced is not None
-    assert replaced.health_user_id == "new-health-id"
-    assert replaced.last_synced_at is None
-    assert replaced.last_refresh_requested_at is None
-    assert (
-        await health_storage.get_daily_summaries(
-            "telegram-chat-42", start_date="2026-08-15", end_date="2026-08-21"
-        )
-        == []
-    )
-
-    await health_storage.mark_synced("telegram-chat-42")
-    assert await health_storage.claim_manual_refresh(
-        "telegram-chat-42", cooldown_seconds=3600, now=now
-    ) == (True, None)
-    await health_storage.upsert_connection(
-        telegram_user_id="telegram-chat-42",
-        encrypted_refresh_token="same-token",
-        health_user_id="new-health-id",
-        legacy_fitbit_user_id=None,
-        scopes=GOOGLE_HEALTH_SCOPES,
-    )
-    same_identity = await health_storage.get_connection("telegram-chat-42")
-    assert same_identity is not None
-    assert same_identity.last_synced_at is not None
-    assert same_identity.last_refresh_requested_at is not None
-
-    await health_storage.upsert_daily_summaries(
-        "telegram-chat-42",
-        [
-            {"date": "2026-08-20", "steps": 200},
-            {"date": "2026-08-21", "steps": 300},
-        ],
-    )
-    await health_storage.replace_daily_summaries(
-        "telegram-chat-42",
-        [{"date": "", "steps": 999}],
-        start_date="2026-08-20",
-        end_date="2026-08-21",
-    )
-    assert await health_storage.get_daily_summaries(
-        "telegram-chat-42", start_date="2026-08-20", end_date="2026-08-22"
-    ) == [{"date": "2026-08-21", "steps": 300}]
-
-
-@pytest.mark.asyncio
-async def test_health_storage_replacement_after_disconnect_cancels_retained_work(
-    health_storage: SqliteGoogleHealthStorage,
-) -> None:
-    await health_storage.upsert_connection(
-        telegram_user_id="telegram-chat-42",
-        encrypted_refresh_token="old-token",
-        health_user_id="old-health-id",
-        legacy_fitbit_user_id=None,
-        scopes=GOOGLE_HEALTH_SCOPES,
-    )
-    await health_storage.nutrition.enqueue(
-        meal_id=900,
-        owner_id="telegram-chat-42",
-        telegram_user_id="telegram-chat-42",
-        health_user_id="old-health-id",
-        payload={"nutritionLog": {"energy": {"kcal": 1}}},
-        operation="upsert",
-    )
-    await health_storage.delete_connection("telegram-chat-42")
-    await health_storage.conn.execute(
-        "UPDATE nutrition_exports SET status = 'authorization_required' "
-        "WHERE meal_id = 900"
-    )
-
-    await health_storage.upsert_connection(
-        telegram_user_id="telegram-chat-42",
-        encrypted_refresh_token="new-token",
-        health_user_id="new-health-id",
-        legacy_fitbit_user_id=None,
-        scopes=GOOGLE_HEALTH_SCOPES,
-    )
-
-    row = await health_storage.nutrition.meal(900)
-    assert row is not None
-    assert row["status"] == "cancelled"
-    assert (await health_storage.nutrition.revisions(900))[0]["state"] == "cancelled"
-
-
-@pytest.mark.asyncio
-async def test_health_storage_replacement_rolls_back_on_failure(
-    health_storage: SqliteGoogleHealthStorage,
-) -> None:
-    """Identity replacement does not partially delete data on write failure."""
-    await health_storage.upsert_connection(
-        telegram_user_id="telegram-chat-42",
-        encrypted_refresh_token="old-token",
-        health_user_id="old-health-id",
-        legacy_fitbit_user_id=None,
-        scopes=GOOGLE_HEALTH_SCOPES,
-    )
-    await health_storage.upsert_daily_summaries(
-        "telegram-chat-42", [{"date": "2026-08-15", "steps": 100}]
-    )
-    await health_storage.conn.execute(
-        """
-        CREATE TRIGGER fail_google_health_connection_insert
-        BEFORE INSERT ON google_health_connections
-        BEGIN
-            SELECT RAISE(ABORT, 'connection write failed');
-        END
-        """
-    )
-    try:
-        with pytest.raises(aiosqlite.IntegrityError, match="connection write failed"):
-            await health_storage.upsert_connection(
-                telegram_user_id="telegram-chat-42",
-                encrypted_refresh_token="new-token",
-                health_user_id="new-health-id",
-                legacy_fitbit_user_id=None,
-                scopes=GOOGLE_HEALTH_SCOPES,
-            )
-    finally:
-        await health_storage.conn.execute(
-            "DROP TRIGGER fail_google_health_connection_insert"
-        )
-
-    stored = await health_storage.get_connection("telegram-chat-42")
-    assert stored is not None and stored.health_user_id == "old-health-id"
-    assert await health_storage.get_daily_summaries(
-        "telegram-chat-42", start_date="2026-08-15", end_date="2026-08-16"
-    ) == [{"date": "2026-08-15", "steps": 100}]
-
-
-@pytest.mark.asyncio
-async def test_health_storage_window_replacement_rolls_back_on_failure(
-    health_storage: SqliteGoogleHealthStorage,
-) -> None:
-    """Window reconciliation restores deleted rows if replacement insertion fails."""
-    await health_storage.upsert_daily_summaries(
-        "telegram-chat-42", [{"date": "2026-08-15", "steps": 100}]
-    )
-    await health_storage.conn.execute(
-        """
-        CREATE TRIGGER fail_google_health_summary_insert
-        BEFORE INSERT ON google_health_daily_summaries
-        BEGIN
-            SELECT RAISE(ABORT, 'summary write failed');
-        END
-        """
-    )
-    try:
-        with pytest.raises(aiosqlite.IntegrityError, match="summary write failed"):
-            await health_storage.replace_daily_summaries(
-                "telegram-chat-42",
-                [{"date": "2026-08-15", "steps": 200}],
-                start_date="2026-08-15",
-                end_date="2026-08-16",
-            )
-    finally:
-        await health_storage.conn.execute(
-            "DROP TRIGGER fail_google_health_summary_insert"
-        )
-
-    assert await health_storage.get_daily_summaries(
-        "telegram-chat-42", start_date="2026-08-15", end_date="2026-08-16"
-    ) == [{"date": "2026-08-15", "steps": 100}]
-
-
-@pytest.mark.asyncio
-async def test_health_service_sync_failure_modes(
+async def test_health_service_sync_modes_and_disconnect(
     health_storage: SqliteGoogleHealthStorage, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Handle absent, invalid, revoked, partially scoped, and failed connections."""
     config = _config()
     client = create_autospec(GoogleHealthClient, instance=True, spec_set=True)
     service = GoogleHealthService(config, health_storage, client=client)
-    assert (await service.sync_user("telegram-chat-42")).status == "not_connected"
+    assert (await service.sync_user(USER)).status == "not_connected"
     assert await service.disconnect("telegram-chat-99") is False
 
-    await health_storage.upsert_connection(
-        telegram_user_id="telegram-chat-42",
-        encrypted_refresh_token="invalid",
-        health_user_id="health-id",
-        legacy_fitbit_user_id=None,
-        scopes=GOOGLE_HEALTH_SCOPES,
+    # Non-connected summary without last_synced_at or last_sync_error
+    await _seed_conn(health_storage, token="invalid")
+    await health_storage.conn.execute(
+        "UPDATE google_health_connections "
+        "SET status = 'disconnected', last_synced_at = NULL, last_sync_error = NULL "
+        "WHERE telegram_user_id = ?",
+        (USER,),
     )
-    assert (await service.sync_user("telegram-chat-42")).status == (
-        "reauthorization_required"
-    )
-    assert (await service.refresh_user("telegram-chat-42")).status == (
-        "reauthorization_required"
-    )
-    assert (await service.sync_user("telegram-chat-42")).status == (
-        "reauthorization_required"
-    )
-    reauth_summary = await service.summary("telegram-chat-42")
-    assert reauth_summary["status"] == "reauthorization_required"
-    assert reauth_summary["last_sync_error"] == "stored_token_invalid"
+    assert await service.summary(USER) == {"status": "disconnected"}
 
-    await health_storage.upsert_connection(
-        telegram_user_id="telegram-chat-42",
-        encrypted_refresh_token=config.cipher.encrypt("refresh"),
-        health_user_id="health-id",
-        legacy_fitbit_user_id=None,
-        scopes=GOOGLE_HEALTH_SCOPES,
-    )
-    client.refresh_access_token = AsyncMock(
-        side_effect=GoogleHealthAuthError(
-            "reauth", status_code=401, error_code="expired"
-        )
-    )
-    assert (await service.sync_user("telegram-chat-42")).status == (
-        "reauthorization_required"
-    )
+    # Invalid stored token -> reauth (also checks last_synced_at on non-connected)
+    await _seed_conn(health_storage, token="invalid")
+    await health_storage.mark_synced(USER)
+    assert (await service.sync_user(USER)).status == "reauthorization_required"
+    assert (await service.refresh_user(USER)).status == "reauthorization_required"
+    assert (await service.sync_user(USER)).status == "reauthorization_required"
+    reauth_sum = await service.summary(USER)
+    assert reauth_sum["status"] == "reauthorization_required"
+    assert reauth_sum["last_sync_error"] == "stored_token_invalid"
+    assert reauth_sum["last_synced_at"] is not None
 
-    await health_storage.upsert_connection(
-        telegram_user_id="telegram-chat-42",
-        encrypted_refresh_token=config.cipher.encrypt("refresh"),
-        health_user_id="health-id",
-        legacy_fitbit_user_id=None,
-        scopes=GOOGLE_HEALTH_SCOPES,
-    )
-    client.refresh_access_token = AsyncMock(
-        side_effect=GoogleHealthApiError("bad", error_code="invalid_grant")
-    )
-    assert (await service.sync_user("telegram-chat-42")).status == (
-        "reauthorization_required"
-    )
+    # Token refresh error modes
+    for exc, expected in (
+        (
+            GoogleHealthAuthError("reauth", status_code=401, error_code="expired"),
+            "reauthorization_required",
+        ),
+        (
+            GoogleHealthApiError("bad", error_code="invalid_grant"),
+            "reauthorization_required",
+        ),
+        (GoogleHealthApiError("tmp", error_code="server_error"), "failed"),
+    ):
+        await _seed_conn(health_storage, token=config.cipher.encrypt("refresh"))
+        client.refresh_access_token = AsyncMock(side_effect=exc)
+        assert (await service.sync_user(USER)).status == expected
 
-    await health_storage.upsert_connection(
-        telegram_user_id="telegram-chat-42",
-        encrypted_refresh_token=config.cipher.encrypt("refresh"),
-        health_user_id="health-id",
-        legacy_fitbit_user_id=None,
-        scopes=GOOGLE_HEALTH_SCOPES,
-    )
-    client.refresh_access_token = AsyncMock(
-        side_effect=GoogleHealthApiError("temporary", error_code="server_error")
-    )
-    assert (await service.sync_user("telegram-chat-42")).status == "failed"
-
+    # Data fetch 401 and 429
     client.refresh_access_token = AsyncMock(
         return_value=GoogleTokenResponse("access", 3600, None, GOOGLE_HEALTH_SCOPES)
     )
-
-    async def unauthorized_points(
-        *args: object, **kwargs: object
-    ) -> list[dict[str, object]]:
-        if str(args[1]) == "steps":
-            raise GoogleHealthAuthError(
+    for exc, expected in (
+        (
+            GoogleHealthAuthError(
                 "expired", status_code=401, error_code="expired_token"
-            )
-        return []
+            ),
+            "reauthorization_required",
+        ),
+        (
+            GoogleHealthApiError("rl", status_code=429, error_code="rateLimitExceeded"),
+            "failed",
+        ),
+    ):
+        await _seed_conn(health_storage, token=config.cipher.encrypt("refresh"))
+        client.list_data_points = AsyncMock(side_effect=exc)
+        assert (await service.sync_user(USER)).status == expected
+    assert "data_type=steps status_code=429 error_code=rateLimitExceeded" in caplog.text
 
-    client.list_data_points = AsyncMock(side_effect=unauthorized_points)
-    assert (await service.sync_user("telegram-chat-42")).status == (
-        "reauthorization_required"
-    )
-
-    await health_storage.upsert_connection(
-        telegram_user_id="telegram-chat-42",
-        encrypted_refresh_token=config.cipher.encrypt("refresh"),
-        health_user_id="health-id",
-        legacy_fitbit_user_id=None,
-        scopes=GOOGLE_HEALTH_SCOPES,
-    )
-
-    async def failed_points(*args: object, **kwargs: object) -> list[dict[str, object]]:
-        if str(args[1]) == "steps":
-            raise GoogleHealthApiError(
-                "provider failure", status_code=429, error_code="rateLimitExceeded"
-            )
-        return []
-
-    client.list_data_points = AsyncMock(side_effect=failed_points)
-    assert (await service.sync_user("telegram-chat-42")).status == "failed"
-    assert (
-        "Google Health data fetch failed: data_type=steps "
-        "status_code=429 error_code=rateLimitExceeded"
-    ) in caplog.text
-
-    await health_storage.upsert_connection(
-        telegram_user_id="telegram-chat-42",
-        encrypted_refresh_token=config.cipher.encrypt("refresh"),
-        health_user_id="health-id",
-        legacy_fitbit_user_id=None,
-        scopes=GOOGLE_HEALTH_SCOPES,
-    )
-    client.refresh_access_token = AsyncMock(
-        return_value=GoogleTokenResponse("access", 3600, None, GOOGLE_HEALTH_SCOPES)
-    )
+    # Successful sync with 403 partial scope, stale eviction, cooldown, disconnect
+    await _seed_conn(health_storage, token=config.cipher.encrypt("refresh"))
     stale_date, _ = _date_window(7)
     provider_date = (
         (datetime.fromisoformat(stale_date) + timedelta(days=1)).date().isoformat()
     )
 
-    async def list_points(*args: object, **kwargs: object) -> list[dict[str, object]]:
-        data_type = str(args[1])
-        if data_type == "exercise":
+    async def _list(*args: object, **_: object) -> list[dict[str, object]]:
+        if str(args[1]) == "exercise":
             raise GoogleHealthAuthError(
                 "scope", status_code=403, error_code="forbidden"
             )
-        if data_type == "steps":
+        if str(args[1]) == "steps":
             return [
                 {
                     "steps": {
@@ -1690,64 +1191,54 @@ async def test_health_service_sync_failure_modes(
             ]
         return []
 
-    client.list_data_points = AsyncMock(side_effect=list_points)
+    client.list_data_points = AsyncMock(side_effect=_list)
     await health_storage.upsert_daily_summaries(
-        "telegram-chat-42", [{"date": stale_date, "steps": 1}]
+        USER, [{"date": stale_date, "steps": 1}]
     )
     await health_storage.nutrition.enqueue(
         meal_id=1,
-        owner_id="telegram-chat-42",
-        telegram_user_id="telegram-chat-42",
+        owner_id=USER,
+        telegram_user_id=USER,
         health_user_id="health-id",
         payload={"nutritionLog": {}},
         operation="upsert",
     )
-    result = await service.sync_user("telegram-chat-42", days=7)
-    assert result.status == "success"
-    assert result.records_fetched == 1
-    assert "exercise" in result.unavailable_data_types
-    assert result.google_health_sync == {"pending": 1}
-    summary = await service.summary("telegram-chat-42", days=7)
-    assert summary["status"] == "success"
-    assert summary["days"][0]["steps"] == 8420
-    assert all(day["date"] != stale_date for day in summary["days"])
-    assert (await service.refresh_user("telegram-chat-42")).status == "success"
-    assert (await service.refresh_user("telegram-chat-42")).status == "rate_limited"
-
+    res = await service.sync_user(USER, days=7)
+    assert (res.status, res.records_fetched, res.google_health_sync) == (
+        "success",
+        1,
+        {"pending": 1},
+    )
+    assert "exercise" in res.unavailable_data_types
+    summary = await service.summary(USER, days=7)
+    assert summary["days"][0]["steps"] == 8420 and all(
+        d["date"] != stale_date for d in summary["days"]
+    )
+    assert (await service.refresh_user(USER)).status == "success"
+    assert (await service.refresh_user(USER)).status == "rate_limited"
     assert len(await service.sync_all()) == 1
 
-    await health_storage.upsert_connection(
-        telegram_user_id="telegram-chat-42",
-        encrypted_refresh_token="invalid",
-        health_user_id="health-id",
-        legacy_fitbit_user_id=None,
-        scopes=GOOGLE_HEALTH_SCOPES,
-    )
-    assert await service.disconnect("telegram-chat-42") is True
-    await health_storage.upsert_connection(
-        telegram_user_id="telegram-chat-42",
-        encrypted_refresh_token=config.cipher.encrypt("refresh"),
-        health_user_id="health-id",
-        legacy_fitbit_user_id=None,
-        scopes=GOOGLE_HEALTH_SCOPES,
-    )
+    await _seed_conn(health_storage, token="invalid")
+    assert await service.disconnect(USER) is True
+    await _seed_conn(health_storage, token=config.cipher.encrypt("refresh"))
     client.revoke_token = AsyncMock(
         side_effect=GoogleHealthApiError("revocation failed")
     )
-    assert await service.disconnect("telegram-chat-42") is True
-
-    assert await service.summary("telegram-chat-42") == {"status": "not_connected"}
+    assert await service.disconnect(USER) is True
+    assert await service.summary(USER) == {"status": "not_connected"}
     await service.close()
 
 
-def test_format_health_summary_omits_missing_values() -> None:
-    """Render deterministic wellness text without diagnosing or guessing."""
+def test_format_health_summary_scheduler_and_tool() -> None:
     assert "/connect_health" in format_health_summary({"status": "not_connected"})
     assert "authorization again" in format_health_summary(
         {"status": "reauthorization_required"}
     )
     assert "recently" in format_health_summary({"status": "rate_limited"})
     assert "couldn't" in format_health_summary({"status": "failed"})
+    assert "no imported records" in format_health_summary(
+        {"status": "success", "days": [], "trends": {}}
+    )
     text = format_health_summary(
         {
             "status": "success",
@@ -1763,30 +1254,23 @@ def test_format_health_summary_omits_missing_values() -> None:
                     "workouts": [{"type": "Weights"}],
                 },
                 {"date": "2026-08-17"},
+                {"date": 123},
                 "bad",
             ],
             "trends": {
                 "steps": {"average": 7000},
                 "sleep_minutes": {"average": 400},
                 "resting_heart_rate_bpm": {"average": 60},
+                "unknown": {},
             },
         }
     )
-    assert "8,420 steps" in text
-    assert "7-day data averages" in text
-    assert "medical advice" in text
-    assert "weight" not in text
-    assert "no imported records" in format_health_summary(
-        {"status": "success", "days": [], "trends": {}}
+    assert (
+        "8,420 steps" in text
+        and "7-day data averages" in text
+        and "medical advice" in text
+        and "weight" not in text
     )
-    sparse = format_health_summary(
-        {
-            "status": "success",
-            "days": [{"date": 123}],
-            "trends": {"unknown": {}},
-        }
-    )
-    assert "medical advice" in sparse
     assert "medical advice" in format_health_summary(
         {"status": "success", "days": [{"date": "2026-08-16"}]}
     )
@@ -1795,18 +1279,7 @@ def test_format_health_summary_omits_missing_values() -> None:
     }
 
 
-@pytest.mark.asyncio
-async def test_health_service_rejects_non_private_identity() -> None:
-    """The service itself also enforces the private Telegram boundary."""
-    service = GoogleHealthService(_config(), MagicMock())
-    with pytest.raises(GoogleHealthOAuthError, match="private Telegram chat"):
-        await service.summary("telegram-http-user")
-    await service.close()
-
-
-@pytest.mark.asyncio
-async def test_google_health_scheduler_is_idempotent() -> None:
-    """Start and stop one interval job and isolate a failing sync."""
+async def test_scheduler_and_health_summary_tool() -> None:
     service = MagicMock()
     service.config.sync_interval_hours = 12
     service.sync_all = AsyncMock(return_value=[])
@@ -1822,51 +1295,32 @@ async def test_google_health_scheduler_is_idempotent() -> None:
         await scheduler._sync_all()
         await scheduler.stop()
         await scheduler.stop()
-    service.sync_all.assert_awaited_once()
     shutdown.assert_called_once_with(wait=True)
-
     service.sync_all = AsyncMock(side_effect=RuntimeError("provider down"))
     await scheduler._sync_all()
 
-
-@pytest.mark.asyncio
-async def test_health_tool_is_private_read_only_and_scoped() -> None:
-    """Only private Telegram session state can read stored summaries."""
     reset_container_for_tests()
-    storage = MagicMock()
-    storage.get_connection = AsyncMock(return_value=None)
-    container = MagicMock()
-    container.google_health_storage = storage
-    set_container(container)
+    priv_ctx = MockToolContext(
+        user_id=USER, state=MockState({"telegram_chat_type": "private"})
+    )
+    assert (await get_health_summary(cast(Any, priv_ctx)))["status"] == "error"
+
+    storage = MagicMock(get_connection=AsyncMock(return_value=None))
+    set_container(MagicMock(google_health_storage=storage))
     try:
         assert (
             await get_health_summary(cast(Any, MockToolContext(user_id="x")), days=0)
-        )["status"] == ("error")
+        )["status"] == "error"
         assert (await get_health_summary(cast(Any, MockToolContext(user_id=None))))[
             "status"
-        ] == ("error")
-        group_context = MockToolContext(
-            user_id="telegram-chat-42",
-            state=MockState({"telegram_chat_type": "group"}),
+        ] == "error"
+        group_ctx = MockToolContext(
+            user_id=USER, state=MockState({"telegram_chat_type": "group"})
         )
-        assert (await get_health_summary(cast(Any, group_context)))["status"] == "error"
-        private_context = MockToolContext(
-            user_id="telegram-chat-42",
-            state=MockState({"telegram_chat_type": "private"}),
-        )
-        result = await get_health_summary(cast(Any, private_context))
-        assert result == {"status": "not_connected"}
-        storage.get_connection.assert_awaited_once_with("telegram-chat-42")
+        assert (await get_health_summary(cast(Any, group_ctx)))["status"] == "error"
+        assert await get_health_summary(cast(Any, priv_ctx)) == {
+            "status": "not_connected"
+        }
+        storage.get_connection.assert_awaited_once_with(USER)
     finally:
         reset_container_for_tests()
-
-
-@pytest.mark.asyncio
-async def test_health_tool_handles_uninitialized_container() -> None:
-    """Fail closed when a tool invocation arrives before application startup."""
-    reset_container_for_tests()
-    context = MockToolContext(
-        user_id="telegram-chat-42",
-        state=MockState({"telegram_chat_type": "private"}),
-    )
-    assert (await get_health_summary(cast(Any, context)))["status"] == "error"

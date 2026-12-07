@@ -9,10 +9,7 @@ import re
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING
 
-from blacki.models.capabilities import (
-    CatalogCapabilitiesResolver,
-    ModelCapabilities,
-)
+from blacki.models.capabilities import CatalogCapabilitiesResolver, ModelCapabilities
 from blacki.models.catalog import get_model, normalize_model_id
 from blacki.models.inference import (
     InferenceProfile,
@@ -54,18 +51,28 @@ _REASONING_LABELS = {
     "xhigh": "XHigh",
     "max": "Max",
 }
+_EXACT_CALLBACKS = {
+    _SETTINGS_THINKING: "thinking",
+    _SETTINGS_BACK: "back",
+    _SETTINGS_RESET: "reset",
+}
+_PREFIX_CALLBACKS = (
+    ("mod:", "model"),
+    (_SETTINGS_MODEL_PREFIX, "model"),
+    (_SETTINGS_REASONING_PREFIX, "reasoning"),
+)
 
 ProfileLoader = Callable[[int | str], Awaitable[InferenceProfile]]
 
 
-class SettingsMenu:
-    """Inline-keyboard settings UI for choosing model and reasoning effort.
+def _back_button_row() -> list[InlineKeyboardButton]:
+    return [
+        InlineKeyboardButton(text="⬅️ Back to settings", callback_data=_SETTINGS_BACK)
+    ]
 
-    Owns no Telegram transport or session state of its own: it renders and
-    reacts to the `/model` and `/thinking` settings panels via an API client
-    obtained from ``api_provider`` and a chat's inference profile obtained
-    from ``load_profile``.
-    """
+
+class SettingsMenu:
+    """Inline-keyboard settings UI for choosing model and reasoning effort."""
 
     def __init__(
         self,
@@ -93,24 +100,20 @@ class SettingsMenu:
         self, chat_id: int, message_thread_id: int | None
     ) -> None:
         """Send the compact model-and-thinking settings panel."""
-        profile = await self._load_profile(chat_id)
-        text, reply_markup = self._build_model_menu(profile)
+        text, markup = self._build_model_menu(await self._load_profile(chat_id))
         await self._send_menu(
-            chat_id, message_thread_id, text, reply_markup, "Failed to send model menu"
+            chat_id, message_thread_id, text, markup, "Failed to send model menu"
         )
 
     async def send_thinking_menu(
         self, chat_id: int, message_thread_id: int | None
     ) -> None:
         """Send the reasoning-effort menu for the effective model."""
-        profile = await self._load_profile(chat_id)
-        text, reply_markup = await self._build_thinking_menu(profile)
+        text, markup = await self._build_thinking_menu(
+            await self._load_profile(chat_id)
+        )
         await self._send_menu(
-            chat_id,
-            message_thread_id,
-            text,
-            reply_markup,
-            "Failed to send thinking menu",
+            chat_id, message_thread_id, text, markup, "Failed to send thinking menu"
         )
 
     async def _send_menu(
@@ -142,45 +145,12 @@ class SettingsMenu:
         updates: dict[str, str | None] = {"model": selected, "reasoning": None}
         base_profile: InferenceProfile | None = None
         if selected is not None:
-            if not _OPENAI_MODEL_ID.fullmatch(selected):
-                await self._send_model_result(
-                    chat_id,
-                    message_thread_id,
-                    f"Enter an OpenAI model ID. {_MODEL_USAGE}",
-                )
+            error, base_profile = await self._prepare_openai_selection(
+                chat_id, selected, updates
+            )
+            if error is not None:
+                await self._send_model_result(chat_id, message_thread_id, error)
                 return
-            if not os.getenv("OPENAI_API_KEY", "").strip():
-                await self._send_model_result(
-                    chat_id, message_thread_id, _OPENAI_NOT_CONFIGURED
-                )
-                return
-            adapter = self._openai_model()
-            if adapter is None:
-                await self._send_model_result(
-                    chat_id,
-                    message_thread_id,
-                    "This bot uses a different provider. Configure an OpenAI "
-                    "deployment model to select OpenAI models in chat.",
-                )
-                return
-            if get_model(selected) is None:
-                base_profile = await self._load_profile(chat_id)
-                try:
-                    await adapter.verify_chat_model(selected)
-                except ProviderError as exc:
-                    if exc.status in {400, 403, 404, 422}:
-                        text = (
-                            f"OpenAI could not use {selected} for chat. Check the "
-                            "model ID, API access, and Responses API support."
-                        )
-                    else:
-                        text = (
-                            f"Blacki could not verify {selected} with OpenAI. "
-                            "Check the API key or try again."
-                        )
-                    await self._send_model_result(chat_id, message_thread_id, text)
-                    return
-                updates["verified_openai_model"] = selected
 
         try:
             await update_inference_profile(
@@ -197,18 +167,52 @@ class SettingsMenu:
             logger.exception("Failed to save Telegram model selection")
             text = "Could not save settings. Please try again."
         else:
-            effective = self._effective_model(InferenceProfile(model=selected))
-            display_name = self._model_display_name(effective)
+            display = self._model_display_name(
+                self._effective_model(InferenceProfile(model=selected))
+            )
             text = (
-                f"Model saved for the next turn: {display_name}\n"
+                f"Model saved for the next turn: {display}\n"
                 "Conversation history is preserved. Thinking uses the default setting."
             )
         await self._send_model_result(chat_id, message_thread_id, text)
 
+    async def _prepare_openai_selection(
+        self, chat_id: int, selected: str, updates: dict[str, str | None]
+    ) -> tuple[str | None, InferenceProfile | None]:
+        if not _OPENAI_MODEL_ID.fullmatch(selected):
+            return f"Enter an OpenAI model ID. {_MODEL_USAGE}", None
+        if not os.getenv("OPENAI_API_KEY", "").strip():
+            return _OPENAI_NOT_CONFIGURED, None
+        adapter = self._openai_model()
+        if adapter is None:
+            return (
+                "This bot uses a different provider. Configure an OpenAI "
+                "deployment model to select OpenAI models in chat.",
+                None,
+            )
+        if get_model(selected) is not None:
+            return None, None
+        base_profile = await self._load_profile(chat_id)
+        try:
+            await adapter.verify_chat_model(selected)
+        except ProviderError as exc:
+            if exc.status in {400, 403, 404, 422}:
+                return (
+                    f"OpenAI could not use {selected} for chat. Check the "
+                    "model ID, API access, and Responses API support.",
+                    None,
+                )
+            return (
+                f"Blacki could not verify {selected} with OpenAI. "
+                "Check the API key or try again.",
+                None,
+            )
+        updates["verified_openai_model"] = selected
+        return None, base_profile
+
     async def _send_model_result(
         self, chat_id: int, message_thread_id: int | None, text: str
     ) -> None:
-        """Report command results without confusing delivery and save failures."""
         try:
             await self._api.send_message(
                 chat_id=chat_id, text=text, message_thread_id=message_thread_id
@@ -220,17 +224,13 @@ class SettingsMenu:
     def _chunk_buttons(
         buttons: Sequence[InlineKeyboardButton], per_row: int = 2
     ) -> list[list[InlineKeyboardButton]]:
-        """Group flat buttons into keyboard rows of a fixed width."""
         return [list(buttons[i : i + per_row]) for i in range(0, len(buttons), per_row)]
 
     def _build_model_menu(
         self, profile: InferenceProfile
     ) -> tuple[str, InlineKeyboardMarkup]:
-        """Build the model menu without performing network I/O."""
-        effective_model = self._effective_model(profile)
-        current_display_name = self._model_display_name(effective_model)
+        current_display_name = self._model_display_name(self._effective_model(profile))
         current_thinking = self._reasoning_display(profile)
-
         buttons = [
             [
                 InlineKeyboardButton(
@@ -244,7 +244,6 @@ class SettingsMenu:
                 )
             ],
         ]
-
         text = format_for_telegram(
             "⚙️ **Inference settings**\n\n"
             f"Model: **{current_display_name}**\n"
@@ -257,10 +256,8 @@ class SettingsMenu:
     async def _build_thinking_menu(
         self, profile: InferenceProfile
     ) -> tuple[str, InlineKeyboardMarkup]:
-        """Build a capability-aware reasoning menu."""
         effective_model = self._effective_model(profile)
         capability = await self._resolve_capabilities(effective_model)
-        options = self._reasoning_options(capability)
         current = self._reasoning_display(profile)
 
         reasoning_buttons = [
@@ -268,16 +265,9 @@ class SettingsMenu:
                 text=f"{label}{' ✓' if label == current else ''}",
                 callback_data=f"{_SETTINGS_REASONING_PREFIX}{value}",
             )
-            for value, label in options
+            for value, label in self._reasoning_options(capability)
         ]
-        buttons = self._chunk_buttons(reasoning_buttons)
-        buttons.append(
-            [
-                InlineKeyboardButton(
-                    text="⬅️ Back to settings", callback_data=_SETTINGS_BACK
-                )
-            ]
-        )
+        buttons = [*self._chunk_buttons(reasoning_buttons), _back_button_row()]
 
         if capability is None or capability.reasoning is None:
             note = (
@@ -298,12 +288,10 @@ class SettingsMenu:
 
     async def handle_callback(self, query: CallbackQuery) -> None:
         """Handle a settings callback query (model, thinking, back, or reset)."""
-        data = query.data or ""
-        action, value = self._parse_settings_callback(data)
+        action, value = self._parse_settings_callback(query.data or "")
         if action is None:
             await self._api.answer_callback_query(query.id, text="Unknown action")
             return
-
         if action == "model" and value != "m_default":
             await self._api.answer_callback_query(
                 query.id, text="Model preset expired. Use /model <model-id>."
@@ -314,7 +302,6 @@ class SettingsMenu:
                 query.id, text="Unknown thinking option"
             )
             return
-
         if query.message is None:
             await self._api.answer_callback_query(query.id, text="Settings expired")
             return
@@ -329,9 +316,7 @@ class SettingsMenu:
                 capability = await self._resolve_capabilities(
                     self._effective_model(profile)
                 )
-                supported = {
-                    option for option, _ in self._reasoning_options(capability)
-                }
+                supported = {opt for opt, _ in self._reasoning_options(capability)}
                 if value not in supported:
                     await self._edit_error(
                         query,
@@ -339,40 +324,27 @@ class SettingsMenu:
                         "That thinking option is not available for this model.",
                     )
                     return
-                reasoning = self._reasoning_config(value)
                 await update_inference_profile(
                     storage,
                     str(chat_id),
-                    {"reasoning": reasoning},
+                    {"reasoning": self._reasoning_config(value)},
                     base_profile=profile,
                 )
                 await self._edit_model_menu(query, chat_id)
-                return
-
-            if action in {"reset", "model"}:
+            elif action in {"reset", "model"}:
                 await update_inference_profile(
-                    storage,
-                    str(chat_id),
-                    {"model": None, "reasoning": None},
+                    storage, str(chat_id), {"model": None, "reasoning": None}
                 )
                 await self._edit_model_menu(query, chat_id)
-                return
-
-            if action == "thinking":
-                profile = await self._load_profile(chat_id)
-                text, markup = await self._build_thinking_menu(profile)
-                await self._api.edit_message_text(
-                    chat_id=chat_id,
-                    message_id=query.message.message_id,
-                    text=text,
-                    parse_mode=ParseMode.MARKDOWN_V2,
-                    reply_markup=markup,
+            elif action == "thinking":
+                text, markup = await self._build_thinking_menu(
+                    await self._load_profile(chat_id)
                 )
-                return
-
-            # All other parsed actions return above, so the only remaining
-            # valid action is Back.
-            await self._edit_model_menu(query, chat_id)
+                await self._edit_markdown(
+                    chat_id, query.message.message_id, text, markup
+                )
+            else:
+                await self._edit_model_menu(query, chat_id)
         except Exception:
             logger.exception("Failed to update Telegram inference settings")
             await self._edit_error(
@@ -381,56 +353,43 @@ class SettingsMenu:
 
     @staticmethod
     def _parse_settings_callback(data: str) -> tuple[str | None, str | None]:
-        """Parse current and legacy callback payloads."""
-        if data.startswith("mod:"):
-            return "model", data.removeprefix("mod:")
-        if data.startswith(_SETTINGS_MODEL_PREFIX):
-            return "model", data.removeprefix(_SETTINGS_MODEL_PREFIX)
-        if data.startswith(_SETTINGS_REASONING_PREFIX):
-            return "reasoning", data.removeprefix(_SETTINGS_REASONING_PREFIX)
-        if data == _SETTINGS_THINKING:
-            return "thinking", None
-        if data == _SETTINGS_BACK:
-            return "back", None
-        if data == _SETTINGS_RESET:
-            return "reset", None
-        return None, None
+        for prefix, action in _PREFIX_CALLBACKS:
+            if data.startswith(prefix):
+                return action, data.removeprefix(prefix)
+        return _EXACT_CALLBACKS.get(data), None
 
-    async def _edit_model_menu(self, query: CallbackQuery, chat_id: int) -> None:
-        """Render the settings panel into an existing callback message."""
-        if query.message is None:
-            return
-        profile = await self._load_profile(chat_id)
-        text, markup = self._build_model_menu(profile)
+    async def _edit_markdown(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        reply_markup: InlineKeyboardMarkup,
+    ) -> None:
         await self._api.edit_message_text(
             chat_id=chat_id,
-            message_id=query.message.message_id,
+            message_id=message_id,
             text=text,
             parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=markup,
+            reply_markup=reply_markup,
         )
+
+    async def _edit_model_menu(self, query: CallbackQuery, chat_id: int) -> None:
+        if query.message is None:
+            return
+        text, markup = self._build_model_menu(await self._load_profile(chat_id))
+        await self._edit_markdown(chat_id, query.message.message_id, text, markup)
 
     async def _edit_error(
         self, query: CallbackQuery, chat_id: int, message: str
     ) -> None:
-        """Show a recoverable settings error while retaining a back action."""
         if query.message is None:
             return
         try:
-            await self._api.edit_message_text(
-                chat_id=chat_id,
-                message_id=query.message.message_id,
-                text=format_for_telegram(f"⚠️ {message}"),
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=InlineKeyboardMarkup(
-                    inline_keyboard=[
-                        [
-                            InlineKeyboardButton(
-                                text="⬅️ Back to settings", callback_data=_SETTINGS_BACK
-                            )
-                        ]
-                    ]
-                ),
+            await self._edit_markdown(
+                chat_id,
+                query.message.message_id,
+                format_for_telegram(f"⚠️ {message}"),
+                InlineKeyboardMarkup(inline_keyboard=[_back_button_row()]),
             )
         except Exception:
             logger.exception("Failed to render Telegram settings error")
@@ -438,7 +397,6 @@ class SettingsMenu:
     async def _resolve_capabilities(
         self, model_id: str | None
     ) -> ModelCapabilities | None:
-        """Resolve reasoning efforts from the OpenAI model catalog."""
         if not model_id or model_id == "default":
             return None
         try:
@@ -451,29 +409,26 @@ class SettingsMenu:
 
     @staticmethod
     def _effective_model(profile: InferenceProfile) -> str:
-        """Resolve the profile model, then the process-wide model setting."""
         return profile.model or os.getenv("ROOT_AGENT_MODEL") or "default"
 
     @staticmethod
     def _model_display_name(model_id: str) -> str:
-        """Show a catalog model's display name, or its plain id when unknown."""
         if model_id == "default":
             return "System Default"
         entry = get_model(model_id)
-        if entry is not None:
-            return entry.display_name
-        return normalize_model_id(model_id)
+        return entry.display_name if entry is not None else normalize_model_id(model_id)
 
     @staticmethod
     def _effort_value(value: object) -> str | None:
-        """Normalize enum or string effort values for Telegram labels."""
         raw = getattr(value, "value", value)
         return raw.strip().lower() if isinstance(raw, str) and raw.strip() else None
 
     def _reasoning_display(self, profile: InferenceProfile) -> str:
-        """Render the profile's current reasoning setting."""
-        reasoning = profile.reasoning
-        value = None if reasoning is None else self._effort_value(reasoning.effort)
+        value = (
+            None
+            if profile.reasoning is None
+            else self._effort_value(profile.reasoning.effort)
+        )
         if value is None:
             return _REASONING_LABELS[_INHERIT_REASONING]
         return _REASONING_LABELS.get(value, value.title())
@@ -481,7 +436,6 @@ class SettingsMenu:
     def _reasoning_options(
         self, capability: ModelCapabilities | None
     ) -> list[tuple[str, str]]:
-        """Return default plus only the effort values the model supports."""
         options: list[tuple[str, str]] = [
             (_INHERIT_REASONING, _REASONING_LABELS[_INHERIT_REASONING])
         ]
@@ -489,26 +443,27 @@ class SettingsMenu:
         if reasoning is None or not reasoning.supports_effort:
             return options
 
-        supported = reasoning.supported_efforts
-        if supported is None:
-            supported = tuple(_REASONING_LABELS)
+        supported = (
+            tuple(_REASONING_LABELS)
+            if reasoning.supported_efforts is None
+            else reasoning.supported_efforts
+        )
         for effort in supported:
             value = self._effort_value(effort)
-            if value is None or value == _INHERIT_REASONING:
+            if (
+                value is None
+                or value == _INHERIT_REASONING
+                or (value == "none" and reasoning.mandatory)
+            ):
                 continue
-            if value == "none" and reasoning.mandatory:
-                continue
-            label = _REASONING_LABELS.get(value, value.title())
-            options.append((value, label))
+            options.append((value, _REASONING_LABELS.get(value, value.title())))
         return options
 
     @staticmethod
     def _reasoning_config(value: str) -> ReasoningConfig | None:
-        """Convert a Telegram value into the typed profile update."""
         if value == _INHERIT_REASONING:
             return None
         try:
-            effort = ReasoningEffort(value)
+            return ReasoningConfig(effort=ReasoningEffort(value))
         except ValueError:
             return None
-        return ReasoningConfig(effort=effort)

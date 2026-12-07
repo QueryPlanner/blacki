@@ -1,52 +1,29 @@
 // Interpreter for compiled Blacki UI expressions. Walks the IR tree; never evals.
 
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
-
-function rowsOf(env, q) {
-  const result = env.data[q];
-  return result && Array.isArray(result.rows) ? result.rows : [];
-}
-
-function filtered(node, env) {
-  const rows = rowsOf(env, node.q);
-  return node.where ? rows.filter((row) => truthy(evaluate(node.where, env, row))) : rows;
-}
-
 const truthy = (v) => v === true || (isNum(v) && v !== 0) || (typeof v === "string" && v !== "");
+const rowsOf = (env, q) => (Array.isArray(env.data[q]?.rows) ? env.data[q].rows : []);
 
-function compare(op, a, b) {
-  if (a == null || b == null) return false;
-  switch (op) {
-    case "<": return a < b;
-    case "<=": return a <= b;
-    case ">": return a > b;
-    case ">=": return a >= b;
-    case "==": return a === b;
-    case "!=": return a !== b;
-    default: return false;
-  }
-}
-
-function arithmetic(op, a, b) {
-  if (op === "+" && (typeof a === "string" || typeof b === "string")) return `${a ?? ""}${b ?? ""}`;
-  if (!isNum(a) || !isNum(b)) return null;
-  switch (op) {
-    case "+": return a + b;
-    case "-": return a - b;
-    case "*": return a * b;
-    case "/": return b === 0 ? null : a / b;
-    default: return null;
-  }
-}
+const CMP = {
+  "<": (a, b) => a < b,
+  "<=": (a, b) => a <= b,
+  ">": (a, b) => a > b,
+  ">=": (a, b) => a >= b,
+  "==": (a, b) => a === b,
+  "!=": (a, b) => a !== b,
+};
+const ARITH = {
+  "+": (a, b) => a + b,
+  "-": (a, b) => a - b,
+  "*": (a, b) => a * b,
+  "/": (a, b) => (b === 0 ? null : a / b),
+};
 
 function reduce(node, env) {
-  const rows = filtered(node, env);
+  const all = rowsOf(env, node.q);
+  const rows = node.where ? all.filter((row) => truthy(evaluate(node.where, env, row))) : all;
   if (node.f === "count") return rows.length;
-  if (node.f === "percent") {
-    const all = rowsOf(env, node.q).length;
-    return all ? Math.round((rows.length / all) * 100) : 0;
-  }
-  const values = rows.map((r) => r[node.field]).filter(isNum);
+  if (node.f === "percent") return all.length ? Math.round((rows.length / all.length) * 100) : 0;
   if (node.f === "latest") {
     for (let i = rows.length - 1; i >= 0; i -= 1) {
       const v = rows[i][node.field];
@@ -54,14 +31,13 @@ function reduce(node, env) {
     }
     return null;
   }
+  const values = rows.map((r) => r[node.field]).filter(isNum);
   if (!values.length) return null;
-  switch (node.f) {
-    case "avg": return values.reduce((t, v) => t + v, 0) / values.length;
-    case "sum": return values.reduce((t, v) => t + v, 0);
-    case "min": return Math.min(...values);
-    case "max": return Math.max(...values);
-    default: return null;
-  }
+  if (node.f === "sum") return values.reduce((t, v) => t + v, 0);
+  if (node.f === "avg") return values.reduce((t, v) => t + v, 0) / values.length;
+  if (node.f === "min") return Math.min(...values);
+  if (node.f === "max") return Math.max(...values);
+  return null;
 }
 
 export function evaluate(node, env, row = null) {
@@ -74,7 +50,9 @@ export function evaluate(node, env, row = null) {
     case "bin": {
       const a = evaluate(node.l, env, row);
       const b = evaluate(node.r, env, row);
-      return ["<", "<=", ">", ">=", "==", "!="].includes(node.o) ? compare(node.o, a, b) : arithmetic(node.o, a, b);
+      if (CMP[node.o]) return a == null || b == null ? false : CMP[node.o](a, b);
+      if (node.o === "+" && (typeof a === "string" || typeof b === "string")) return `${a ?? ""}${b ?? ""}`;
+      return isNum(a) && isNum(b) && ARITH[node.o] ? ARITH[node.o](a, b) : null;
     }
     case "fn": {
       if (node.f === "round") {
@@ -109,12 +87,7 @@ export function formatValue(v) {
 export function initialVars(vars, env) {
   const out = {};
   for (const [name, spec] of Object.entries(vars || {})) {
-    let value = spec.value;
-    if (spec.init) {
-      const computed = evaluate(spec.init, { vars: {}, data: env.data }, null);
-      value = computed ?? 0;
-    }
-    out[name] = value;
+    out[name] = spec.init ? (evaluate(spec.init, { vars: {}, data: env.data }, null) ?? 0) : spec.value;
   }
   return out;
 }

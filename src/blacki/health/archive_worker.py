@@ -20,12 +20,18 @@ from .service import GoogleHealthService
 from .storage import HealthConnection
 
 
-class HealthArchiveWorker:
-    """Archive at most eight pages per run, fairly across owners and streams.
+def _component_key(data_type: str) -> str:
+    parts = data_type.split("-")
+    return parts[0] + "".join(part.title() for part in parts[1:])
 
-    Checkpoint compare-and-swap also rejects duplicate responses from another
-    process. Completed full scans repeat after 24 hours to observe old edits.
-    """
+
+def _reset_scan(state: dict[str, Any]) -> None:
+    state.pop("pageToken", None)
+    state["scanId"] = uuid.uuid4().hex
+
+
+class HealthArchiveWorker:
+    """Archive at most eight pages per run, fairly across owners and streams."""
 
     def __init__(self, service: GoogleHealthService) -> None:
         self.service = service
@@ -35,6 +41,7 @@ class HealthArchiveWorker:
 
     async def run_once(self, *, page_budget: int = 8) -> None:
         async with self._lock:
+            now_iso = now_utc().isoformat()
             candidates = []
             for connection in await self.service.storage.list_active_connections():
                 progress = await self.storage.progress(connection.telegram_user_id)
@@ -56,13 +63,8 @@ class HealthArchiveWorker:
                         and covered
                         and desired < covered
                     )
-                    if (
-                        previous
-                        and previous.get("due", "") > now_utc().isoformat()
-                        and not extending
-                    ):
+                    if previous and previous.get("due", "") > now_iso and not extending:
                         continue
-                    # Profile goes first so aggregate history can use membership date.
                     candidates.append(
                         (
                             previous.get("attempted", "") if previous else "",
@@ -93,6 +95,7 @@ class HealthArchiveWorker:
     ) -> None:
         state = dict(previous or {})
         now = now_utc()
+        defer_day = (now + timedelta(hours=24)).isoformat()
         if state.get("status") == "complete":
             covered = state.get("coveredStart", state.get("historyStart"))
             desired = await self.storage.history_start(
@@ -101,14 +104,14 @@ class HealthArchiveWorker:
                 self.service.config.archive_start_date,
             )
             state = {
-                key: state[key]
-                for key in (
+                k: state[k]
+                for k in (
                     "pageSize",
                     "completed",
                     "coveredStart",
                     "earliestObservedDate",
                 )
-                if key in state
+                if k in state
             }
             if spec.method == "rollUp" and desired and covered and desired < covered:
                 state["rangeEnd"] = datetime.combine(
@@ -128,15 +131,9 @@ class HealthArchiveWorker:
                 connection.archive_consent_version
                 < GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION
             ):
-                state.update(
-                    status="archive_consent_required",
-                    due=(now + timedelta(hours=24)).isoformat(),
-                )
+                state.update(status="archive_consent_required", due=defer_day)
             elif SCOPE_PREFIX + spec.scope not in connection.scopes:
-                state.update(
-                    status="permission_required",
-                    due=(now + timedelta(hours=24)).isoformat(),
-                )
+                state.update(status="permission_required", due=defer_day)
             else:
                 token = await self.client.refresh_access_token(
                     self.service.config.cipher.decrypt(
@@ -148,18 +145,16 @@ class HealthArchiveWorker:
                 )
                 state.pop("error", None)
         except TokenEncryptionError:
-            state.update(
-                status="reauthorization_required",
-                due=(now + timedelta(hours=24)).isoformat(),
-            )
+            state.update(status="reauthorization_required", due=defer_day)
         except GoogleHealthApiError as exc:
-            # Error messages and provider payloads deliberately never reach logs.
             state.update(
-                status="permission_required"
-                if exc.status_code == 403
-                else "reauthorization_required"
-                if exc.status_code == 401
-                else "failed",
+                status=(
+                    "permission_required"
+                    if exc.status_code == 403
+                    else "reauthorization_required"
+                    if exc.status_code == 401
+                    else "failed"
+                ),
                 error=f"http_{exc.status_code}"
                 if exc.status_code
                 else "provider_error",
@@ -176,17 +171,11 @@ class HealthArchiveWorker:
                 )
                 if page_size > 1:
                     state["pageSize"] = max(1, page_size // 2)
-                    state.pop("pageToken", None)
-                    state["scanId"] = uuid.uuid4().hex
+                    _reset_scan(state)
                 else:
-                    state.update(
-                        status="record_too_large",
-                        due=(now + timedelta(days=1)).isoformat(),
-                    )
+                    state.update(status="record_too_large", due=defer_day)
             if exc.status_code == 400 and state.get("pageToken"):
-                # Expired page tokens restart the identical scan idempotently.
-                state.pop("pageToken", None)
-                state["scanId"] = uuid.uuid4().hex
+                _reset_scan(state)
         await self.storage.commit_page(
             owner=connection.telegram_user_id,
             account=connection.health_user_id,
@@ -207,7 +196,6 @@ class HealthArchiveWorker:
         state: dict[str, Any],
         access_token: str,
     ) -> tuple[str, list[dict[str, Any]]]:
-        # TCX work is bounded to one exercise per turn and shares its checkpoint.
         pending = state.get("mediaPending", [])
         if pending:
             name = pending[0]
@@ -247,16 +235,15 @@ class HealthArchiveWorker:
         if state.get("pageToken"):
             params["pageToken"] = state["pageToken"]
         path = f"/{spec.version}/users/me/dataTypes/{spec.key}/dataPoints"
-        method = "GET"
-        body = None
-        response_key = "dataPoints"
+        method, body, response_key = "GET", None, "dataPoints"
         if spec.method == "resource":
-            path = f"/v4/users/me/{spec.key}"
-            params = {}
+            path, params = f"/v4/users/me/{spec.key}", {}
         elif spec.method == "devices":
-            path = "/v4/users/me/pairedDevices"
-            params["pageSize"] = 100
-            response_key = "pairedDevices"
+            path, params["pageSize"], response_key = (
+                "/v4/users/me/pairedDevices",
+                100,
+                "pairedDevices",
+            )
         elif spec.method == "reconcile":
             path += ":reconcile"
         elif spec.method == "rollUp":
@@ -279,24 +266,24 @@ class HealthArchiveWorker:
                 ).isoformat(),
             )
             end = datetime.fromisoformat(state["rangeEnd"])
-            start = max(
-                datetime.combine(
-                    date.fromisoformat(state["historyStart"]), time.min, UTC
-                ),
-                end - timedelta(days=1),
+            start = (
+                datetime.fromisoformat(state["rangeStart"])
+                if state.get("pageToken")
+                else max(
+                    datetime.combine(
+                        date.fromisoformat(state["historyStart"]), time.min, UTC
+                    ),
+                    end - timedelta(days=1),
+                )
             )
-            if state.get("pageToken"):
-                start = datetime.fromisoformat(state["rangeStart"])
             state["rangeStart"] = start.isoformat()
-            path += ":rollUp"
-            method = "POST"
+            path, method, response_key = f"{path}:rollUp", "POST", "rollupDataPoints"
             body = {
                 **params,
                 "range": {"startTime": start.isoformat(), "endTime": end.isoformat()},
                 "windowSize": "60s",
             }
             params = {}
-            response_key = "rollupDataPoints"
         state["requestSignature"] = hashlib.sha256(
             json.dumps(
                 {
@@ -326,8 +313,6 @@ class HealthArchiveWorker:
             raise GoogleHealthApiError(
                 "Invalid archive cursor", error_code="invalid_page"
             )
-        # Persist token hashes so arbitrarily long cycles are detected without
-        # accumulating the full token history in memory or imposing a history cap.
         if next_token and await self.storage.cursor_seen(
             connection.telegram_user_id,
             spec.key,
@@ -339,7 +324,7 @@ class HealthArchiveWorker:
                 "Repeated archive cursor", error_code="repeated_cursor"
             )
         if next_token:
-            state.update(pageToken=next_token)
+            state["pageToken"] = next_token
         else:
             state.pop("pageToken", None)
             if spec.method == "rollUp":
@@ -355,35 +340,38 @@ class HealthArchiveWorker:
             else:
                 self._complete(state)
         if spec.key == "exercise":
-            names = []
-            for item in records:
-                name = item.get("name", "")
-                if isinstance(name, str) and re.fullmatch(
-                    rf"users/(?:me|{re.escape(connection.health_user_id)})/dataTypes/exercise/dataPoints/[A-Za-z0-9-]+",
-                    name,
-                ):
-                    names.append(name)
+            pattern = (
+                rf"users/(?:me|{re.escape(connection.health_user_id)})"
+                r"/dataTypes/exercise/dataPoints/[A-Za-z0-9-]+"
+            )
+            names = [
+                name
+                for item in records
+                if isinstance(name := item.get("name", ""), str)
+                and re.fullmatch(pattern, name)
+            ]
             if names:
                 state["mediaPending"] = names
                 if state["status"] == "complete":
                     state.update(status="running", jsonFinished=True)
                     state.pop("due", None)
-        if spec.method in {"list", "reconcile"}:
-            observed = earliest_observation_date(spec.key, records)
-            if observed:
-                state["earliestObservedDate"] = min(
-                    state.get("earliestObservedDate", observed), observed
-                )
+        if spec.method in {"list", "reconcile"} and (
+            observed := earliest_observation_date(spec.key, records)
+        ):
+            state["earliestObservedDate"] = min(
+                state.get("earliestObservedDate", observed), observed
+            )
         state["pagesSeen"] = state.get("pagesSeen", 0) + 1
         state["recordsSeen"] = state.get("recordsSeen", 0) + len(records)
         return f"{spec.version}:{spec.method}", records
 
     @staticmethod
     def _complete(state: dict[str, Any]) -> None:
+        now = now_utc()
         state.update(
             status="complete",
-            completed=now_utc().isoformat(),
-            due=(now_utc() + timedelta(hours=24)).isoformat(),
+            completed=now.isoformat(),
+            due=(now + timedelta(hours=24)).isoformat(),
         )
 
 
@@ -391,15 +379,13 @@ def earliest_observation_date(
     data_type: str, records: list[dict[str, Any]]
 ) -> str | None:
     """Inspect only a known data component's documented observation fields."""
-    parts = data_type.split("-")
-    field = parts[0] + "".join(part.title() for part in parts[1:])
+    field = _component_key(data_type)
     dates = []
     for record in records:
         component = record.get(field)
         if not isinstance(component, dict):
             continue
-        daily = _date_from_value(component.get("date"))
-        if daily:
+        if daily := _date_from_value(component.get("date")):
             dates.append(daily)
         for group, physical, civil in (
             ("sampleTime", ("physicalTime",), ("civilTime",)),
@@ -409,8 +395,7 @@ def earliest_observation_date(
             if not isinstance(times, dict):
                 continue
             for key in civil:
-                day = _date_from_value(times.get(key))
-                if day:
+                if day := _date_from_value(times.get(key)):
                     dates.append(day)
             for key in physical:
                 value = times.get(key)

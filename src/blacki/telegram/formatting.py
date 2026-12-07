@@ -1,8 +1,4 @@
-"""MarkdownV2 formatting utilities for Telegram messages.
-
-Provides escaping and formatting functions for Telegram's MarkdownV2 syntax,
-which requires special handling for reserved characters.
-"""
+"""MarkdownV2 formatting utilities for Telegram messages."""
 
 import re
 import unicodedata
@@ -15,15 +11,7 @@ TABLE_SEPARATOR_CELL_PATTERN = re.compile(r"^:?-+:?$")
 
 
 def format_for_telegram(text: str) -> str:
-    """Format text for Telegram MarkdownV2, converting markdown to native format.
-
-    Converts:
-    - **bold** to *bold* (Telegram bold)
-    - # Heading to *Heading* (bold, no heading in Telegram)
-    - * item, - item to • item (bullet character)
-    - Markdown tables to aligned code blocks (Telegram has no table entity)
-    - Escapes remaining special characters
-    """
+    """Format text for Telegram MarkdownV2, converting markdown to native format."""
     original_text = text
     text = _convert_markdown_tables(text)
     text = _convert_headings_to_bold(text)
@@ -42,82 +30,60 @@ def escape_markdown_plain(text: str) -> str:
     )
 
 
+def _preceding_backslashes(text: str, index: int) -> int:
+    count = 0
+    pos = index - 1
+    while pos >= 0 and text[pos] == "\\":
+        count += 1
+        pos -= 1
+    return count
+
+
 def get_open_markdown_entities(text: str) -> list[str]:
     """Return unclosed MarkdownV2 entities while respecting escaped markers."""
     open_entities: list[str] = []
+
+    def toggle(marker: str) -> None:
+        if open_entities and open_entities[-1] == marker:
+            open_entities.pop()
+        else:
+            open_entities.append(marker)
+
     i = 0
     while i < len(text):
         if text[i] == "\\":
             i += 2
             continue
-
         if text[i : i + 3] == "```":
-            if "`" in open_entities:
-                i += 3
-                continue
-            if open_entities and open_entities[-1] == "```":
-                open_entities.pop()
-            else:
-                open_entities.append("```")
+            if "`" not in open_entities:
+                toggle("```")
             i += 3
             continue
-
         if text[i] == "`":
-            if "```" in open_entities:
-                i += 1
-                continue
-            if open_entities and open_entities[-1] == "`":
-                open_entities.pop()
-            else:
-                open_entities.append("`")
+            if "```" not in open_entities:
+                toggle("`")
             i += 1
             continue
-
         if "```" in open_entities or "`" in open_entities:
             i += 1
             continue
-
         if text[i : i + 2] in ("__", "||"):
-            marker = text[i : i + 2]
-            if open_entities and open_entities[-1] == marker:
-                open_entities.pop()
-            else:
-                open_entities.append(marker)
+            toggle(text[i : i + 2])
             i += 2
             continue
-
         if text[i] in ("*", "_", "~"):
-            marker = text[i]
-            if open_entities and open_entities[-1] == marker:
-                open_entities.pop()
-            else:
-                open_entities.append(marker)
-            i += 1
-            continue
-
+            toggle(text[i])
         i += 1
 
     return open_entities
 
 
 def _convert_headings_to_bold(text: str) -> str:
-    """Convert markdown headings to bold text."""
-
-    def replace_heading(match: re.Match[str]) -> str:
-        heading_text = match.group(2)
-        return f"**{heading_text}**"
-
-    return HEADING_PATTERN.sub(replace_heading, text)
+    return HEADING_PATTERN.sub(lambda match: f"**{match.group(2)}**", text)
 
 
 def _convert_bullets(text: str) -> str:
-    """Convert markdown bullets to Telegram bullet character."""
-
-    def replace_bullet(match: re.Match[str]) -> str:
-        indent = match.group(1)
-        return f"{indent}• "
-
-    return BULLET_PATTERN.sub(replace_bullet, text)
+    return BULLET_PATTERN.sub(lambda match: f"{match.group(1)}• ", text)
 
 
 def _convert_markdown_tables(text: str) -> str:
@@ -160,7 +126,6 @@ def _convert_markdown_tables(text: str) -> str:
                         break
                     rows.append(row)
                     index += 1
-
                 converted.extend(["```", *_render_table(rows), "```"])
                 continue
 
@@ -168,9 +133,7 @@ def _convert_markdown_tables(text: str) -> str:
         index += 1
 
     result = newline.join(converted)
-    if has_trailing_newline:
-        result += newline
-    return result
+    return result + newline if has_trailing_newline else result
 
 
 def _split_table_row(line: str) -> list[str] | None:
@@ -195,18 +158,16 @@ def _split_table_row(line: str) -> list[str] | None:
                 code_delimiter_length = None
             continue
 
-        if character == "|" and code_delimiter_length is None:
-            backslashes = 0
-            preceding = index - 1
-            while preceding >= 0 and line[preceding] == "\\":
-                backslashes += 1
-                preceding -= 1
-            if backslashes % 2 == 0:
-                cells.append("".join(current).strip())
-                current = []
-                has_pipe = True
-                index += 1
-                continue
+        if (
+            character == "|"
+            and code_delimiter_length is None
+            and _preceding_backslashes(line, index) % 2 == 0
+        ):
+            cells.append("".join(current).strip())
+            current = []
+            has_pipe = True
+            index += 1
+            continue
 
         current.append(character)
         index += 1
@@ -223,17 +184,11 @@ def _split_table_row(line: str) -> list[str] | None:
 
 
 def _has_unescaped_trailing_pipe(line: str) -> bool:
-    """Return whether the row ends with an unescaped table delimiter."""
     stripped = line.rstrip()
-    if not stripped.endswith("|"):
-        return False
-
-    backslashes = 0
-    preceding = len(stripped) - 2
-    while preceding >= 0 and stripped[preceding] == "\\":
-        backslashes += 1
-        preceding -= 1
-    return backslashes % 2 == 0
+    return (
+        stripped.endswith("|")
+        and _preceding_backslashes(stripped, len(stripped) - 1) % 2 == 0
+    )
 
 
 def _render_table(rows: list[list[str]]) -> list[str]:
@@ -244,98 +199,79 @@ def _render_table(rows: list[list[str]]) -> list[str]:
         for row in rows
     ]
     widths = [
-        max(1, max(_display_width(row[column]) for row in normalized_rows))
-        for column in range(column_count)
+        max(1, max(_display_width(row[col]) for row in normalized_rows))
+        for col in range(column_count)
     ]
 
     def render_row(row: list[str]) -> str:
         return " | ".join(
-            _pad_cell(cell, width) for cell, width in zip(row, widths, strict=True)
+            cell + " " * max(0, width - _display_width(cell))
+            for cell, width in zip(row, widths, strict=True)
         ).rstrip()
 
-    rendered = [render_row(normalized_rows[0])]
-    rendered.append("-+-".join("-" * width for width in widths))
-    rendered.extend(render_row(row) for row in normalized_rows[1:])
-    return rendered
+    return [
+        render_row(normalized_rows[0]),
+        "-+-".join("-" * width for width in widths),
+        *(render_row(row) for row in normalized_rows[1:]),
+    ]
 
 
 def _display_width(text: str) -> int:
     """Return the approximate monospace display width of Unicode text."""
-    width = 0
-    for character in text:
-        category = unicodedata.category(character)
-        if unicodedata.combining(character) or category in {"Cf", "Mn", "Me"}:
-            continue
-        width += 2 if unicodedata.east_asian_width(character) in {"W", "F"} else 1
-    return width
+    return sum(
+        2 if unicodedata.east_asian_width(ch) in {"W", "F"} else 1
+        for ch in text
+        if not (
+            unicodedata.combining(ch) or unicodedata.category(ch) in {"Cf", "Mn", "Me"}
+        )
+    )
 
 
-def _pad_cell(cell: str, width: int) -> str:
-    """Pad a table cell to a target display width."""
-    return cell + " " * max(0, width - _display_width(cell))
+def _find_closing_bold(text: str, start: int) -> int | None:
+    j = start
+    in_code_block = False
+    in_inline_code = False
+    while j + 1 < len(text):
+        if text[j : j + 3] == "```":
+            in_code_block = not in_code_block
+            j += 3
+        elif text[j] == "`" and not in_code_block:
+            in_inline_code = not in_inline_code
+            j += 1
+        elif not in_code_block and not in_inline_code and text[j : j + 2] == "**":
+            return j
+        else:
+            j += 1
+    return None
 
 
 def _convert_bold(text: str) -> str:
-    """Convert **bold** to *bold* for Telegram, handling nested code.
-
-    Unclosed ** markers are escaped as \\*\\*.
-    """
+    """Convert **bold** to *bold* for Telegram; unclosed ** becomes \\*\\*."""
     result: list[str] = []
     i = 0
     in_code_block = False
     in_inline_code = False
 
     while i < len(text):
-        if i + 2 <= len(text) and text[i : i + 3] == "```":
+        if text[i : i + 3] == "```":
             in_code_block = not in_code_block
             result.append("```")
             i += 3
-            continue
-
-        if text[i] == "`" and not in_code_block:
+        elif text[i] == "`" and not in_code_block:
             in_inline_code = not in_inline_code
             result.append("`")
             i += 1
-            continue
-
-        if (
-            not in_code_block
-            and not in_inline_code
-            and i + 1 < len(text)
-            and text[i : i + 2] == "**"
-        ):
-            j = i + 2
-            inner_in_code_block = False
-            inner_in_inline_code = False
-            while j + 1 < len(text):
-                if j + 2 <= len(text) and text[j : j + 3] == "```":
-                    inner_in_code_block = not inner_in_code_block
-                    j += 3
-                    continue
-                if text[j] == "`" and not inner_in_code_block:
-                    inner_in_inline_code = not inner_in_inline_code
-                    j += 1
-                    continue
-                if (
-                    not inner_in_code_block
-                    and not inner_in_inline_code
-                    and j + 1 < len(text)
-                    and text[j : j + 2] == "**"
-                ):
-                    break
-                j += 1
-
-            if j + 1 < len(text) and text[j : j + 2] == "**":
-                bold_content = text[i + 2 : j]
-                result.append(f"*{bold_content}*")
-                i = j + 2
-                continue
-            result.append("\\*\\*")
-            i += 2
-            continue
-
-        result.append(text[i])
-        i += 1
+        elif not in_code_block and not in_inline_code and text[i : i + 2] == "**":
+            close = _find_closing_bold(text, i + 2)
+            if close is not None:
+                result.append(f"*{text[i + 2 : close]}*")
+                i = close + 2
+            else:
+                result.append("\\*\\*")
+                i += 2
+        else:
+            result.append(text[i])
+            i += 1
 
     return "".join(result)
 
@@ -346,40 +282,33 @@ def _escape_remaining(text: str) -> str:
     i = 0
     in_code_block = False
     in_inline_code = False
-    in_bold = False
 
     while i < len(text):
-        if i + 2 <= len(text) and text[i : i + 3] == "```":
+        if text[i : i + 3] == "```":
             in_code_block = not in_code_block
             result.append("```")
             i += 3
             continue
-
         if text[i] == "`" and not in_code_block:
             in_inline_code = not in_inline_code
             result.append("`")
             i += 1
             continue
-
         if text[i] == "*" and not in_code_block and not in_inline_code:
-            in_bold = not in_bold
             result.append("*")
             i += 1
             continue
-
         if ((in_code_block or in_inline_code) and text[i] == "\\") or (
             in_code_block and text[i] == "`"
         ):
             result.append("\\")
-
         if (
             not in_code_block
             and not in_inline_code
             and text[i] in MARKDOWN_SPECIAL_CHARS
         ):
-            if text[i] == "\\" and i + 1 < len(text) and text[i + 1] == "*":
-                result.append("\\")
-                result.append("*")
+            if text[i : i + 2] == "\\*":
+                result.append("\\*")
                 i += 2
                 continue
             result.append("\\")

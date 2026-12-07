@@ -152,7 +152,6 @@ def test_config_loading_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
 
-@pytest.mark.asyncio
 async def test_storage_owner_scope_search_expiry_and_delete(
     storage: SqliteUserFileStorage,
 ) -> None:
@@ -178,7 +177,6 @@ async def test_storage_owner_scope_search_expiry_and_delete(
     assert await storage.cleanup_expired("2001") == 1
 
 
-@pytest.mark.asyncio
 async def test_storage_null_expiry_never_expires(
     storage: SqliteUserFileStorage,
 ) -> None:
@@ -201,7 +199,6 @@ async def test_storage_null_expiry_never_expires(
     assert await storage.cleanup_expired(far_future) == 0
 
 
-@pytest.mark.asyncio
 async def test_service_ingest_deduplicate_restore_and_delete(
     storage: SqliteUserFileStorage, config: R2FileConfig
 ) -> None:
@@ -240,7 +237,6 @@ async def test_service_ingest_deduplicate_restore_and_delete(
     assert objects.objects == {}
 
 
-@pytest.mark.asyncio
 async def test_service_ingest_with_infinite_retention_has_no_expiry(
     storage: SqliteUserFileStorage, config: R2FileConfig
 ) -> None:
@@ -262,7 +258,6 @@ async def test_service_ingest_with_infinite_retention_has_no_expiry(
     assert result.stored_file.expires_at is None
 
 
-@pytest.mark.asyncio
 async def test_service_replaces_expired_duplicate_hash(
     storage: SqliteUserFileStorage, config: R2FileConfig
 ) -> None:
@@ -293,7 +288,6 @@ async def test_service_replaces_expired_duplicate_hash(
     assert result.stored_file.object_id != "expired-object"
 
 
-@pytest.mark.asyncio
 async def test_service_temporary_orphan_and_integrity_failures(
     storage: SqliteUserFileStorage, config: R2FileConfig
 ) -> None:
@@ -387,7 +381,6 @@ async def test_service_temporary_orphan_and_integrity_failures(
         await service.delete("sender", stored.stored_file.object_id)
 
 
-@pytest.mark.asyncio
 async def test_r2_object_store_uses_verified_private_operations(
     config: R2FileConfig,
 ) -> None:
@@ -414,7 +407,6 @@ async def test_r2_object_store_uses_verified_private_operations(
         await store.put_verified("key", b"data", digest, "text/plain")
 
 
-@pytest.mark.asyncio
 async def test_tools_enforce_sender_and_materialize_verified_bytes() -> None:
     item = StoredUserFile(
         object_id="opaque",
@@ -468,7 +460,6 @@ async def test_tools_enforce_sender_and_materialize_verified_bytes() -> None:
         await restore_user_file("opaque", context)
 
 
-@pytest.mark.asyncio
 async def test_prompt_plugin_bounds_and_escapes_untrusted_metadata(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

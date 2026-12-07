@@ -12,16 +12,8 @@ import httpx
 from blacki.container import get_container
 
 from .client import GmailService, _LazyHttpClient, exchange_code_for_tokens
-from .config import (
-    GMAIL_STATE_TTL_SECONDS,
-    GmailConfig,
-    canonical_gmail_user_id,
-)
-from .errors import (
-    GmailAlreadyConnectedError,
-    GmailCredentialError,
-    GmailInputError,
-)
+from .config import GMAIL_STATE_TTL_SECONDS, GmailConfig, canonical_gmail_user_id
+from .errors import GmailAlreadyConnectedError, GmailCredentialError, GmailInputError
 from .storage import SqliteGmailStorage
 
 DEFAULT_GMAIL_REDIRECT_PATH = "/integrations/gmail/callback"
@@ -56,23 +48,17 @@ class GmailOAuthService(_LazyHttpClient):
         self.storage = storage
         self._gmail_service: GmailService | None = None
 
-    async def _service(self) -> GmailService:
-        if self._gmail_service is None:
-            self._gmail_service = GmailService(
-                self.config,
-                self.storage,
-                http_client=await self._client(),
+    async def _ensure_not_connected(self, user_id: str) -> None:
+        if await self.storage.has_connection(user_id):
+            raise GmailAlreadyConnectedError(
+                "Disconnect Gmail before connecting another account"
             )
-        return self._gmail_service
 
     async def begin_authorization(self, telegram_user_id: str) -> str:
         """Store a hash of a one-time state and return its authorization URL."""
         user_id = _require_user_id(telegram_user_id)
         await self.storage.initialize()
-        if await self.storage.has_connection(user_id):
-            raise GmailAlreadyConnectedError(
-                "Disconnect Gmail before connecting another account"
-            )
+        await self._ensure_not_connected(user_id)
         state = secrets.token_urlsafe(32)
         await self.storage.store_oauth_state(
             _hash_state(state),
@@ -98,18 +84,11 @@ class GmailOAuthService(_LazyHttpClient):
             return GmailOAuthCompletion(telegram_user_id=user_id, connected=False)
         if not code:
             raise GmailOAuthError("Gmail OAuth callback did not include a code")
-        if await self.storage.has_connection(user_id):
-            raise GmailAlreadyConnectedError(
-                "Disconnect Gmail before connecting another account"
-            )
-
+        await self._ensure_not_connected(user_id)
         tokens = await exchange_code_for_tokens(
-            code=code,
-            config=self.config,
-            http_client=await self._client(),
+            code=code, config=self.config, http_client=await self._client()
         )
         refresh_token = tokens.get("refresh_token")
-        scopes = tuple(str(scope) for scope in str(tokens["scope"]).split())
         if not isinstance(refresh_token, str) or not refresh_token:
             raise GmailCredentialError(
                 "Google did not return a Gmail refresh token; reconnect Gmail"
@@ -117,15 +96,18 @@ class GmailOAuthService(_LazyHttpClient):
         await self.storage.save_connection(
             telegram_user_id=user_id,
             encrypted_refresh_token=self.config.cipher.encrypt(refresh_token),
-            scopes=scopes,
+            scopes=tuple(str(scope) for scope in str(tokens["scope"]).split()),
         )
         return GmailOAuthCompletion(telegram_user_id=user_id, connected=True)
 
     async def disconnect(self, telegram_user_id: str) -> bool:
         """Attempt remote revocation and then remove exactly one local row."""
         user_id = _require_user_id(telegram_user_id)
-        service = await self._service()
-        return await service.disconnect(user_id)
+        if self._gmail_service is None:
+            self._gmail_service = GmailService(
+                self.config, self.storage, http_client=await self._client()
+            )
+        return await self._gmail_service.disconnect(user_id)
 
     async def close(self) -> None:
         """Close the shared provider client."""
@@ -167,17 +149,9 @@ async def complete_web_authorization(
             storage = get_container().gmail_storage
         except RuntimeError as exc:
             raise GmailOAuthError("Gmail storage is not available") from exc
-    service = GmailOAuthService(
-        resolved_config,
-        storage,
-        http_client=http_client,
-    )
+    service = GmailOAuthService(resolved_config, storage, http_client=http_client)
     try:
-        return await service.complete_authorization(
-            state=state,
-            code=code,
-            error=error,
-        )
+        return await service.complete_authorization(state=state, code=code, error=error)
     finally:
         await service.close()
 

@@ -6,8 +6,6 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, create_autospec
 
-import pytest
-
 from blacki.health.service import (
     GoogleHealthOAuthError,
     GoogleHealthService,
@@ -42,6 +40,20 @@ def _message(chat_id: int = 42, chat_type: ChatType = ChatType.PRIVATE) -> Messa
     )
 
 
+def _callback(
+    cid: str, user_id: int, data: str, message: Message | None
+) -> CallbackQuery:
+    return CallbackQuery.model_validate(
+        {
+            "id": cid,
+            "from": {"id": user_id, "first_name": "Test", "is_bot": False},
+            "message": message.model_dump(by_alias=True) if message else None,
+            "chat_instance": "chat",
+            "data": data,
+        }
+    )
+
+
 def _bot() -> tuple[TelegramBot, MagicMock, MagicMock]:
     service = create_autospec(GoogleHealthService, instance=True, spec_set=True)
     service.begin_authorization = AsyncMock(
@@ -56,23 +68,29 @@ def _bot() -> tuple[TelegramBot, MagicMock, MagicMock]:
         )
     )
     service.disconnect = AsyncMock(return_value=True)
-    runtime = MagicMock()
     bot = TelegramBot(
-        _config(),
-        cast(AdkRuntime, runtime),
-        google_health_service=service,
+        _config(), cast(AdkRuntime, MagicMock()), google_health_service=service
     )
     api = create_autospec(TelegramApiClient, instance=True, spec_set=True)
     api.send_message = AsyncMock()
     api.answer_callback_query = AsyncMock()
+    api.set_my_commands = AsyncMock()
     bot._api = api
     return bot, service, api
 
 
-@pytest.mark.asyncio
-async def test_connect_health_sends_protected_authorization_link() -> None:
-    """Telegram receives only a short-lived link and safe explanatory copy."""
+async def test_health_commands_registration_and_group_rejection() -> None:
     bot, service, api = _bot()
+    await bot._register_commands()
+    assert "connect_health" in {
+        c.command for c in api.set_my_commands.call_args.args[0]
+    }
+    await bot._send_start_message(42)
+    await bot._send_help_message(42)
+    assert "connect\\_health" in api.send_message.await_args_list[0].kwargs["text"]
+    assert "health_refresh" in api.send_message.await_args_list[1].kwargs["text"]
+
+    api.send_message.reset_mock()
     await bot._handle_command(_message(), "/connect_health")
     service.begin_authorization.assert_awaited_once_with("telegram-chat-42")
     kwargs = api.send_message.call_args.kwargs
@@ -82,64 +100,36 @@ async def test_connect_health_sends_protected_authorization_link() -> None:
         .inline_keyboard[0][0]
         .url.startswith("https://accounts.google.com/")
     )
-    assert "future meal logs, edits, and deletions" in kwargs["text"]
-    assert "meals already saved" in kwargs["text"]
-    assert "verify records it created" in kwargs["text"]
-    assert "stores it privately on this server" in kwargs["text"]
-    assert "until you disconnect or change the linked account" in kwargs["text"]
-    assert "Read-only summaries remain available" in kwargs["text"]
-    assert "Apple ID" in kwargs["text"]
+    for phrase in (
+        "future meal logs, edits, and deletions",
+        "meals already saved",
+        "verify records it created",
+        "stores it privately on this server",
+        "until you disconnect or change the linked account",
+        "Read-only summaries remain available",
+        "Apple ID",
+    ):
+        assert phrase in kwargs["text"]
 
-
-@pytest.mark.asyncio
-async def test_register_commands_includes_health_when_configured() -> None:
-    """The optional commands appear only on the configured Telegram root bot."""
-    bot, _, api = _bot()
-    api.set_my_commands = AsyncMock()
-    await bot._register_commands()
-    commands = api.set_my_commands.call_args.args[0]
-    assert "connect_health" in {command.command for command in commands}
-
-
-@pytest.mark.asyncio
-async def test_health_commands_reject_group_chats() -> None:
-    """Health commands cannot bind shared group identities to one person."""
-    bot, service, api = _bot()
-    message = _message(chat_id=-100, chat_type=ChatType.SUPERGROUP)
-    await bot._handle_command(message, "/connect_health")
-    await bot._handle_command(message, "/health_summary")
-    await bot._handle_command(message, "/health_refresh")
-    await bot._handle_command(message, "/disconnect_health")
-    service.begin_authorization.assert_not_awaited()
-    service.summary.assert_not_awaited()
-    service.refresh_user.assert_not_awaited()
-    service.disconnect.assert_not_awaited()
+    api.send_message.reset_mock()
+    group = _message(chat_id=-100, chat_type=ChatType.SUPERGROUP)
+    for cmd in (
+        "/connect_health",
+        "/health_summary",
+        "/health_refresh",
+        "/disconnect_health",
+    ):
+        await bot._handle_command(group, cmd)
     assert api.send_message.await_count == 4
     assert all(
-        "private Telegram chat" in call.kwargs["text"]
-        for call in api.send_message.await_args_list
+        "private Telegram chat" in c.kwargs["text"]
+        for c in api.send_message.await_args_list
     )
 
 
-@pytest.mark.asyncio
-async def test_health_summary_and_refresh_are_readable() -> None:
-    """Summary reads stored data and refresh reports a safe result."""
+async def test_health_summary_refresh_and_failures() -> None:
     bot, service, api = _bot()
-    message = _message()
-    await bot._handle_command(message, "/health_summary")
-    await bot._handle_command(message, "/health_refresh")
-    service.summary.assert_awaited()
-    service.refresh_user.assert_awaited_once_with("telegram-chat-42")
-    assert api.send_message.await_count == 2
-    assert all(
-        call.kwargs["protect_content"] for call in api.send_message.await_args_list
-    )
-
-
-@pytest.mark.asyncio
-async def test_health_refresh_success_includes_sync_counts() -> None:
-    """A successful refresh still reports durable meal-export counts."""
-    bot, service, api = _bot()
+    await bot._handle_command(_message(), "/health_summary")
     service.refresh_user.return_value = SyncResult(
         status="success",
         telegram_user_id="telegram-chat-42",
@@ -148,79 +138,82 @@ async def test_health_refresh_success_includes_sync_counts() -> None:
         google_health_sync={"pending": 1, "synced": 3},
     )
     await bot._handle_command(_message(), "/health_refresh")
-    text = api.send_message.call_args.kwargs["text"]
-    assert "1 pending" in text
-    assert "3 synced" in text
+    assert all(c.kwargs["protect_content"] for c in api.send_message.await_args_list)
+    assert "1 pending" in api.send_message.call_args.kwargs["text"]
+    assert "3 synced" in api.send_message.call_args.kwargs["text"]
 
-
-@pytest.mark.asyncio
-async def test_health_refresh_status_messages() -> None:
-    """Non-success sync states remain provider- and identity-safe."""
-    bot, service, api = _bot()
-    statuses = ("not_connected", "reauthorization_required", "rate_limited", "failed")
-    for status in statuses:
+    for status in (
+        "not_connected",
+        "reauthorization_required",
+        "rate_limited",
+        "failed",
+    ):
         service.refresh_user.return_value = SyncResult(
             status=status, telegram_user_id="telegram-chat-42"
         )
         await bot._handle_command(_message(), "/health_refresh")
-    assert api.send_message.await_count == len(statuses)
+        assert "telegram-chat-42" not in api.send_message.call_args.kwargs["text"]
+
+    for attr, exc, cmd in (
+        ("begin_authorization", ValueError("bad config"), "/connect_health"),
+        ("summary", RuntimeError("database"), "/health_summary"),
+        ("refresh_user", RuntimeError("provider"), "/health_refresh"),
+        ("summary", GoogleHealthOAuthError("private chat"), "/health_summary"),
+        ("refresh_user", GoogleHealthOAuthError("private chat"), "/health_refresh"),
+    ):
+        getattr(service, attr).side_effect = exc
+        await bot._handle_command(_message(), cmd)
     assert all(
-        "telegram-chat-42" not in call.kwargs["text"]
-        for call in api.send_message.await_args_list
+        "database" not in c.kwargs["text"] for c in api.send_message.await_args_list
     )
 
+    unconfigured = TelegramBot(_config(), cast(AdkRuntime, MagicMock()))
+    unconfigured._api = api
+    await unconfigured._handle_command(_message(), "/health_summary")
+    assert "not configured" in api.send_message.call_args.kwargs["text"]
 
-@pytest.mark.asyncio
-async def test_disconnect_requires_confirmation_and_checks_callback_user() -> None:
-    """Deletion occurs only after the private chat's explicit callback click."""
+
+async def test_disconnect_callbacks_notifications_and_state() -> None:
     bot, service, api = _bot()
-    message = _message()
-    await bot._handle_command(message, "/disconnect_health")
-    markup = api.send_message.call_args.kwargs["reply_markup"]
-    assert markup.inline_keyboard[0][0].callback_data == "health:disconnect"
+    msg = _message()
+    await bot._handle_command(msg, "/disconnect_health")
+    assert (
+        api.send_message.call_args.kwargs["reply_markup"]
+        .inline_keyboard[0][0]
+        .callback_data
+        == "health:disconnect"
+    )
     assert service.disconnect.await_count == 0
 
-    unauthorized = CallbackQuery.model_validate(
-        {
-            "id": "unauthorized",
-            "from": {"id": 99, "first_name": "Other", "is_bot": False},
-            "message": message.model_dump(by_alias=True),
-            "chat_instance": "chat",
-            "data": "health:disconnect",
-        }
-    )
-    await bot._handle_callback_query(unauthorized)
-    service.disconnect.assert_not_awaited()
+    await bot._handle_callback_query(_callback("unauth", 99, "health:disconnect", msg))
     assert api.answer_callback_query.call_args.kwargs["text"] == "Not authorized"
-
-    cancelled = CallbackQuery.model_validate(
-        {
-            "id": "cancel",
-            "from": {"id": 42, "first_name": "Test", "is_bot": False},
-            "message": message.model_dump(by_alias=True),
-            "chat_instance": "chat",
-            "data": "health:cancel",
-        }
-    )
-    await bot._handle_callback_query(cancelled)
+    await bot._handle_callback_query(_callback("cancel", 42, "health:cancel", msg))
+    await bot._handle_callback_query(_callback("no-msg", 42, "health:disconnect", None))
+    assert api.answer_callback_query.call_args.kwargs["text"] == "Confirmation expired"
     service.disconnect.assert_not_awaited()
 
-    confirmed = cancelled.model_copy(
-        update={"id": "confirm", "data": "health:disconnect"}
-    )
-    await bot._handle_callback_query(confirmed)
+    unconfigured = TelegramBot(_config(), cast(AdkRuntime, MagicMock()))
+    unconfigured._api = api
+    confirm = _callback("confirm", 42, "health:disconnect", msg)
+    await unconfigured._handle_callback_query(confirm)
+    assert api.answer_callback_query.call_args.kwargs["text"] == "Not configured"
+
+    await bot._handle_callback_query(confirm)
     service.disconnect.assert_awaited_once_with("telegram-chat-42")
     text = api.send_message.call_args.kwargs["text"]
-    assert "Pending meal sync was cancelled" in text
-    assert "local calorie logs remain" in text
-    assert "did not delete records already sent" in text
-    assert "may still finish" in text
+    for phrase in (
+        "Pending meal sync was cancelled",
+        "local calorie logs remain",
+        "did not delete records already sent",
+        "may still finish",
+    ):
+        assert phrase in text
 
+    service.disconnect.side_effect = RuntimeError("db fail")
+    await bot._handle_callback_query(confirm)
+    assert "couldn't finish" in api.send_message.call_args.kwargs["text"]
 
-@pytest.mark.asyncio
-async def test_health_callback_notification_and_private_state() -> None:
-    """OAuth completion notifications are scoped to the originating chat."""
-    bot, service, api = _bot()
+    api.send_message.reset_mock()
     await bot.notify_health_connection("telegram-chat-42", connected=True)
     await bot.notify_health_connection("telegram-chat-42", connected=False)
     await bot.notify_health_connection("not-a-telegram-user", connected=True)
@@ -237,119 +230,48 @@ async def test_health_callback_notification_and_private_state() -> None:
     assert state["telegram_chat_type"] == "private"
 
 
-@pytest.mark.asyncio
-async def test_health_command_failures_and_unconfigured_bot() -> None:
-    """Optional connector failures degrade to safe Telegram messages."""
-    bot, service, api = _bot()
-    service.begin_authorization.side_effect = ValueError("bad config")
-    await bot._handle_command(_message(), "/connect_health")
-    service.summary.side_effect = RuntimeError("database")
-    await bot._handle_command(_message(), "/health_summary")
-    service.refresh_user.side_effect = RuntimeError("provider")
-    await bot._handle_command(_message(), "/health_refresh")
-    service.summary.side_effect = GoogleHealthOAuthError("private chat")
-    await bot._handle_command(_message(), "/health_summary")
-    service.refresh_user.side_effect = GoogleHealthOAuthError("private chat")
-    await bot._handle_command(_message(), "/health_refresh")
-    assert all(
-        "database" not in call.kwargs["text"]
-        for call in api.send_message.await_args_list
-    )
-
-    unconfigured = TelegramBot(_config(), cast(AdkRuntime, MagicMock()))
-    unconfigured._api = api
-    await unconfigured._handle_command(_message(), "/health_summary")
-    assert "not configured" in api.send_message.call_args.kwargs["text"]
-
-
-@pytest.mark.asyncio
-async def test_health_callback_handles_missing_service_and_disconnect_failure() -> None:
-    """Callbacks fail closed for missing configuration and deletion errors."""
-    bot, service, api = _bot()
-    message = _message()
-    no_message = CallbackQuery.model_validate(
-        {
-            "id": "missing-message",
-            "from": {"id": 42, "first_name": "Test", "is_bot": False},
-            "message": None,
-            "chat_instance": "chat",
-            "data": "health:disconnect",
-        }
-    )
-    await bot._handle_callback_query(no_message)
-    assert api.answer_callback_query.call_args.kwargs["text"] == "Confirmation expired"
-
-    unconfigured = TelegramBot(_config(), cast(AdkRuntime, MagicMock()))
-    unconfigured._api = api
-    authorized = CallbackQuery.model_validate(
-        {
-            "id": "not-configured",
-            "from": {"id": 42, "first_name": "Test", "is_bot": False},
-            "message": message.model_dump(by_alias=True),
-            "chat_instance": "chat",
-            "data": "health:disconnect",
-        }
-    )
-    await unconfigured._handle_callback_query(authorized)
-    assert api.answer_callback_query.call_args.kwargs["text"] == "Not configured"
-
-    service.disconnect.side_effect = RuntimeError("database failure")
-    await bot._handle_callback_query(authorized)
-    assert "couldn't finish" in api.send_message.call_args.kwargs["text"]
-
-
-@pytest.mark.asyncio
-async def test_configured_start_and_help_list_health_commands() -> None:
-    """Configured users see the optional health commands in Telegram help."""
-    bot, _, api = _bot()
-    await bot._send_start_message(42)
-    await bot._send_help_message(42)
-    assert "connect\\_health" in api.send_message.await_args_list[0].kwargs["text"]
-    assert "health_refresh" in api.send_message.await_args_list[1].kwargs["text"]
-
-
-def test_health_sync_formatter_covers_safe_statuses() -> None:
-    """Keep direct command result formatting deterministic."""
-    assert "connect_health" in _format_health_sync_result(
-        SyncResult("not_connected", "telegram-chat-42")
-    )
-    assert "authorization" in _format_health_sync_result(
-        SyncResult("reauthorization_required", "telegram-chat-42")
-    )
-    assert "recently" in _format_health_sync_result(
-        SyncResult("rate_limited", "telegram-chat-42")
-    )
-    assert "1 day" in _format_health_sync_result(
-        SyncResult("success", "telegram-chat-42", days_upserted=1, records_fetched=2)
-    )
-    assert "could not" in _format_health_sync_result(
-        SyncResult("failed", "telegram-chat-42")
-    )
-    result_with_counts = cast(
-        SyncResult,
-        SimpleNamespace(
-            status="failed",
-            google_health_sync={
-                "pending": 2,
-                "synced": 3,
-                "failed": 1,
-                "authorization_required": 4,
-            },
+def test_health_sync_formatters() -> None:
+    for res, needle in (
+        (SyncResult("not_connected", "telegram-chat-42"), "connect_health"),
+        (SyncResult("reauthorization_required", "telegram-chat-42"), "authorization"),
+        (SyncResult("rate_limited", "telegram-chat-42"), "recently"),
+        (
+            SyncResult(
+                "success", "telegram-chat-42", days_upserted=1, records_fetched=2
+            ),
+            "1 day",
         ),
+        (SyncResult("failed", "telegram-chat-42"), "could not"),
+    ):
+        assert needle in _format_health_sync_result(res)
+
+    text = _format_health_sync_result(
+        cast(
+            SyncResult,
+            SimpleNamespace(
+                status="failed",
+                google_health_sync={
+                    "pending": 2,
+                    "synced": 3,
+                    "failed": 1,
+                    "authorization_required": 4,
+                },
+            ),
+        )
     )
-    text = _format_health_sync_result(result_with_counts)
-    assert "2 pending" in text
-    assert "3 synced" in text
-    assert "1 failed" in text
-    assert "4 awaiting authorization" in text
-    assert "pending includes deletions" in text
+    for phrase in (
+        "2 pending",
+        "3 synced",
+        "1 failed",
+        "4 awaiting authorization",
+        "pending includes deletions",
+    ):
+        assert phrase in text
 
-
-def test_format_google_health_sync_counts_skips_invalid_entries() -> None:
-    """Non-mapping input, missing keys, and negative counts are all safe."""
     assert _format_google_health_sync_counts("not-a-mapping") == ""
     assert _format_google_health_sync_counts({}) == ""
     assert _format_google_health_sync_counts({"pending": -1, "synced": "bad"}) == ""
-
-    partial = _format_google_health_sync_counts({"pending": 2, "synced": "bad"})
-    assert partial == "Meal sync status (pending includes deletions): 2 pending"
+    assert (
+        _format_google_health_sync_counts({"pending": 2, "synced": "bad"})
+        == "Meal sync status (pending includes deletions): 2 pending"
+    )

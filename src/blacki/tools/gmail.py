@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 GMAIL_RESULT_SPILL_THRESHOLD_BYTES = 8 * 1024
 GMAIL_INLINE_BODY_CHAR_LIMIT = 2_000
 GMAIL_INLINE_TOTAL_BODY_CHAR_LIMIT = 8_000
+_BODY_KEYS = frozenset({"text_body", "html_body"})
 
 _ACTIVE_SERVICE: ContextVar[GmailService | None] = ContextVar(
     "blacki_active_gmail_service",
@@ -45,10 +46,7 @@ _ACTIVE_SERVICE: ContextVar[GmailService | None] = ContextVar(
 
 
 def _safe_gmail_error_result(error: GmailError) -> dict[str, Any]:
-    result: dict[str, Any] = {
-        "status": "error",
-        "error": str(error),
-    }
+    result: dict[str, Any] = {"status": "error", "error": str(error)}
     if isinstance(error, GmailApiError) and error.error_code:
         result["error_code"] = error.error_code
     return result
@@ -59,6 +57,33 @@ async def _ensure_storage_ready(storage: SqliteGmailStorage) -> None:
         await storage.initialize()
 
 
+def _resolve_storage(storage: SqliteGmailStorage | None = None) -> SqliteGmailStorage:
+    if storage is not None:
+        return storage
+    try:
+        return get_container().gmail_storage
+    except RuntimeError as exc:
+        raise GmailCredentialError("Gmail storage is not available") from exc
+
+
+def _map_gmail_bodies(value: object, on_body: Callable[[object], object]) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: on_body(item)
+            if key in _BODY_KEYS
+            else _map_gmail_bodies(item, on_body)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_map_gmail_bodies(item, on_body) for item in value]
+    return value
+
+
+async def _get_sandbox(tool_context: ToolContext) -> Any | None:
+    result = await get_sandbox_manager().get_or_create_sandbox(tool_context.state)
+    return None if result.get("error") else result.get("sandbox")
+
+
 async def _materialize_large_gmail_result(
     result: dict[str, Any],
     *,
@@ -66,15 +91,22 @@ async def _materialize_large_gmail_result(
     tool_context: ToolContext,
 ) -> dict[str, Any]:
     """Keep large Gmail bodies out of the model context when a sandbox exists."""
-    if not _gmail_body_present(result):
-        return result
+    has_body = False
+    body_size = 0
 
+    def _strip_and_measure(value: object) -> str:
+        nonlocal has_body, body_size
+        if value:
+            has_body = True
+        if isinstance(value, str):
+            body_size += len(value.encode("utf-8"))
+        return ""
+
+    stripped = cast(dict[str, Any], _map_gmail_bodies(result, _strip_and_measure))
+    if not has_body:
+        return result
     try:
-        serialized = json.dumps(
-            result,
-            ensure_ascii=False,
-            sort_keys=True,
-        ).encode("utf-8")
+        serialized = json.dumps(result, ensure_ascii=False, sort_keys=True).encode()
     except (TypeError, ValueError):
         return _truncate_gmail_result(result)
     if len(serialized) <= GMAIL_RESULT_SPILL_THRESHOLD_BYTES:
@@ -85,89 +117,35 @@ async def _materialize_large_gmail_result(
         f"{sha256(identity.encode('utf-8')).hexdigest()[:16]}.json"
     )
     try:
-        sandbox_result = await get_sandbox_manager().get_or_create_sandbox(
-            tool_context.state
-        )
-        sandbox = sandbox_result.get("sandbox")
-        if sandbox_result.get("error") or sandbox is None:
+        sandbox = await _get_sandbox(tool_context)
+        if sandbox is None:
             return _truncate_gmail_result(result)
         await sandbox.files.write_file(sandbox_path, serialized)
     except Exception:
         return _truncate_gmail_result(result)
 
-    compact = cast(dict[str, Any], _strip_gmail_bodies(result))
-    compact["body_storage"] = "sandbox"
-    compact["sandbox_path"] = sandbox_path
-    compact["body_size_bytes"] = _gmail_body_size(result)
-    return compact
+    stripped["body_storage"] = "sandbox"
+    stripped["sandbox_path"] = sandbox_path
+    stripped["body_size_bytes"] = body_size
+    return stripped
 
 
 def _truncate_gmail_result(result: dict[str, Any]) -> dict[str, Any]:
     """Bound a Gmail result when its session sandbox cannot store the body."""
-    compact = cast(
-        dict[str, Any],
-        _truncate_gmail_bodies(result, [GMAIL_INLINE_TOTAL_BODY_CHAR_LIMIT]),
-    )
+    remaining = GMAIL_INLINE_TOTAL_BODY_CHAR_LIMIT
+
+    def _truncate(value: object) -> object:
+        nonlocal remaining
+        if not isinstance(value, str):
+            return value
+        limit = min(GMAIL_INLINE_BODY_CHAR_LIMIT, remaining)
+        remaining -= limit
+        return value[:limit]
+
+    compact = cast(dict[str, Any], _map_gmail_bodies(result, _truncate))
     compact["body_storage"] = "inline_truncated"
     compact["body_truncated"] = True
     return compact
-
-
-def _gmail_body_present(value: object) -> bool:
-    if isinstance(value, dict):
-        if any(value.get(key) for key in ("text_body", "html_body")):
-            return True
-        return any(_gmail_body_present(item) for item in value.values())
-    if isinstance(value, list):
-        return any(_gmail_body_present(item) for item in value)
-    return False
-
-
-def _gmail_body_size(value: object) -> int:
-    if isinstance(value, dict):
-        size = 0
-        for key in ("text_body", "html_body"):
-            body = value.get(key)
-            if isinstance(body, str):
-                size += len(body.encode("utf-8"))
-        return size + sum(
-            _gmail_body_size(item)
-            for key, item in value.items()
-            if key not in {"text_body", "html_body"}
-        )
-    if isinstance(value, list):
-        return sum(_gmail_body_size(item) for item in value)
-    return 0
-
-
-def _strip_gmail_bodies(value: object) -> dict[str, Any] | list[Any] | object:
-    if isinstance(value, dict):
-        return {
-            key: "" if key in {"text_body", "html_body"} else _strip_gmail_bodies(item)
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [_strip_gmail_bodies(item) for item in value]
-    return value
-
-
-def _truncate_gmail_bodies(
-    value: object,
-    remaining_chars: list[int],
-) -> dict[str, Any] | list[Any] | object:
-    if isinstance(value, dict):
-        truncated: dict[str, Any] = {}
-        for key, item in value.items():
-            if key in {"text_body", "html_body"} and isinstance(item, str):
-                limit = min(GMAIL_INLINE_BODY_CHAR_LIMIT, remaining_chars[0])
-                truncated[key] = item[:limit]
-                remaining_chars[0] -= limit
-            else:
-                truncated[key] = _truncate_gmail_bodies(item, remaining_chars)
-        return truncated
-    if isinstance(value, list):
-        return [_truncate_gmail_bodies(item, remaining_chars) for item in value]
-    return value
 
 
 @asynccontextmanager
@@ -178,41 +156,51 @@ async def _service_for_context(
     if user_id is None:
         raise GmailCredentialError("Gmail is available only to a private Telegram user")
     state = tool_context.state
-    chat_type = state.get("telegram_chat_type")
-    if chat_type is not None and chat_type != "private":
-        raise GmailCredentialError("Gmail is available only in a private chat")
-    state_user_id = state.get("user_id")
-    if state_user_id is not None and state_user_id != tool_context.user_id:
-        raise GmailCredentialError("Gmail user context does not match the session")
     chat_id = state.get("telegram_chat_id")
+    if state.get("telegram_chat_type") not in (None, "private"):
+        raise GmailCredentialError("Gmail is available only in a private chat")
+    if state.get("user_id") not in (None, tool_context.user_id):
+        raise GmailCredentialError("Gmail user context does not match the session")
     if chat_id is not None and user_id != f"telegram-chat-{chat_id}":
         raise GmailCredentialError("Gmail user context does not match the chat")
-    sender_user_id = state.get(SENDER_STATE_KEY)
-    if sender_user_id is not None and str(sender_user_id) != str(chat_id):
+    sender_id = state.get(SENDER_STATE_KEY)
+    if sender_id is not None and str(sender_id) != str(chat_id):
         raise GmailCredentialError("Gmail sender context does not match the chat")
+
     active = _ACTIVE_SERVICE.get()
     if active is not None:
-        await _ensure_storage_ready(active.storage)
-        if not await active.storage.has_connection(user_id):
+        service, owns_service = active, False
+    else:
+        config = GmailConfig.from_environment()
+        if config is None:
+            raise GmailConfigurationError(
+                "Gmail is not configured on this Blacki server"
+            )
+        service, owns_service = GmailService(config, _resolve_storage()), True
+    try:
+        await _ensure_storage_ready(service.storage)
+        if not await service.storage.has_connection(user_id):
             raise GmailCredentialError("Gmail is not connected for this user")
-        yield active, user_id
-        return
-
-    config = GmailConfig.from_environment()
-    if config is None:
-        raise GmailConfigurationError("Gmail is not configured on this Blacki server")
-    try:
-        storage = get_container().gmail_storage
-    except RuntimeError as exc:
-        raise GmailCredentialError("Gmail storage is not available") from exc
-    await _ensure_storage_ready(storage)
-    if not await storage.has_connection(user_id):
-        raise GmailCredentialError("Gmail is not connected for this user")
-    service = GmailService(config, storage)
-    try:
         yield service, user_id
     finally:
-        await service.close()
+        if owns_service:
+            await service.close()
+
+
+async def _call_gmail(
+    tool_context: ToolContext,
+    method: str,
+    *,
+    spill_identity: str | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    async with _service_for_context(tool_context) as (service, user_id):
+        result = cast(dict[str, Any], await getattr(service, method)(user_id, **kwargs))
+        if spill_identity is None:
+            return result
+        return await _materialize_large_gmail_result(
+            result, identity=spill_identity, tool_context=tool_context
+        )
 
 
 async def gmail_search_messages(
@@ -223,13 +211,13 @@ async def gmail_search_messages(
     tool_context: ToolContext,
 ) -> dict[str, Any]:
     """Search the connected user's non-spam, non-trash Gmail messages."""
-    async with _service_for_context(tool_context) as (service, user_id):
-        return await service.search_messages(
-            user_id,
-            query=query,
-            max_results=max_results,
-            page_token=page_token,
-        )
+    return await _call_gmail(
+        tool_context,
+        "search_messages",
+        query=query,
+        max_results=max_results,
+        page_token=page_token,
+    )
 
 
 async def gmail_get_message(
@@ -238,13 +226,12 @@ async def gmail_get_message(
     tool_context: ToolContext,
 ) -> dict[str, Any]:
     """Read one message, spilling large bodies into the session sandbox."""
-    async with _service_for_context(tool_context) as (service, user_id):
-        result = await service.get_message(user_id, message_id=message_id)
-        return await _materialize_large_gmail_result(
-            result,
-            identity=f"message:{message_id}",
-            tool_context=tool_context,
-        )
+    return await _call_gmail(
+        tool_context,
+        "get_message",
+        spill_identity=f"message:{message_id}",
+        message_id=message_id,
+    )
 
 
 async def gmail_get_thread(
@@ -254,17 +241,13 @@ async def gmail_get_thread(
     tool_context: ToolContext,
 ) -> dict[str, Any]:
     """Read a bounded thread, spilling large bodies into the session sandbox."""
-    async with _service_for_context(tool_context) as (service, user_id):
-        result = await service.get_thread(
-            user_id,
-            thread_id=thread_id,
-            max_messages=max_messages,
-        )
-        return await _materialize_large_gmail_result(
-            result,
-            identity=f"thread:{thread_id}",
-            tool_context=tool_context,
-        )
+    return await _call_gmail(
+        tool_context,
+        "get_thread",
+        spill_identity=f"thread:{thread_id}",
+        thread_id=thread_id,
+        max_messages=max_messages,
+    )
 
 
 async def gmail_download_attachment(
@@ -276,15 +259,10 @@ async def gmail_download_attachment(
     """Download one requested Gmail attachment into this session's sandbox."""
     async with _service_for_context(tool_context) as (service, user_id):
         attachment = await service.download_attachment(
-            user_id,
-            message_id=message_id,
-            part_id=part_id,
+            user_id, message_id=message_id, part_id=part_id
         )
-        sandbox_result = await get_sandbox_manager().get_or_create_sandbox(
-            tool_context.state
-        )
-        sandbox = sandbox_result.get("sandbox")
-        if sandbox_result.get("error") or sandbox is None:
+        sandbox = await _get_sandbox(tool_context)
+        if sandbox is None:
             raise GmailCredentialError("Gmail attachment sandbox is unavailable")
 
         filename = sanitize_display_name(attachment.filename)
@@ -319,12 +297,9 @@ async def gmail_list_drafts(
     tool_context: ToolContext,
 ) -> dict[str, Any]:
     """List the connected user's Gmail drafts without sending anything."""
-    async with _service_for_context(tool_context) as (service, user_id):
-        return await service.list_drafts(
-            user_id,
-            max_results=max_results,
-            page_token=page_token,
-        )
+    return await _call_gmail(
+        tool_context, "list_drafts", max_results=max_results, page_token=page_token
+    )
 
 
 async def gmail_get_draft(
@@ -333,13 +308,9 @@ async def gmail_get_draft(
     tool_context: ToolContext,
 ) -> dict[str, Any]:
     """Read one draft, including bounded body text and recipient headers."""
-    async with _service_for_context(tool_context) as (service, user_id):
-        result = await service.get_draft(user_id, draft_id=draft_id)
-        return await _materialize_large_gmail_result(
-            result,
-            identity=f"draft:{draft_id}",
-            tool_context=tool_context,
-        )
+    return await _call_gmail(
+        tool_context, "get_draft", spill_identity=f"draft:{draft_id}", draft_id=draft_id
+    )
 
 
 async def gmail_create_draft(
@@ -353,16 +324,16 @@ async def gmail_create_draft(
     tool_context: ToolContext,
 ) -> dict[str, Any]:
     """Create a Gmail draft; this tool never sends it."""
-    async with _service_for_context(tool_context) as (service, user_id):
-        return await service.create_draft(
-            user_id,
-            to=to,
-            subject=subject,
-            body=body,
-            cc=cc,
-            bcc=bcc,
-            reply_to_message_id=reply_to_message_id,
-        )
+    return await _call_gmail(
+        tool_context,
+        "create_draft",
+        to=to,
+        subject=subject,
+        body=body,
+        cc=cc,
+        bcc=bcc,
+        reply_to_message_id=reply_to_message_id,
+    )
 
 
 async def gmail_send_draft(
@@ -376,16 +347,16 @@ async def gmail_send_draft(
     tool_context: ToolContext,
 ) -> dict[str, Any]:
     """Send a confirmed draft only if its content still matches."""
-    async with _service_for_context(tool_context) as (service, user_id):
-        return await service.send_draft(
-            user_id,
-            draft_id=draft_id,
-            expected_to=expected_to,
-            expected_cc=expected_cc,
-            expected_bcc=expected_bcc,
-            expected_subject=expected_subject,
-            expected_content_sha256=expected_content_sha256,
-        )
+    return await _call_gmail(
+        tool_context,
+        "send_draft",
+        draft_id=draft_id,
+        expected_to=expected_to,
+        expected_cc=expected_cc,
+        expected_bcc=expected_bcc,
+        expected_subject=expected_subject,
+        expected_content_sha256=expected_content_sha256,
+    )
 
 
 async def gmail_list_labels(
@@ -393,8 +364,7 @@ async def gmail_list_labels(
     tool_context: ToolContext,
 ) -> dict[str, Any]:
     """List Gmail labels without changing mailbox state."""
-    async with _service_for_context(tool_context) as (service, user_id):
-        return await service.list_labels(user_id)
+    return await _call_gmail(tool_context, "list_labels")
 
 
 async def gmail_create_label(
@@ -403,8 +373,7 @@ async def gmail_create_label(
     tool_context: ToolContext,
 ) -> dict[str, Any]:
     """Create one non-system Gmail label."""
-    async with _service_for_context(tool_context) as (service, user_id):
-        return await service.create_label(user_id, name=name)
+    return await _call_gmail(tool_context, "create_label", name=name)
 
 
 async def gmail_modify_message_labels(
@@ -415,13 +384,13 @@ async def gmail_modify_message_labels(
     tool_context: ToolContext,
 ) -> dict[str, Any]:
     """Modify only non-system labels on one Gmail message."""
-    async with _service_for_context(tool_context) as (service, user_id):
-        return await service.modify_message_labels(
-            user_id,
-            message_id=message_id,
-            add_label_ids=add_label_ids,
-            remove_label_ids=remove_label_ids,
-        )
+    return await _call_gmail(
+        tool_context,
+        "modify_message_labels",
+        message_id=message_id,
+        add_label_ids=add_label_ids,
+        remove_label_ids=remove_label_ids,
+    )
 
 
 async def gmail_modify_thread_labels(
@@ -432,13 +401,13 @@ async def gmail_modify_thread_labels(
     tool_context: ToolContext,
 ) -> dict[str, Any]:
     """Modify only non-system labels on one Gmail thread."""
-    async with _service_for_context(tool_context) as (service, user_id):
-        return await service.modify_thread_labels(
-            user_id,
-            thread_id=thread_id,
-            add_label_ids=add_label_ids,
-            remove_label_ids=remove_label_ids,
-        )
+    return await _call_gmail(
+        tool_context,
+        "modify_thread_labels",
+        thread_id=thread_id,
+        add_label_ids=add_label_ids,
+        remove_label_ids=remove_label_ids,
+    )
 
 
 _TOOL_FUNCTIONS: tuple[Callable[..., Any], ...] = (
@@ -474,9 +443,7 @@ class GmailToolset(BaseToolset):
         self.config = config
         self.storage = storage
         self._service = service or GmailService(
-            config,
-            storage,
-            http_client=http_client,
+            config, storage, http_client=http_client
         )
         self._owns_service = service is None
         self._tools = self._build_tools()
@@ -484,7 +451,6 @@ class GmailToolset(BaseToolset):
     def _build_tools(self) -> list[BaseTool]:
         tools: list[BaseTool] = []
         for function in _TOOL_FUNCTIONS:
-            require_confirmation = function is gmail_send_draft
 
             @wraps(function)
             async def bound(
@@ -513,7 +479,7 @@ class GmailToolset(BaseToolset):
             tools.append(
                 FunctionTool(
                     cast(Callable[..., Any], bound),
-                    require_confirmation=require_confirmation,
+                    require_confirmation=function is gmail_send_draft,
                 )
             )
         return tools
@@ -551,13 +517,8 @@ def create_gmail_toolset(
         raise GmailConfigurationError(
             "Gmail is disabled or its shared OAuth configuration is incomplete"
         )
-    if storage is None:
-        try:
-            storage = get_container().gmail_storage
-        except RuntimeError as exc:
-            raise GmailCredentialError("Gmail storage is not available") from exc
     return GmailToolset(
         config=resolved_config,
-        storage=storage,
+        storage=_resolve_storage(storage),
         http_client=http_client,
     )

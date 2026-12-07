@@ -21,6 +21,7 @@ from typing import Any
 
 from blacki.utils.timezone import now_utc
 
+from .archive_worker import _component_key
 from .catalog import HEALTH_STREAMS, HealthStream
 from .config import (
     GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION,
@@ -38,7 +39,6 @@ CATALOG_TYPES = {
     "irnProfile",
     "pairedDevices",
 }
-# Field names and int64 string encodings verified against Google's v4 discovery.
 METRICS: dict[str, tuple[str, ...]] = {
     "steps": ("steps.count",),
     "distance": ("distance.millimeters",),
@@ -72,27 +72,42 @@ INT64_FIELDS = {
     "sleep.summary.minutesAsleep",
     "sleep.summary.minutesAwake",
 }
+_SCOPED_CTE = """
+    WITH scoped AS (
+        SELECT rowid AS rid, payload, digest, last_seen,
+            coalesce(nullif(json_extract(payload, '$.data.name'), ''),
+                     nullif(json_extract(payload, '$.data.dataPointName'), ''))
+                AS provider_id
+        FROM google_health_archive
+        WHERE owner=? AND account=? AND stream=?
+          AND json_extract(payload, '$.representation')=?
+    ), ranked AS (
+        SELECT *, row_number() OVER (
+            PARTITION BY coalesce(provider_id, digest)
+            ORDER BY last_seen DESC, rid DESC
+        ) AS version FROM scoped
+    ), matched AS (
+        SELECT *, health_day(payload) AS day FROM ranked WHERE version=1
+    )
+"""
 
 
-def _component(data_type: str) -> str:
-    parts = data_type.split("-")
-    return parts[0] + "".join(part.title() for part in parts[1:])
+def _err(error: str, **extra: Any) -> dict[str, Any]:
+    return {"status": "error", "error": error, **extra}
 
 
 def _day(payload: str, spec: HealthStream) -> str | None:
     record = json.loads(payload)["data"]
     if spec.method == "rollUp":
-        physical = record.get("startTime")
-        civil = None
+        physical, civil = record.get("startTime"), None
     else:
-        component = record.get(_component(spec.key), {})
+        component = record.get(_component_key(spec.key), {})
         if not isinstance(component, dict):
             return None
-        daily = _date_from_value(component.get("date"))
-        if daily:
+        if daily := _date_from_value(component.get("date")):
             return daily
-        sample = component.get("sampleTime", {})
-        interval = component.get("interval", {})
+        sample = component.get("sampleTime")
+        interval = component.get("interval")
         sample = sample if isinstance(sample, dict) else {}
         interval = interval if isinstance(interval, dict) else {}
         physical = sample.get("physicalTime") or interval.get(
@@ -121,7 +136,6 @@ def _number(value: Any, kind: str | None, allow_string: int) -> float | None:
         if not -(2**63) <= integer <= 2**63 - 1:
             return None
         value = integer
-    # SQLite json_type guarantees numeric values here, or the validated int64.
     result = float(value)
     return result if math.isfinite(result) else None
 
@@ -160,25 +174,6 @@ def _read(
         conn.set_progress_handler(lambda: int(monotonic() > deadline), 1000)
         conn.create_function("health_day", 1, lambda payload: _day(payload, spec))
         conn.create_function("health_number", 3, _number)
-        # Owner/account/type/representation filtering precedes version selection.
-        sql = """
-            WITH scoped AS (
-                SELECT rowid AS rid, payload, digest, last_seen,
-                    coalesce(nullif(json_extract(payload, '$.data.name'), ''),
-                             nullif(json_extract(payload, '$.data.dataPointName'), '')
-                    ) AS provider_id
-                FROM google_health_archive
-                WHERE owner=? AND account=? AND stream=?
-                  AND json_extract(payload, '$.representation')=?
-            ), ranked AS (
-                SELECT *, row_number() OVER (
-                    PARTITION BY coalesce(provider_id, digest)
-                    ORDER BY last_seen DESC, rid DESC
-                ) AS version FROM scoped
-            ), matched AS (
-                SELECT *, health_day(payload) AS day FROM ranked WHERE version=1
-            )
-        """
         params: list[Any] = [owner, account, spec.key, f"{spec.version}:{spec.method}"]
         condition = " WHERE (? IS NULL OR (day>=? AND day<?))"
         date_params = [start, start, end]
@@ -186,33 +181,30 @@ def _read(
             field_path = "$.data." + metric if metric else "$.data"
             query = "".join(
                 (
-                    sql,
-                    """
-                , numbers AS (
-                    SELECT provider_id, health_number(json_extract(payload, ?),
-                        json_type(payload, ?), ?) AS value FROM matched
-            """,
+                    _SCOPED_CTE,
+                    ", numbers AS (SELECT provider_id, health_number("
+                    "json_extract(payload, ?), json_type(payload, ?), ?) AS value "
+                    "FROM matched",
                     condition,
-                    """
-                ) SELECT count(*) AS matched, count(value) AS numeric_inputs,
-                    coalesce(sum(provider_id IS NULL), 0) AS anonymous,
-                    sum(value) AS sum_value, avg(value) AS avg_value,
-                    min(value) AS min_value, max(value) AS max_value,
-                    count(value) AS count_value FROM numbers
-            """,
+                    ") SELECT count(*) AS matched, count(value) AS numeric_inputs, "
+                    "coalesce(sum(provider_id IS NULL), 0) AS anonymous, "
+                    "sum(value) AS sum_value, avg(value) AS avg_value, "
+                    "min(value) AS min_value, max(value) AS max_value, "
+                    "count(value) AS count_value FROM numbers",
                 )
             )
-            row = conn.execute(
-                query,
-                [
-                    *params,
-                    field_path,
-                    field_path,
-                    int(metric in INT64_FIELDS),
-                    *date_params,
-                ],
-            ).fetchone()
-            result = dict(row)
+            result = dict(
+                conn.execute(
+                    query,
+                    [
+                        *params,
+                        field_path,
+                        field_path,
+                        int(metric in INT64_FIELDS),
+                        *date_params,
+                    ],
+                ).fetchone()
+            )
             if metric is None:
                 result["value"] = result["matched"]
             if (
@@ -245,18 +237,15 @@ def _read(
             }
         query = "".join(
             (
-                sql,
+                _SCOPED_CTE,
                 " SELECT rid,payload,provider_id,day FROM matched",
                 condition,
                 " AND rid>? ORDER BY rid LIMIT ?",
             )
         )
-        cursor_rows = conn.execute(query, [*params, *date_params, after, limit + 1])
         records: list[dict[str, Any]] = []
-        used = 0
-        has_more = False
-        last_id = after
-        for row in cursor_rows:
+        used, has_more, last_id = 0, False, after
+        for row in conn.execute(query, [*params, *date_params, after, limit + 1]):
             if len(records) == limit:
                 has_more = True
                 break
@@ -265,7 +254,7 @@ def _read(
                 {field: _field(data, field) for field in fields}
                 if fields
                 else data.get(
-                    _component(spec.key),
+                    _component_key(spec.key),
                     {
                         k: v
                         for k, v in data.items()
@@ -288,20 +277,20 @@ def _read(
                         "message": (
                             "Select scalar fields to keep results within 32 KiB."
                         ),
-                        "available_fields": [name for name in data if len(name) <= 160][
-                            :20
-                        ],
+                        "available_fields": [n for n in data if len(n) <= 160][:20],
                     }
                 has_more = True
                 break
             records.append(item)
             last_id = row["rid"]
             used += size
-        next_cursor = None
-        if has_more:
-            next_cursor = base64.urlsafe_b64encode(
+        next_cursor = (
+            base64.urlsafe_b64encode(
                 json.dumps({"query": fingerprint, "after": last_id}).encode()
             ).decode()
+            if has_more
+            else None
+        )
         return {
             "status": "success",
             "records": records,
@@ -328,7 +317,7 @@ async def query_archive(
     """Validate structured inputs and enforce account identity around a local query."""
     owner = health_user_id_for_telegram_user(user_id)
     if owner is None:
-        return {"status": "error", "error": "Private Telegram identity required"}
+        return _err("Private Telegram identity required")
     connection = await storage.get_connection(owner)
     if connection is None:
         return {"status": "not_connected"}
@@ -344,11 +333,10 @@ async def query_archive(
         }
     spec = next((item for item in HEALTH_STREAMS if item.key == data_type), None)
     if spec is None:
-        return {
-            "status": "error",
-            "error": "Unknown readable data type",
-            "available_types": [item.key for item in HEALTH_STREAMS],
-        }
+        return _err(
+            "Unknown readable data type",
+            available_types=[item.key for item in HEALTH_STREAMS],
+        )
     fields = fields or []
     if (
         type(limit) is not int
@@ -356,47 +344,37 @@ async def query_archive(
         or not isinstance(fields, list)
         or len(fields) > 8
         or any(
-            not isinstance(field, str)
+            not isinstance(f, str)
             or not re.fullmatch(
-                r"[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*){0,5}", field
+                r"[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*){0,5}", f
             )
-            or len(field) > 160
-            for field in fields
+            or len(f) > 160
+            for f in fields
         )
     ):
-        return {
-            "status": "error",
-            "error": "Use a limit of 1-100 and at most eight simple JSON field paths",
-        }
+        return _err("Use a limit of 1-100 and at most eight simple JSON field paths")
     if (
         operation not in {"records", "aggregate"}
         or aggregation not in {"count", "sum", "avg", "min", "max"}
         or aggregation_basis not in {"latest_records", "observations"}
     ):
-        return {
-            "status": "error",
-            "error": "Unsupported query operation, aggregation, or basis",
-        }
+        return _err("Unsupported query operation, aggregation, or basis")
     if operation == "aggregate" and (
         data_type in CATALOG_TYPES
         or (aggregation != "count" and metric is None)
         or (metric is not None and metric not in METRICS.get(data_type, ()))
     ):
-        return {
-            "status": "error",
-            "error": "Select a supported numeric metric for this time-series type",
-            "supported_metrics": list(METRICS.get(data_type, ())),
-        }
+        return _err(
+            "Select a supported numeric metric for this time-series type",
+            supported_metrics=list(METRICS.get(data_type, ())),
+        )
     start = end = None
     if data_type in CATALOG_TYPES:
         if start_date or end_date:
-            return {
-                "status": "error",
-                "error": "Catalog and profile records have no observation-date range",
-            }
+            return _err("Catalog and profile records have no observation-date range")
     else:
         if bool(start_date) != bool(end_date):
-            return {"status": "error", "error": "Supply both start_date and end_date"}
+            return _err("Supply both start_date and end_date")
         try:
             today = now_utc().date()
             first = (
@@ -414,10 +392,7 @@ async def query_archive(
                 raise ValueError("invalid range")
             start, end = first.isoformat(), (last + timedelta(days=1)).isoformat()
         except (ValueError, OverflowError):
-            return {
-                "status": "error",
-                "error": "Use inclusive YYYY-MM-DD dates spanning at most 31 days",
-            }
+            return _err("Use inclusive YYYY-MM-DD dates spanning at most 31 days")
     fingerprint = hashlib.sha256(
         json.dumps(
             [
@@ -450,16 +425,10 @@ async def query_archive(
             ):
                 raise ValueError("invalid cursor")
         except (ValueError, TypeError, KeyError, UnicodeError):
-            return {
-                "status": "error",
-                "error": "Cursor does not match this query and connection",
-            }
+            return _err("Cursor does not match this query and connection")
     databases = await storage.archive.database_path()
     if not databases:
-        return {
-            "status": "error",
-            "error": "Queries require a persistent host database",
-        }
+        return _err("Queries require a persistent host database")
     try:
         result = await asyncio.to_thread(
             _read,

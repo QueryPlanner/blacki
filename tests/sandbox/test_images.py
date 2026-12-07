@@ -140,7 +140,6 @@ def test_inspect_image_bytes_supports_common_formats(
     assert (metadata.width, metadata.height) == size
 
 
-@pytest.mark.asyncio
 async def test_sandbox_view_image_builds_adk_tool_declaration() -> None:
     tool = FunctionTool(func=sandbox_view_image)
     request = LlmRequest()
@@ -311,7 +310,6 @@ def _sandbox_manager(data: bytes) -> tuple[MagicMock, MagicMock]:
     return manager, sandbox
 
 
-@pytest.mark.asyncio
 async def test_sandbox_view_image_returns_separate_visual_parts() -> None:
     manager, sandbox = _sandbox_manager(_png_bytes())
     context = SimpleNamespace(state={})
@@ -329,7 +327,6 @@ async def test_sandbox_view_image_returns_separate_visual_parts() -> None:
     sandbox.files.read_bytes.assert_awaited_once_with("/workspace/uploads/photo.png")
 
 
-@pytest.mark.asyncio
 async def test_sandbox_view_image_uses_reconnected_sandbox_for_restored_file() -> None:
     manager, sandbox = _sandbox_manager(_png_bytes())
     state = {"__sandbox_id__": "restored-sandbox"}
@@ -374,7 +371,6 @@ def test_normalize_sandbox_path_rejects_workspace_root() -> None:
         _normalize_sandbox_path("/workspace")
 
 
-@pytest.mark.asyncio
 async def test_sandbox_view_image_handles_sandbox_and_file_errors() -> None:
     context = SimpleNamespace(state={})
     disabled_manager = MagicMock()
@@ -412,7 +408,6 @@ async def test_sandbox_view_image_handles_sandbox_and_file_errors() -> None:
     assert "secret" not in failed["error"]
 
 
-@pytest.mark.asyncio
 async def test_sandbox_view_image_reports_invalid_image() -> None:
     manager, _ = _sandbox_manager(b"not an image")
     context = SimpleNamespace(state={})
@@ -426,7 +421,6 @@ async def test_sandbox_view_image_reports_invalid_image() -> None:
     assert result["sandbox_path"] == "/workspace/photo.png"
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("image_count", [1, 2], ids=["single", "parallel"])
 async def test_multimodal_plugin_attaches_images_after_adk_event_merge(
     image_count: int,
@@ -502,7 +496,6 @@ async def test_multimodal_plugin_attaches_images_after_adk_event_merge(
     assert next_request.contents == [saved_event.content]
 
 
-@pytest.mark.asyncio
 async def test_multimodal_plugin_ignores_non_part_results() -> None:
     plugin = SandboxMultimodalToolResultsPlugin()
     state: dict[str, Any] = {}
@@ -528,7 +521,6 @@ async def test_multimodal_plugin_ignores_non_part_results() -> None:
     assert state == {}
 
 
-@pytest.mark.asyncio
 async def test_multimodal_plugin_ignores_unrelated_events() -> None:
     plugin = SandboxMultimodalToolResultsPlugin()
 

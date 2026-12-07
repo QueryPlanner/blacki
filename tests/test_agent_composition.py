@@ -113,7 +113,6 @@ class ToolFailureLlm(BaseLlm):
         )
 
 
-@pytest.mark.asyncio
 async def test_telegram_tool_failure_does_not_fail_the_root_runner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

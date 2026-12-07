@@ -9,46 +9,57 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
+from datetime import date
 from typing import Any
 
 from blacki.storage.base import SqlStorage
 from blacki.utils.timezone import now_utc
+
+_SCHEMA_DDL = (
+    """CREATE TABLE IF NOT EXISTS google_health_archive (
+        owner TEXT NOT NULL, account TEXT NOT NULL, stream TEXT NOT NULL,
+        digest TEXT NOT NULL, payload TEXT NOT NULL,
+        first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
+        PRIMARY KEY (owner, account, stream, digest))""",
+    """CREATE TABLE IF NOT EXISTS google_health_imports (
+        owner TEXT NOT NULL, stream TEXT NOT NULL, generation TEXT NOT NULL,
+        checkpoint TEXT NOT NULL, updated_at TEXT NOT NULL,
+        PRIMARY KEY (owner, stream))""",
+    """CREATE TABLE IF NOT EXISTS google_health_import_tokens (
+        owner TEXT NOT NULL, stream TEXT NOT NULL, scan TEXT NOT NULL,
+        digest TEXT NOT NULL, PRIMARY KEY (owner, stream, scan, digest))""",
+    """CREATE TABLE IF NOT EXISTS google_health_archive_bounds (
+        owner TEXT NOT NULL, account TEXT NOT NULL, observed_start TEXT NOT NULL,
+        PRIMARY KEY (owner, account))""",
+)
+
+_COVERAGE_KEYS = frozenset(
+    {
+        "status",
+        "representation",
+        "completed",
+        "attempted",
+        "error",
+        "historyStart",
+        "coveredStart",
+        "rangeStart",
+        "rangeEnd",
+        "recordsSeen",
+        "mediaStatus",
+    }
+)
+
+
+def _token_digest(request: str, token: str) -> str:
+    return hashlib.sha256(f"{request}:{token}".encode()).hexdigest()
 
 
 class HealthArchiveStorage(SqlStorage):
     """Persist bounded pages and their checkpoints in the same transaction."""
 
     async def _create_tables(self) -> None:
-        await self._conn.execute("""
-            CREATE TABLE IF NOT EXISTS google_health_archive (
-                owner TEXT NOT NULL, account TEXT NOT NULL, stream TEXT NOT NULL,
-                digest TEXT NOT NULL, payload TEXT NOT NULL,
-                first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
-                PRIMARY KEY (owner, account, stream, digest)
-            )
-        """)
-        await self._conn.execute("""
-            CREATE TABLE IF NOT EXISTS google_health_imports (
-                owner TEXT NOT NULL, stream TEXT NOT NULL, generation TEXT NOT NULL,
-                checkpoint TEXT NOT NULL, updated_at TEXT NOT NULL,
-                PRIMARY KEY (owner, stream)
-            )
-        """)
-
-        await self._conn.execute("""
-            CREATE TABLE IF NOT EXISTS google_health_import_tokens (
-                owner TEXT NOT NULL, stream TEXT NOT NULL, scan TEXT NOT NULL,
-                digest TEXT NOT NULL, PRIMARY KEY (owner, stream, scan, digest)
-            )
-        """)
-
-        await self._conn.execute("""
-            CREATE TABLE IF NOT EXISTS google_health_archive_bounds (
-                owner TEXT NOT NULL, account TEXT NOT NULL,
-                observed_start TEXT NOT NULL,
-                PRIMARY KEY (owner, account)
-            )
-        """)
+        for ddl in _SCHEMA_DDL:
+            await self._conn.execute(ddl)
 
     async def observed_start(self, owner: str) -> str | None:
         rows = await self._fetch_all(
@@ -73,30 +84,19 @@ class HealthArchiveStorage(SqlStorage):
         row = await self._fetch_one(
             "SELECT 1 FROM google_health_import_tokens "
             "WHERE owner = ? AND stream = ? AND scan = ? AND digest = ?",
-            (
-                owner,
-                stream,
-                scan,
-                hashlib.sha256(f"{request}:{token}".encode()).hexdigest(),
-            ),
+            (owner, stream, scan, _token_digest(request, token)),
         )
         return row is not None
 
     async def clear(self, owner: str, *, records: bool = True) -> None:
         """Clear within the caller's connection lifecycle transaction."""
-        await self._conn.execute(
-            "DELETE FROM google_health_imports WHERE owner = ?", (owner,)
-        )
-        await self._conn.execute(
-            "DELETE FROM google_health_import_tokens WHERE owner = ?", (owner,)
-        )
+        tables = ["google_health_imports", "google_health_import_tokens"]
         if records:
+            tables.extend(["google_health_archive_bounds", "google_health_archive"])
+        for table in tables:
             await self._conn.execute(
-                "DELETE FROM google_health_archive_bounds WHERE owner = ?",
+                f"DELETE FROM {table} WHERE owner = ?",  # noqa: S608
                 (owner,),
-            )
-            await self._conn.execute(
-                "DELETE FROM google_health_archive WHERE owner = ?", (owner,)
             )
 
     async def progress(self, owner: str) -> dict[str, dict[str, Any]]:
@@ -114,8 +114,6 @@ class HealthArchiveStorage(SqlStorage):
         )
         if row is None:
             return None
-        from datetime import date
-
         value = (
             json.loads(row["payload"]).get("data", {}).get("membershipStartDate", {})
         )
@@ -138,91 +136,83 @@ class HealthArchiveStorage(SqlStorage):
     ) -> bool:
         """Reject stale work after disconnect, reconsent, or another page commit."""
         timestamp = now_utc().isoformat()
-        async with self._lock:
-            await self._conn.execute("BEGIN")
-            try:
-                connection = await self._fetch_one(
-                    "SELECT health_user_id, generation, status "
-                    "FROM google_health_connections "
-                    "WHERE telegram_user_id = ?",
-                    (owner,),
+        async with self._transaction():
+            connection = await self._fetch_one(
+                "SELECT health_user_id, generation, status "
+                "FROM google_health_connections WHERE telegram_user_id = ?",
+                (owner,),
+            )
+            previous = await self._fetch_one(
+                "SELECT checkpoint FROM google_health_imports "
+                "WHERE owner = ? AND stream = ?",
+                (owner, stream),
+            )
+            actual = json.loads(previous["checkpoint"]) if previous else None
+            if (
+                connection is None
+                or connection["health_user_id"] != account
+                or connection["generation"] != generation
+                or connection["status"] != "connected"
+                or actual != expected
+            ):
+                return False
+            if checkpoint.get("scanId"):
+                await self._conn.execute(
+                    "DELETE FROM google_health_import_tokens "
+                    "WHERE owner = ? AND stream = ? AND scan != ?",
+                    (owner, stream, checkpoint["scanId"]),
                 )
-                previous = await self._fetch_one(
-                    "SELECT checkpoint FROM google_health_imports "
-                    "WHERE owner = ? AND stream = ?",
-                    (owner, stream),
-                )
-                actual = json.loads(previous["checkpoint"]) if previous else None
-                if (
-                    connection is None
-                    or connection["health_user_id"] != account
-                    or connection["generation"] != generation
-                    or connection["status"] != "connected"
-                    or actual != expected
-                ):
-                    await self._conn.execute("ROLLBACK")
-                    return False
-                if checkpoint.get("scanId"):
-                    await self._conn.execute(
-                        "DELETE FROM google_health_import_tokens "
-                        "WHERE owner = ? AND stream = ? AND scan != ?",
-                        (owner, stream, checkpoint["scanId"]),
-                    )
-                if checkpoint.get("pageToken"):
-                    await self._conn.execute(
-                        "INSERT OR IGNORE INTO google_health_import_tokens "
-                        "VALUES (?, ?, ?, ?)",
-                        (
-                            owner,
-                            stream,
-                            checkpoint["scanId"],
-                            hashlib.sha256(
-                                (
-                                    str(checkpoint.get("requestSignature", ""))
-                                    + ":"
-                                    + str(checkpoint["pageToken"])
-                                ).encode()
-                            ).hexdigest(),
+            if checkpoint.get("pageToken"):
+                await self._conn.execute(
+                    "INSERT OR IGNORE INTO google_health_import_tokens "
+                    "VALUES (?, ?, ?, ?)",
+                    (
+                        owner,
+                        stream,
+                        checkpoint["scanId"],
+                        _token_digest(
+                            str(checkpoint.get("requestSignature", "")),
+                            str(checkpoint["pageToken"]),
                         ),
-                    )
-                if observed_start:
-                    await self._conn.execute(
-                        "INSERT INTO google_health_archive_bounds VALUES (?, ?, ?) "
-                        "ON CONFLICT(owner, account) DO UPDATE SET "
-                        "observed_start = min(observed_start, excluded.observed_start)",
-                        (owner, account, observed_start),
-                    )
+                    ),
+                )
+            if observed_start:
+                await self._conn.execute(
+                    "INSERT INTO google_health_archive_bounds VALUES (?, ?, ?) "
+                    "ON CONFLICT(owner, account) DO UPDATE SET "
+                    "observed_start = min(observed_start, excluded.observed_start)",
+                    (owner, account, observed_start),
+                )
+            if records:
+                record_rows = []
                 for record in records:
                     payload = json.dumps(
                         record, sort_keys=True, separators=(",", ":"), allow_nan=False
                     )
                     digest = hashlib.sha256(payload.encode()).hexdigest()
-                    await self._conn.execute(
-                        "INSERT INTO google_health_archive "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?) "
-                        "ON CONFLICT(owner, account, stream, digest) DO UPDATE "
-                        "SET last_seen = excluded.last_seen",
-                        (owner, account, stream, digest, payload, timestamp, timestamp),
+                    record_rows.append(
+                        (owner, account, stream, digest, payload, timestamp, timestamp)
                     )
-                await self._conn.execute(
-                    "INSERT INTO google_health_imports VALUES (?, ?, ?, ?, ?) "
-                    "ON CONFLICT(owner, stream) DO UPDATE "
-                    "SET generation = excluded.generation, "
-                    "checkpoint = excluded.checkpoint, "
-                    "updated_at = excluded.updated_at",
-                    (
-                        owner,
-                        stream,
-                        generation,
-                        json.dumps(dict(checkpoint), sort_keys=True),
-                        timestamp,
-                    ),
+                await self._conn.executemany(
+                    "INSERT INTO google_health_archive VALUES (?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(owner, account, stream, digest) DO UPDATE "
+                    "SET last_seen = excluded.last_seen",
+                    record_rows,
                 )
-                await self._conn.execute("COMMIT")
-                return True
-            except BaseException:
-                await self._conn.execute("ROLLBACK")
-                raise
+            await self._conn.execute(
+                "INSERT INTO google_health_imports VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(owner, stream) DO UPDATE "
+                "SET generation = excluded.generation, "
+                "checkpoint = excluded.checkpoint, updated_at = excluded.updated_at",
+                (
+                    owner,
+                    stream,
+                    generation,
+                    json.dumps(dict(checkpoint), sort_keys=True),
+                    timestamp,
+                ),
+            )
+        return True
 
     async def database_path(self) -> str:
         """Resolve the host database without exposing its path to the model."""
@@ -241,22 +231,9 @@ class HealthArchiveStorage(SqlStorage):
         )
         statuses = {
             spec.key: {
-                key: value
-                for key, value in progress.get(spec.key, {"status": "pending"}).items()
-                if key
-                in {
-                    "status",
-                    "representation",
-                    "completed",
-                    "attempted",
-                    "error",
-                    "historyStart",
-                    "coveredStart",
-                    "rangeStart",
-                    "rangeEnd",
-                    "recordsSeen",
-                    "mediaStatus",
-                }
+                k: v
+                for k, v in progress.get(spec.key, {"status": "pending"}).items()
+                if k in _COVERAGE_KEYS
             }
             for spec in HEALTH_STREAMS
         }
@@ -281,9 +258,8 @@ class HealthArchiveStorage(SqlStorage):
             "streams": statuses,
             "unreadable_types": list(UNREADABLE_DATA_TYPES),
             "complete": all(
-                value.get("status") == "complete"
-                and value.get("mediaStatus")
-                not in {"unavailable", "permission_required"}
-                for value in statuses.values()
+                v.get("status") == "complete"
+                and v.get("mediaStatus") not in {"unavailable", "permission_required"}
+                for v in statuses.values()
             ),
         }

@@ -1,18 +1,14 @@
-"""Telegram live progress callbacks for status updates.
-
-This module manages Telegram status delivery, rate limiting, and client
-lifecycle for Telegram-backed sessions.
-"""
+"""Telegram live progress callbacks for status updates."""
 
 import asyncio
 import logging
 import os
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.models.llm_response import LlmResponse
@@ -30,6 +26,8 @@ from .types import ParseMode
 logger = logging.getLogger("blacki.callbacks")
 
 _TELEGRAM_TOOL_FAILURE_STATE_KEY = "temp:blacki_failed_tool"
+_K = TypeVar("_K")
+_V = TypeVar("_V")
 
 
 def _is_telegram_session(state: Any) -> bool:
@@ -45,7 +43,6 @@ def block_telegram_tool_retry(
     action_name = meal_action_name(tool.name, args)
     if not _is_telegram_session(tool_context.state):
         return None
-
     failed_tool = tool_context.state.get(_TELEGRAM_TOOL_FAILURE_STATE_KEY)
     if not (
         isinstance(failed_tool, dict)
@@ -53,7 +50,6 @@ def block_telegram_tool_retry(
         and failed_tool.get("tool_name") == action_name
     ):
         return None
-
     logger.warning("Blocked repeated Telegram tool failure: tool=%s", action_name)
     return {
         "status": "error",
@@ -75,7 +71,6 @@ def recover_telegram_tool_error(
     action_name = meal_action_name(tool.name, args)
     if not _is_telegram_session(tool_context.state):
         return None
-
     tool_context.state[_TELEGRAM_TOOL_FAILURE_STATE_KEY] = {
         "invocation_id": tool_context.invocation_id,
         "tool_name": action_name,
@@ -102,11 +97,8 @@ def clear_telegram_tool_failure(callback_context: CallbackContext) -> None:
         and callback_context.state.get(_TELEGRAM_TOOL_FAILURE_STATE_KEY) is not None
     ):
         callback_context.state[_TELEGRAM_TOOL_FAILURE_STATE_KEY] = None
-
     return None
 
-
-# Per-chat monotonic timestamps for rate limiting (bounded; see _touch_rate_limit).
 
 _INTERMEDIATE_NOTIFY_LAST: dict[str, float] = {}
 _INTERMEDIATE_NOTIFY_MIN_INTERVAL_SEC = 0.35
@@ -114,7 +106,6 @@ _MAX_INTERMEDIATE_NOTIFY_RATE_ENTRIES = 8192
 _INTERMEDIATE_NOTIFY_LOCK = asyncio.Lock()
 
 
-# Live status session state keyed by (chat_id, thread_id, invocation_id).
 @dataclass
 class _LiveStatusSession:
     message_id: int | None = None
@@ -125,9 +116,14 @@ class _LiveStatusSession:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
-_LIVE_STATUS_SESSIONS: dict[tuple[int, int | None, str | None], _LiveStatusSession] = {}
+_SessionKey = tuple[int, int | None, str | None]
+_LIVE_STATUS_SESSIONS: dict[_SessionKey, _LiveStatusSession] = {}
 _MAX_LIVE_STATUS_SESSIONS = 8192
 _LIVE_STATUS_LOCK = asyncio.Lock()
+
+_NOTIFY_CLIENT_LOCK = asyncio.Lock()
+_shared_notify_client: TelegramApiClient | None = None
+_shared_notify_token: str | None = None
 
 
 def telegram_live_tool_progress_enabled() -> bool:
@@ -140,63 +136,44 @@ def telegram_live_tool_progress_enabled() -> bool:
 
 
 def _format_elapsed_duration(seconds: float) -> str:
-    """Format a non-negative duration for the terminal live-status message."""
     total_seconds = max(1, int(seconds))
-    minutes, remaining_seconds = divmod(total_seconds, 60)
-    if minutes:
-        return f"{minutes}m {remaining_seconds}s"
-    return f"{remaining_seconds}s"
+    minutes, remaining = divmod(total_seconds, 60)
+    return f"{minutes}m {remaining}s" if minutes else f"{remaining}s"
 
 
-async def _get_or_create_live_status_session(
-    session_key: tuple[int, int | None, str | None],
-) -> _LiveStatusSession:
-    """Retrieve or create a live status session under the global dict lock."""
-    async with _LIVE_STATUS_LOCK:
-        if session_key not in _LIVE_STATUS_SESSIONS:
-            if len(_LIVE_STATUS_SESSIONS) >= _MAX_LIVE_STATUS_SESSIONS:
-                _evict_oldest_live_status_sessions(
-                    _LIVE_STATUS_SESSIONS, _MAX_LIVE_STATUS_SESSIONS // 8
-                )
-            _LIVE_STATUS_SESSIONS[session_key] = _LiveStatusSession()
-        return _LIVE_STATUS_SESSIONS[session_key]
-
-
-# Reuse one HTTP client per bot token and serialize use with lifecycle changes.
-_NOTIFY_CLIENT_LOCK = asyncio.Lock()
-_shared_notify_client: TelegramApiClient | None = None
-_shared_notify_token: str | None = None
-
-
-def _evict_oldest_rate_limit_entries(storage: dict[str, float], count: int) -> None:
-    if count <= 0 or not storage:
-        return
-    sorted_keys = sorted(storage, key=lambda key: storage[key])
-    for key in sorted_keys[:count]:
-        del storage[key]
-
-
-def _evict_oldest_live_status_sessions(
-    storage: dict[tuple[int, int | None, str | None], _LiveStatusSession],
-    count: int,
+def _evict_oldest(
+    storage: dict[_K, _V], count: int, key_fn: Callable[[_V], float]
 ) -> None:
     if count <= 0 or not storage:
         return
-    sorted_keys = sorted(storage, key=lambda key: storage[key].last_sent_time)
-    for key in sorted_keys[:count]:
+    for key in sorted(storage, key=lambda k: key_fn(storage[k]))[:count]:
         del storage[key]
+
+
+async def _get_or_create_live_status_session(
+    session_key: _SessionKey,
+) -> _LiveStatusSession:
+    async with _LIVE_STATUS_LOCK:
+        if session_key not in _LIVE_STATUS_SESSIONS:
+            if len(_LIVE_STATUS_SESSIONS) >= _MAX_LIVE_STATUS_SESSIONS:
+                _evict_oldest(
+                    _LIVE_STATUS_SESSIONS,
+                    _MAX_LIVE_STATUS_SESSIONS // 8,
+                    lambda s: s.last_sent_time,
+                )
+            _LIVE_STATUS_SESSIONS[session_key] = _LiveStatusSession()
+        return _LIVE_STATUS_SESSIONS[session_key]
 
 
 def _store_bounded_timestamp(
     storage: dict[str, float], chat_key: str, now: float, max_entries: int
 ) -> None:
     if len(storage) >= max_entries and chat_key not in storage:
-        _evict_oldest_rate_limit_entries(storage, max(1, max_entries // 8))
+        _evict_oldest(storage, max(1, max_entries // 8), lambda ts: ts)
     storage[chat_key] = now
 
 
 async def _record_notification_timestamp(chat_key: str, now: float) -> None:
-    """Record a successful send while keeping the rate-limit map bounded."""
     async with _INTERMEDIATE_NOTIFY_LOCK:
         _store_bounded_timestamp(
             _INTERMEDIATE_NOTIFY_LAST,
@@ -216,8 +193,7 @@ async def _rate_limit_allows_notification(
     lock: asyncio.Lock,
 ) -> bool:
     async with lock:
-        last_sent = storage.get(chat_key, 0.0)
-        if now - last_sent < min_interval:
+        if now - storage.get(chat_key, 0.0) < min_interval:
             return False
         _store_bounded_timestamp(storage, chat_key, now, max_entries)
         return True
@@ -231,26 +207,24 @@ async def _safe_send_status_message(
     message_thread_id: int | None = None,
     parse_mode: ParseMode = ParseMode.MARKDOWN_V2,
 ) -> int | None:
-    """Send initial live status message; return message_id on success, None on error."""
     try:
-        sent_message = await client.send_message(
+        sent = await client.send_message(
             chat_id=chat_id,
             text=text,
             parse_mode=parse_mode,
             message_thread_id=message_thread_id,
             disable_notification=True,
         )
-        return sent_message.message_id
+        return sent.message_id
     except TelegramApiError as exc:
         logger.warning(
             "Telegram send_message failed for status update (chat_id=%s): %s",
             chat_id,
             exc,
         )
-        return None
     except Exception:
         logger.exception("Unexpected error sending Telegram status message")
-        return None
+    return None
 
 
 async def _safe_edit_message_text(
@@ -261,7 +235,6 @@ async def _safe_edit_message_text(
     *,
     parse_mode: ParseMode = ParseMode.MARKDOWN_V2,
 ) -> bool:
-    """Edit status message text; return True if edited/unchanged, False on error."""
     try:
         await client.edit_message_text(
             chat_id=chat_id,
@@ -280,18 +253,19 @@ async def _safe_edit_message_text(
             message_id,
             exc,
         )
-        return False
     except Exception:
         logger.exception("Unexpected error editing Telegram status message")
-        return False
+    return False
 
 
 def _schedule_shared_notify_client_close_for_tests() -> None:
     """Drop shared client refs; best-effort async close when a loop is running."""
     global _shared_notify_client, _shared_notify_token
-    client = _shared_notify_client
-    _shared_notify_client = None
-    _shared_notify_token = None
+    client, _shared_notify_client, _shared_notify_token = (
+        _shared_notify_client,
+        None,
+        None,
+    )
     if client is None:
         return
     try:
@@ -304,8 +278,7 @@ def _schedule_shared_notify_client_close_for_tests() -> None:
             await client.close()
         except Exception:
             logger.debug(
-                "Telegram notify client close failed after test reset",
-                exc_info=True,
+                "Telegram notify client close failed after test reset", exc_info=True
             )
 
     coro = _close_wrapper()
@@ -313,7 +286,6 @@ def _schedule_shared_notify_client_close_for_tests() -> None:
         loop.create_task(coro)
     except RuntimeError:
         coro.close()
-        return
 
 
 async def close_shared_notify_client() -> None:
@@ -334,7 +306,6 @@ async def close_shared_notify_client() -> None:
 
 
 async def _ensure_shared_telegram_notify_client(token: str) -> TelegramApiClient:
-    """Create or swap the shared client while its lock is held."""
     global _shared_notify_client, _shared_notify_token
     if _shared_notify_client is not None and _shared_notify_token == token:
         return _shared_notify_client
@@ -343,12 +314,6 @@ async def _ensure_shared_telegram_notify_client(token: str) -> TelegramApiClient
     _shared_notify_client = TelegramApiClient(token)
     _shared_notify_token = token
     return _shared_notify_client
-
-
-async def _shared_telegram_notify_client(token: str) -> TelegramApiClient:
-    """Return a shared ``TelegramApiClient`` for this bot token (create or swap)."""
-    async with _NOTIFY_CLIENT_LOCK:
-        return await _ensure_shared_telegram_notify_client(token)
 
 
 @asynccontextmanager
@@ -361,7 +326,7 @@ async def _shared_telegram_notify_client_lease(
 
 
 async def reset_telegram_tool_notify_rate_limiter_for_tests() -> None:
-    """Clear per-chat rate limit state, live status, and env cache (tests only)."""
+    """Clear per-chat rate limit state, live status, and shared client (tests only)."""
     async with _INTERMEDIATE_NOTIFY_LOCK:
         _INTERMEDIATE_NOTIFY_LAST.clear()
     async with _LIVE_STATUS_LOCK:
@@ -375,22 +340,12 @@ async def clear_telegram_progress_for_conversation(
 ) -> None:
     """Remove live progress state after a Telegram turn exits unexpectedly."""
     async with _LIVE_STATUS_LOCK:
-        stale_keys = [
-            key
-            for key in _LIVE_STATUS_SESSIONS
-            if key[0] == chat_id and key[1] == message_thread_id
-        ]
-        for key in stale_keys:
+        for key in [
+            k
+            for k in _LIVE_STATUS_SESSIONS
+            if k[0] == chat_id and k[1] == message_thread_id
+        ]:
             _LIVE_STATUS_SESSIONS.pop(key, None)
-
-
-def _live_status_key(
-    chat_id: int, context: CallbackContext | ToolContext
-) -> tuple[int, int | None, str | None]:
-    thread_id = _parse_optional_int(context.state.get("telegram_thread_id"))
-    raw_invocation_id = getattr(context, "invocation_id", None)
-    invocation_id = str(raw_invocation_id) if raw_invocation_id is not None else None
-    return chat_id, thread_id, invocation_id
 
 
 def _parse_optional_int(value: str | int | None) -> int | None:
@@ -405,6 +360,28 @@ def _parse_optional_int(value: str | int | None) -> int | None:
         return None
 
 
+def _live_status_key(
+    chat_id: int, context: CallbackContext | ToolContext
+) -> _SessionKey:
+    thread_id = _parse_optional_int(context.state.get("telegram_thread_id"))
+    raw_id = getattr(context, "invocation_id", None)
+    return chat_id, thread_id, str(raw_id) if raw_id is not None else None
+
+
+def _resolve_chat_id(
+    state: Any, *, log_missing: bool = False, warn_invalid: bool = False
+) -> int | None:
+    chat_id_raw = state.get("telegram_chat_id")
+    if not chat_id_raw:
+        if log_missing:
+            logger.debug("notify_telegram_before_tool: no telegram_chat_id in state")
+        return None
+    chat_id = _parse_optional_int(chat_id_raw)
+    if chat_id is None and warn_invalid:
+        logger.warning("Invalid telegram_chat_id in state: %r", chat_id_raw)
+    return chat_id
+
+
 async def notify_telegram_before_tool(
     tool: BaseTool,
     args: dict[str, Any],
@@ -413,23 +390,12 @@ async def notify_telegram_before_tool(
     """Send or edit status before tool execution (Telegram sessions only)."""
     if not telegram_live_tool_progress_enabled():
         return None
-
-    chat_id_raw = tool_context.state.get("telegram_chat_id")
-    if not chat_id_raw:
-        logger.debug("notify_telegram_before_tool: no telegram_chat_id in state")
-        return None
-
-    chat_id = _parse_optional_int(chat_id_raw)
-    if chat_id is None:
-        logger.warning("Invalid telegram_chat_id in state: %r", chat_id_raw)
-        return None
-
+    chat_id = _resolve_chat_id(tool_context.state, log_missing=True, warn_invalid=True)
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    if not token:
+    if chat_id is None or not token:
         return None
 
     session_key = _live_status_key(chat_id, tool_context)
-    thread_id = session_key[1]
     session = await _get_or_create_live_status_session(session_key)
 
     async with session.lock:
@@ -445,8 +411,7 @@ async def notify_telegram_before_tool(
                     client,
                     chat_id=chat_id,
                     text=label,
-                    message_thread_id=thread_id,
-                    parse_mode=ParseMode.MARKDOWN_V2,
+                    message_thread_id=session_key[1],
                 )
             if message_id is not None:
                 session.message_id = message_id
@@ -454,14 +419,10 @@ async def notify_telegram_before_tool(
                 now = time.monotonic()
                 session.last_sent_time = now
                 await _record_notification_timestamp(str(chat_id), now)
-        else:
-            if label == session.last_sent_text:
-                return None
-
+        elif label != session.last_sent_text:
             now = time.monotonic()
-            chat_key = str(chat_id)
             allowed = await _rate_limit_allows_notification(
-                chat_key,
+                str(chat_id),
                 now,
                 storage=_INTERMEDIATE_NOTIFY_LAST,
                 min_interval=_INTERMEDIATE_NOTIFY_MIN_INTERVAL_SEC,
@@ -470,23 +431,19 @@ async def notify_telegram_before_tool(
             )
             if not allowed:
                 logger.debug(
-                    "Coalescing Telegram tool status edit for chat_id=%s",
-                    chat_id,
+                    "Coalescing Telegram tool status edit for chat_id=%s", chat_id
                 )
                 return None
-
             async with _shared_telegram_notify_client_lease(token) as client:
-                success = await _safe_edit_message_text(
+                edited = await _safe_edit_message_text(
                     client,
                     chat_id=chat_id,
                     message_id=session.message_id,
                     text=label,
-                    parse_mode=ParseMode.MARKDOWN_V2,
                 )
-            if success:
+            if edited:
                 session.last_sent_text = label
                 session.last_sent_time = now
-
     return None
 
 
@@ -494,34 +451,32 @@ async def notify_telegram_after_model(
     callback_context: CallbackContext,
     llm_response: LlmResponse,
 ) -> None:
-    """Handle intermediate text responses or record model preamble for live status."""
-    if not telegram_live_tool_progress_enabled():
+    """Record model preamble text for the next live tool status update."""
+    if (
+        not telegram_live_tool_progress_enabled()
+        or not llm_response.content
+        or not llm_response.content.parts
+        or not any(
+            getattr(part, "function_call", None) for part in llm_response.content.parts
+        )
+    ):
         return None
 
-    if not llm_response.content or not llm_response.content.parts:
-        return None
-
-    has_function_call = any(
-        getattr(part, "function_call", None) for part in llm_response.content.parts
-    )
-    if not has_function_call:
-        return None
-
-    text_parts = [
-        re.sub(r"<think>.*?</think>", "", part.text, flags=re.DOTALL).strip()
+    text = "".join(
+        cleaned
         for part in llm_response.content.parts
-        if not getattr(part, "thought", False) and part.text
-    ]
-    text = "".join(p for p in text_parts if p).strip()
-
+        if not getattr(part, "thought", False)
+        and part.text
+        and (
+            cleaned := re.sub(
+                r"<think>.*?</think>", "", part.text, flags=re.DOTALL
+            ).strip()
+        )
+    ).strip()
     if not text:
         return None
 
-    chat_id_raw = callback_context.state.get("telegram_chat_id")
-    if not chat_id_raw:
-        return None
-
-    chat_id = _parse_optional_int(chat_id_raw)
+    chat_id = _resolve_chat_id(callback_context.state)
     if chat_id is None:
         return None
 
@@ -530,29 +485,20 @@ async def notify_telegram_after_model(
     )
     async with session.lock:
         session.pending_preamble = text
-
     return None
 
 
-async def notify_telegram_after_agent(
-    callback_context: CallbackContext,
-) -> None:
+async def notify_telegram_after_agent(callback_context: CallbackContext) -> None:
     """Collapse the live status message to done and clean up state at turn end."""
     if not telegram_live_tool_progress_enabled():
         return None
-
-    chat_id_raw = callback_context.state.get("telegram_chat_id")
-    if not chat_id_raw:
-        return None
-
-    chat_id = _parse_optional_int(chat_id_raw)
+    chat_id = _resolve_chat_id(callback_context.state)
     if chat_id is None:
         return None
 
     session_key = _live_status_key(chat_id, callback_context)
     async with _LIVE_STATUS_LOCK:
         session = _LIVE_STATUS_SESSIONS.pop(session_key, None)
-
     if session is None or session.message_id is None:
         return None
 
@@ -560,7 +506,6 @@ async def notify_telegram_after_agent(
         token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
         if not token:
             return None
-
         async with _shared_telegram_notify_client_lease(token) as client:
             elapsed = time.monotonic() - session.started_at
             await _safe_edit_message_text(
@@ -568,6 +513,5 @@ async def notify_telegram_after_agent(
                 chat_id=chat_id,
                 message_id=session.message_id,
                 text=f"✓ Worked for {_format_elapsed_duration(elapsed)}",
-                parse_mode=ParseMode.MARKDOWN_V2,
             )
     return None

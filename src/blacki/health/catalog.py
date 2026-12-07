@@ -7,6 +7,9 @@ Keep unsupported types explicit so coverage cannot silently claim completeness.
 from dataclasses import dataclass
 
 SCOPE_PREFIX = "https://www.googleapis.com/auth/googlehealth."
+_ACT = "activity_and_fitness.readonly"
+_MET = "health_metrics_and_measurements.readonly"
+_NUT = "nutrition.readonly"
 
 
 @dataclass(frozen=True)
@@ -20,106 +23,46 @@ class HealthStream:
 
 
 HEALTH_STREAMS = (
-    HealthStream("active-energy-burned", "activity_and_fitness.readonly", "list", "v4"),
-    HealthStream("active-minutes", "activity_and_fitness.readonly", "list", "v4"),
-    HealthStream("active-zone-minutes", "activity_and_fitness.readonly", "list", "v4"),
-    HealthStream("activity-level", "activity_and_fitness.readonly", "list", "v4"),
-    HealthStream("altitude", "activity_and_fitness.readonly", "list", "v4"),
-    HealthStream(
-        "blood-glucose", "health_metrics_and_measurements.readonly", "list", "v4"
-    ),
-    HealthStream("body-fat", "health_metrics_and_measurements.readonly", "list", "v4"),
-    HealthStream(
-        "calories-in-heart-rate-zone", "activity_and_fitness.readonly", "rollUp", "v4"
-    ),
-    HealthStream(
-        "core-body-temperature",
-        "health_metrics_and_measurements.readonly",
-        "list",
-        "v4",
-    ),
-    HealthStream(
-        "daily-heart-rate-variability",
-        "health_metrics_and_measurements.readonly",
-        "list",
-        "v4",
-    ),
-    HealthStream(
-        "daily-heart-rate-zones",
-        "health_metrics_and_measurements.readonly",
-        "list",
-        "v4",
-    ),
-    HealthStream(
-        "daily-oxygen-saturation",
-        "health_metrics_and_measurements.readonly",
-        "list",
-        "v4",
-    ),
-    HealthStream(
-        "daily-respiratory-rate",
-        "health_metrics_and_measurements.readonly",
-        "list",
-        "v4",
-    ),
-    HealthStream(
-        "daily-resting-heart-rate",
-        "health_metrics_and_measurements.readonly",
-        "list",
-        "v4",
-    ),
-    HealthStream(
-        "daily-sleep-temperature-derivations",
-        "health_metrics_and_measurements.readonly",
-        "list",
-        "v4",
-    ),
-    HealthStream("daily-vo2-max", "activity_and_fitness.readonly", "list", "v4"),
-    HealthStream("distance", "activity_and_fitness.readonly", "list", "v4"),
-    HealthStream("electrocardiogram", "ecg.readonly", "list", "v4"),
-    HealthStream("exercise", "activity_and_fitness.readonly", "list", "v4"),
-    HealthStream("floors", "activity_and_fitness.readonly", "reconcile", "v4"),
-    HealthStream("food", "nutrition.readonly", "list", "v4"),
-    HealthStream("food-measurement-unit", "nutrition.readonly", "list", "v4"),
-    HealthStream(
-        "heart-rate", "health_metrics_and_measurements.readonly", "list", "v4"
-    ),
-    HealthStream(
-        "heart-rate-variability",
-        "health_metrics_and_measurements.readonly",
-        "list",
-        "v4",
-    ),
-    HealthStream("height", "health_metrics_and_measurements.readonly", "list", "v4"),
-    HealthStream("hydration-log", "nutrition.readonly", "list", "v4"),
-    HealthStream("irregular-rhythm-notification", "irn.readonly", "list", "v4"),
-    HealthStream("nutrition-log", "nutrition.readonly", "list", "v4"),
-    HealthStream(
-        "oxygen-saturation", "health_metrics_and_measurements.readonly", "list", "v4"
-    ),
-    HealthStream(
-        "respiratory-rate-sleep-summary",
-        "health_metrics_and_measurements.readonly",
-        "list",
-        "v4",
-    ),
-    HealthStream("run-vo2-max", "activity_and_fitness.readonly", "list", "v4"),
-    HealthStream("sedentary-period", "activity_and_fitness.readonly", "list", "v4"),
-    HealthStream(
-        "skin-temperature-sensors",
-        "health_metrics_and_measurements.readonly",
-        "list",
-        "v4beta",
-    ),
-    HealthStream("sleep", "sleep.readonly", "list", "v4"),
-    HealthStream("steps", "activity_and_fitness.readonly", "list", "v4"),
-    HealthStream("swim-lengths-data", "activity_and_fitness.readonly", "list", "v4"),
-    HealthStream(
-        "time-in-heart-rate-zone", "activity_and_fitness.readonly", "list", "v4"
-    ),
-    HealthStream("total-calories", "activity_and_fitness.readonly", "rollUp", "v4"),
-    HealthStream("vo2-max", "activity_and_fitness.readonly", "list", "v4"),
-    HealthStream("weight", "health_metrics_and_measurements.readonly", "list", "v4"),
+    HealthStream("active-energy-burned", _ACT),
+    HealthStream("active-minutes", _ACT),
+    HealthStream("active-zone-minutes", _ACT),
+    HealthStream("activity-level", _ACT),
+    HealthStream("altitude", _ACT),
+    HealthStream("blood-glucose", _MET),
+    HealthStream("body-fat", _MET),
+    HealthStream("calories-in-heart-rate-zone", _ACT, "rollUp"),
+    HealthStream("core-body-temperature", _MET),
+    HealthStream("daily-heart-rate-variability", _MET),
+    HealthStream("daily-heart-rate-zones", _MET),
+    HealthStream("daily-oxygen-saturation", _MET),
+    HealthStream("daily-respiratory-rate", _MET),
+    HealthStream("daily-resting-heart-rate", _MET),
+    HealthStream("daily-sleep-temperature-derivations", _MET),
+    HealthStream("daily-vo2-max", _ACT),
+    HealthStream("distance", _ACT),
+    HealthStream("electrocardiogram", "ecg.readonly"),
+    HealthStream("exercise", _ACT),
+    HealthStream("floors", _ACT, "reconcile"),
+    HealthStream("food", _NUT),
+    HealthStream("food-measurement-unit", _NUT),
+    HealthStream("heart-rate", _MET),
+    HealthStream("heart-rate-variability", _MET),
+    HealthStream("height", _MET),
+    HealthStream("hydration-log", _NUT),
+    HealthStream("irregular-rhythm-notification", "irn.readonly"),
+    HealthStream("nutrition-log", _NUT),
+    HealthStream("oxygen-saturation", _MET),
+    HealthStream("respiratory-rate-sleep-summary", _MET),
+    HealthStream("run-vo2-max", _ACT),
+    HealthStream("sedentary-period", _ACT),
+    HealthStream("skin-temperature-sensors", _MET, "list", "v4beta"),
+    HealthStream("sleep", "sleep.readonly"),
+    HealthStream("steps", _ACT),
+    HealthStream("swim-lengths-data", _ACT),
+    HealthStream("time-in-heart-rate-zone", _ACT),
+    HealthStream("total-calories", _ACT, "rollUp"),
+    HealthStream("vo2-max", _ACT),
+    HealthStream("weight", _MET),
     HealthStream("profile", "profile.readonly", "resource"),
     HealthStream("settings", "settings.readonly", "resource"),
     HealthStream("irnProfile", "irn.readonly", "resource"),

@@ -8,7 +8,7 @@ from pydantic import BaseModel
 
 from blacki.health.config import (
     health_user_id_for_telegram_user,
-    telegram_chat_id_for_health_user,
+    is_private_health_user_id,
 )
 from blacki.storage.base import SqlStorage
 
@@ -76,15 +76,21 @@ class SqliteCalorieStorage(SqlStorage):
                 ON calorie_logs (user_id, logged_date)
         """)
 
-    async def add_entry(self, entry: CalorieEntry) -> int:
+    async def get_entry(self, entry_id: int, user_id: str) -> CalorieEntry | None:
+        """Fetch one calorie entry scoped to its owner."""
+        row = await self._fetch_one(
+            "SELECT * FROM calorie_logs WHERE id = ? AND user_id = ?",
+            (entry_id, user_id),
+        )
+        return self._row_to_entry(row) if row else None
+
+    async def add_entry(self, entry: CalorieEntry, *, use_lock: bool = True) -> int:
         """Insert a calorie entry and return its new row ID."""
         return await self._execute(
             """
             INSERT INTO calorie_logs
-                (
-                    user_id, description, calories, protein_g, carbs_g, fat_g,
-                    meal_type, logged_at, logged_date
-                )
+                (user_id, description, calories, protein_g, carbs_g, fat_g,
+                 meal_type, logged_at, logged_date)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
@@ -98,11 +104,12 @@ class SqliteCalorieStorage(SqlStorage):
                 entry.logged_at,
                 entry.logged_date,
             ),
+            use_lock=use_lock,
         )
 
     async def health_backfill_high_water(self, health_user_id: str) -> int:
         """Return the current meal ID high-water mark for one private chat."""
-        if not _is_private_health_user_id(health_user_id):
+        if not is_private_health_user_id(health_user_id):
             return 0
         row = await self._fetch_one(
             """
@@ -126,43 +133,29 @@ class SqliteCalorieStorage(SqlStorage):
         through_id: int,
         limit: int,
     ) -> tuple[list[CalorieEntry], int | None]:
-        """Return valid private-chat meals and the raw cursor for a batch.
-
-        The SQL prefix is deliberately narrow. The full identity helper is
-        still applied to every candidate so malformed topics cannot enter the
-        export queue, and the raw candidate cursor lets the caller advance
-        past skipped rows without looping forever.
-        """
-        if not _is_private_health_user_id(health_user_id):
+        """Return valid private-chat meals and the raw cursor for a batch."""
+        if not is_private_health_user_id(health_user_id):
             return [], None
         rows = await self._fetch_all(
             """
             SELECT * FROM calorie_logs
             WHERE (user_id = ? OR user_id LIKE ?)
               AND id > ? AND id <= ?
-            ORDER BY id ASC
-            LIMIT ?
+            ORDER BY id ASC LIMIT ?
             """,
-            (
-                health_user_id,
-                f"{health_user_id}-thread-%",
-                after_id,
-                through_id,
-                limit,
-            ),
+            (health_user_id, f"{health_user_id}-thread-%", after_id, through_id, limit),
         )
         if not rows:
             return [], None
-        cursor = max(int(row["id"]) for row in rows)
         entries = [
             self._row_to_entry(row)
             for row in rows
             if health_user_id_for_telegram_user(str(row["user_id"])) == health_user_id
         ]
-        return entries, cursor
+        return entries, max(int(row["id"]) for row in rows)
 
     async def get_daily_summary(self, user_id: str, date_str: str) -> DailySummary:
-        """Get summary and up to 50 entries for a specific day."""
+        """Get summary and entries for a specific day."""
         rows = await self._fetch_all(
             """
             SELECT * FROM calorie_logs
@@ -171,7 +164,6 @@ class SqliteCalorieStorage(SqlStorage):
             """,
             (user_id, date_str),
         )
-
         entries = [self._row_to_entry(r) for r in rows]
         return DailySummary(
             date=date_str,
@@ -190,12 +182,12 @@ class SqliteCalorieStorage(SqlStorage):
         rows = await self._fetch_all(
             """
             SELECT
-                logged_date,
-                COUNT(*) as entry_count,
-                SUM(calories) as total_calories,
-                SUM(protein_g) as total_protein_g,
-                SUM(carbs_g) as total_carbs_g,
-                SUM(fat_g) as total_fat_g
+                logged_date AS date,
+                COUNT(*) AS entry_count,
+                COALESCE(SUM(calories), 0) AS total_calories,
+                SUM(protein_g) AS total_protein_g,
+                SUM(carbs_g) AS total_carbs_g,
+                SUM(fat_g) AS total_fat_g
             FROM calorie_logs
             WHERE user_id = ? AND logged_date >= ? AND logged_date <= ?
             GROUP BY logged_date
@@ -204,94 +196,65 @@ class SqliteCalorieStorage(SqlStorage):
             """,
             (user_id, start_date, end_date),
         )
-
         return [
-            DailySummary(
-                date=str(r["logged_date"]),
-                total_calories=int(r["total_calories"])
-                if r["total_calories"] is not None
-                else 0,
-                total_protein_g=_optional_float(r["total_protein_g"]),
-                total_carbs_g=_optional_float(r["total_carbs_g"]),
-                total_fat_g=_optional_float(r["total_fat_g"]),
-                entry_count=int(r["entry_count"]),
-                entries=[],
-            )
-            for r in rows
+            DailySummary.model_validate({**r, "date": str(r["date"])}) for r in rows
         ]
 
-    async def update_entry(self, entry_id: int, user_id: str, **fields: Any) -> bool:
+    async def update_entry(
+        self,
+        entry_id: int,
+        user_id: str,
+        *,
+        use_lock: bool = True,
+        **fields: Any,
+    ) -> bool:
         """Update a specific calorie entry."""
         if not fields:
             return False
 
-        set_clauses = []
-        values: list[Any] = []
-
-        for key, value in fields.items():
+        for key in fields:
             if key not in _ALLOWED_UPDATE_COLUMNS:
                 raise ValueError(
                     f"Column '{key}' is not allowed in calorie_logs UPDATE"
                 )
-            set_clauses.append(f"{key} = ?")
-            values.append(value)
-
-        values.extend([entry_id, user_id])
-        updates_str = ", ".join(set_clauses)
+        updates_str = ", ".join(f"{key} = ?" for key in fields)
         query = f"UPDATE calorie_logs SET {updates_str} WHERE id = ? AND user_id = ?"  # noqa: S608
+        return (
+            await self._execute_write(
+                query, (*fields.values(), entry_id, user_id), use_lock=use_lock
+            )
+            > 0
+        )
 
-        async with self._lock:
-            cursor = await self._conn.execute(query, values)
-            return cursor.rowcount > 0
-
-    async def delete_entry(self, entry_id: int, user_id: str) -> bool:
+    async def delete_entry(
+        self, entry_id: int, user_id: str, *, use_lock: bool = True
+    ) -> bool:
         """Delete a calorie entry."""
-        async with self._lock:
-            cursor = await self._conn.execute(
+        return (
+            await self._execute_write(
                 "DELETE FROM calorie_logs WHERE id = ? AND user_id = ?",
                 (entry_id, user_id),
+                use_lock=use_lock,
             )
-            return cursor.rowcount > 0
+            > 0
+        )
 
     def _row_to_entry(self, row: dict[str, Any]) -> CalorieEntry:
-        return CalorieEntry(
-            id=int(row["id"]),
-            user_id=row["user_id"],
-            description=row["description"],
-            calories=int(row["calories"]),
-            protein_g=_optional_float(row["protein_g"]),
-            carbs_g=_optional_float(row["carbs_g"]),
-            fat_g=_optional_float(row["fat_g"]),
-            meal_type=row["meal_type"],
-            logged_at=row["logged_at"],
-            logged_date=str(row["logged_date"]),
+        return CalorieEntry.model_validate(
+            {**row, "logged_date": str(row["logged_date"])}
         )
 
 
 def get_storage() -> SqliteCalorieStorage:
-    """Return the process-wide singleton SqliteCalorieStorage instance.
-
-    Uses the AppContainer for dependency injection.
-    """
+    """Return the process-wide singleton SqliteCalorieStorage instance."""
     from blacki.container import get_container
 
-    container = get_container()
-    storage = container.calorie_storage
+    storage = get_container().calorie_storage
     if not storage.is_initialized:
         raise RuntimeError(
             "Calorie storage not initialized. Call storage.initialize() first."
         )
     return storage
-
-
-def _is_private_health_user_id(health_user_id: str) -> bool:
-    """Reject group-chat identities before any historical meal query."""
-    chat_id = telegram_chat_id_for_health_user(health_user_id)
-    return chat_id is not None and chat_id > 0
-
-
-def _optional_float(value: Any) -> float | None:
-    return float(value) if value is not None else None
 
 
 def _sum_known(values: list[float | None]) -> float | None:

@@ -32,6 +32,7 @@ from blacki.utils.timezone import get_app_timezone, now_utc
 logger = logging.getLogger(__name__)
 
 MAX_ROWS = 400
+_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 
 @dataclass(frozen=True)
@@ -80,60 +81,66 @@ HEALTH_METRICS = (
     "skin_temp",
 )
 
+
+def _ip(default: int, mn: int, mx: int) -> SourceParam:
+    return SourceParam("int", default, mn, mx)
+
+
+_S = SourceSpec
 SOURCES: dict[str, SourceSpec] = {
     s.name: s
     for s in (
-        SourceSpec(
+        _S(
             "health.days",
             "One row per day: sleep, heart and steps together.",
-            {"days": SourceParam("int", 7, 1, 31)},
+            {"days": _ip(7, 1, 31)},
             ("date", "hrv", "resting_hr", "asleep", "deep", "rem", "steps", "kcal_in"),
         ),
-        SourceSpec(
+        _S(
             "health.sleep",
             "Main sleep per night with stage minutes.",
-            {"days": SourceParam("int", 14, 1, 90)},
+            {"days": _ip(14, 1, 90)},
             ("date", "bed", "wake", "asleep", "deep", "rem", "light", "awake"),
         ),
-        SourceSpec(
+        _S(
             "health.daily",
             "One daily health metric as date + value.",
             {
                 "metric": SourceParam(
                     "enum", None, options=HEALTH_METRICS, required=True
                 ),
-                "days": SourceParam("int", 30, 1, 90),
+                "days": _ip(30, 1, 90),
             },
             ("date", "value"),
         ),
-        SourceSpec(
+        _S(
             "body.weighins",
             "Weigh-ins with body fat when measured.",
-            {"days": SourceParam("int", 180, 7, 365)},
+            {"days": _ip(180, 7, 365)},
             ("date", "kg", "fat"),
         ),
-        SourceSpec(
+        _S(
             "training.sessions",
             "Workouts from the tracker and from Blacki's log.",
-            {"days": SourceParam("int", 30, 1, 90)},
+            {"days": _ip(30, 1, 90)},
             ("date", "time", "name", "minutes", "kcal", "km", "source"),
         ),
-        SourceSpec(
+        _S(
             "training.weekly",
             "Training totals per week (Monday start).",
-            {"weeks": SourceParam("int", 10, 1, 26)},
+            {"weeks": _ip(10, 1, 26)},
             ("week", "minutes", "sessions", "kcal"),
         ),
-        SourceSpec(
+        _S(
             "food.days",
             "Logged food totals per day (days with logs only).",
-            {"days": SourceParam("int", 14, 1, 30)},
+            {"days": _ip(14, 1, 30)},
             ("date", "kcal", "protein", "carbs", "fat", "entries"),
         ),
-        SourceSpec(
+        _S(
             "food.meals",
             "Meals from the most recent days that have logs.",
-            {"days": SourceParam("int", 3, 1, 14)},
+            {"days": _ip(3, 1, 14)},
             (
                 "id",
                 "date",
@@ -145,15 +152,15 @@ SOURCES: dict[str, SourceSpec] = {
                 "fat",
                 "meal_type",
                 "source",
-            ),
+            ),  # noqa: E501
         ),
-        SourceSpec(
+        _S(
             "files.list",
             "Stored files (names and sizes only).",
             {},
             ("id", "name", "kind", "mime", "size", "uploaded"),
         ),
-        SourceSpec(
+        _S(
             "targets",
             "The user's saved daily targets as one row.",
             {},
@@ -164,19 +171,19 @@ SOURCES: dict[str, SourceSpec] = {
                 "sleep_minutes",
                 "water_ml",
                 "weekly_training_minutes",
-            ),
+            ),  # noqa: E501
         ),
-        SourceSpec(
+        _S(
             "tracker",
             "Rows from one of the user's saved SELECT query templates.",
             {
                 "template": SourceParam("text", None, required=True),
-                "limit": SourceParam("int", 50, 1, 200),
+                "limit": _ip(50, 1, 200),
             },
             None,
         ),
-        SourceSpec("cards.recent", "Cards for the feed.", {}, None, public=False),
-        SourceSpec("cards.pinned", "Pinned cards.", {}, None, public=False),
+        _S("cards.recent", "Cards for the feed.", {}, None, public=False),
+        _S("cards.pinned", "Pinned cards.", {}, None, public=False),
     )
 }
 
@@ -209,6 +216,14 @@ def _ok(rows: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
     return {"status": "ok", "rows": rows[-MAX_ROWS:], **extra}
 
 
+def _not_ready(status: str) -> dict[str, Any]:
+    return {"status": status, "rows": []}
+
+
+def _error(message: str) -> dict[str, Any]:
+    return {"status": "error", "rows": [], "error": message}
+
+
 # ---------------------------------------------------------------- archive
 
 
@@ -217,29 +232,25 @@ def _read_archive(
 ) -> dict[str, list[dict[str, Any]]]:
     """Read the latest version of each record for the given streams."""
     out: dict[str, list[dict[str, Any]]] = {s: [] for s in streams}
-    with closing(
-        sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
-    ) as conn:
+    uri = Path(path).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
         conn.execute("PRAGMA query_only=ON")
         marks = ",".join("?" for _ in streams)
         rows = conn.execute(
-            f"""
-            SELECT stream, payload, digest FROM google_health_archive
-            WHERE owner=? AND account=? AND stream IN ({marks})
-            ORDER BY last_seen ASC, rowid ASC
-            """,  # noqa: S608 - placeholders only
+            f"SELECT stream, payload, digest FROM google_health_archive "  # noqa: S608
+            f"WHERE owner=? AND account=? AND stream IN ({marks}) "
+            "ORDER BY last_seen ASC, rowid ASC",
             (owner, account, *streams),
         ).fetchall()
     latest: dict[tuple[str, str], dict[str, Any]] = {}
     for stream, payload, digest in rows:
         try:
-            data = json.loads(payload)
+            inner = json.loads(payload).get("data") or {}
         except json.JSONDecodeError:
             continue
-        inner = data.get("data") or {}
-        key = inner.get("name") or inner.get("exercise") or digest
         if stream == "exercise" and "tcx" not in inner:
             continue
+        key = inner.get("name") or inner.get("exercise") or digest
         latest[(stream, str(key))] = inner
     for (stream, _), inner in latest.items():
         out[stream].append(inner)
@@ -254,30 +265,24 @@ async def _archive(
     if missing and ctx._archive_status is None:
         storage = ctx.container.google_health_storage
         owner = health_user_id_for_telegram_user(ctx.user.chat_user_id)
-        connection = await storage.get_connection(owner) if owner else None
-        if connection is None:
+        conn = await storage.get_connection(owner) if owner else None
+        if conn is None:
             ctx._archive_status = "not_connected"
-        elif connection.status != "connected":
-            ctx._archive_status = connection.status
-        elif connection.archive_consent_version < GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION:
+        elif conn.status != "connected":
+            ctx._archive_status = conn.status
+        elif conn.archive_consent_version < GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION:
             ctx._archive_status = "archive_consent_required"
+        elif not (path := await storage.archive.database_path()):
+            ctx._archive_status = "unavailable"
         else:
-            path = await storage.archive.database_path()
-            if not path:
+            try:
+                loaded = await asyncio.to_thread(
+                    _read_archive, path, owner or "", conn.health_user_id, missing
+                )
+                ctx._archive.update(loaded)
+            except sqlite3.Error:
+                logger.exception("Mini App archive read failed")
                 ctx._archive_status = "unavailable"
-            else:
-                try:
-                    loaded = await asyncio.to_thread(
-                        _read_archive,
-                        path,
-                        owner or "",
-                        connection.health_user_id,
-                        missing,
-                    )
-                    ctx._archive.update(loaded)
-                except sqlite3.Error:
-                    logger.exception("Mini App archive read failed")
-                    ctx._archive_status = "unavailable"
     if ctx._archive_status is not None:
         return None
     return {s: ctx._archive.get(s, []) for s in streams}
@@ -292,16 +297,15 @@ def _ts(value: str) -> datetime:
 
 
 def _local(value: str, offset: str | None) -> datetime:
-    seconds = int((offset or "0s").rstrip("s") or 0)
-    return _ts(value) + timedelta(seconds=seconds)
+    return _ts(value) + timedelta(seconds=int((offset or "0s").rstrip("s") or 0))
 
 
 def _num(value: Any) -> float | None:
     try:
-        number = float(value)
+        n = float(value)
     except (TypeError, ValueError):
         return None
-    return number if number == number else None
+    return n if n == n else None
 
 
 _DAILY = {
@@ -336,8 +340,7 @@ def _daily_values(
             day = _civil(body["date"])
         except (KeyError, TypeError, ValueError):
             continue
-        value = _num(body.get(value_field))
-        if value is not None:
+        if (value := _num(body.get(value_field))) is not None:
             out[day] = round(value, 1)
     return out
 
@@ -347,14 +350,13 @@ def _steps_by_day(records: list[dict[str, Any]]) -> dict[date, int]:
     per: dict[date, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     for rec in records:
         body = rec.get("steps") or {}
-        interval = body.get("interval") or {}
+        iv = body.get("interval") or {}
         try:
-            if "civilStartTime" in interval:
-                day = _civil(interval["civilStartTime"]["date"])
-            else:
-                day = _local(
-                    interval["startTime"], interval.get("startUtcOffset")
-                ).date()
+            day = (
+                _civil(iv["civilStartTime"]["date"])
+                if "civilStartTime" in iv
+                else _local(iv["startTime"], iv.get("startUtcOffset")).date()
+            )
             count = int(body.get("count", 0))
         except (KeyError, TypeError, ValueError):
             continue
@@ -367,26 +369,22 @@ def _sleep_nights(records: list[dict[str, Any]]) -> dict[date, dict[str, Any]]:
     nights: dict[date, dict[str, Any]] = {}
     for rec in records:
         sleep = rec.get("sleep") or {}
-        interval = sleep.get("interval") or {}
+        iv = sleep.get("interval") or {}
         try:
-            wake = _local(interval["endTime"], interval.get("endUtcOffset"))
-            bed = _local(interval["startTime"], interval.get("startUtcOffset"))
+            wake = _local(iv["endTime"], iv.get("endUtcOffset"))
+            bed = _local(iv["startTime"], iv.get("startUtcOffset"))
         except (KeyError, ValueError):
             continue
         stages: dict[str, float] = defaultdict(float)
-        for stage in sleep.get("stages") or []:
+        for st in sleep.get("stages") or []:
             try:
-                minutes = (
-                    _ts(stage["endTime"]) - _ts(stage["startTime"])
-                ).total_seconds() / 60
+                mins = (_ts(st["endTime"]) - _ts(st["startTime"])).total_seconds() / 60
             except (KeyError, ValueError):
                 continue
-            stages[str(stage.get("type", "UNKNOWN"))] += minutes
+            stages[str(st.get("type", "UNKNOWN"))] += mins
         asleep = sum(v for k, v in stages.items() if k != "AWAKE")
-        if not asleep:
-            continue
         night = wake.date()
-        if night in nights and nights[night]["asleep"] >= asleep:
+        if not asleep or (night in nights and nights[night]["asleep"] >= asleep):
             continue
         nights[night] = {
             "date": night.isoformat(),
@@ -405,21 +403,20 @@ def _tcx_sessions(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     sessions = []
     for rec in records:
         tcx = str(rec.get("tcx") or "")
-        ident = re.search(r"<Id>([^<]+)</Id>", tcx)
-        if not ident:
+        if not (ident := re.search(r"<Id>([^<]+)</Id>", tcx)):
             continue
         try:
             start = datetime.fromisoformat(ident.group(1))
         except ValueError:
             continue
         sport = re.search(r'Sport="([^"]+)"', tcx)
-        seconds = sum(float(x) for x in re.findall(r"<TotalTimeSeconds>([^<]+)<", tcx))
+        secs = sum(float(x) for x in re.findall(r"<TotalTimeSeconds>([^<]+)<", tcx))
         kcal = sum(int(x) for x in re.findall(r"<Calories>(\d+)<", tcx))
         meters = sum(
             float(x)
             for x in re.findall(
                 r"<DistanceMeters>([^<]+)</DistanceMeters>\s*<Calories>", tcx
-            )
+            )  # noqa: E501
         )
         name = sport.group(1) if sport else "Workout"
         sessions.append(
@@ -427,7 +424,7 @@ def _tcx_sessions(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "date": start.date().isoformat(),
                 "time": start.strftime("%H:%M"),
                 "name": "Workout" if name == "Other" else name,
-                "minutes": round(seconds / 60),
+                "minutes": round(secs / 60),
                 "kcal": kcal,
                 "km": round(meters / 1000, 2),
                 "source": "tracker",
@@ -439,42 +436,33 @@ def _tcx_sessions(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------- resolvers
 
 
-def _not_ready(status: str) -> dict[str, Any]:
-    return {"status": status, "rows": []}
-
-
-def _error(message: str) -> dict[str, Any]:
-    return {"status": "error", "rows": [], "error": message}
+def _archive_not_ready(ctx: SourceContext) -> dict[str, Any]:
+    return _not_ready(ctx._archive_status or "unavailable")
 
 
 async def _health_daily(ctx: SourceContext, params: dict[str, Any]) -> dict[str, Any]:
     metric = params["metric"]
     start, end = _window(params["days"])
-    if metric == "steps":
-        data = await _archive(ctx, "steps")
-        if data is None:
-            return _not_ready(ctx._archive_status or "unavailable")
-        values: dict[date, float] = {
-            k: float(v) for k, v in _steps_by_day(data["steps"]).items()
-        }
-    else:
-        stream, key, value_field = _DAILY[metric]
-        data = await _archive(ctx, stream)
-        if data is None:
-            return _not_ready(ctx._archive_status or "unavailable")
-        values = _daily_values(data[stream], key, value_field)
-    rows = [
-        {"date": d.isoformat(), "value": v}
-        for d, v in sorted(values.items())
-        if start <= d <= end
-    ]
-    return _ok(rows)
+    stream = "steps" if metric == "steps" else _DAILY[metric][0]
+    if (data := await _archive(ctx, stream)) is None:
+        return _archive_not_ready(ctx)
+    values: dict[date, float] = (
+        {k: float(v) for k, v in _steps_by_day(data["steps"]).items()}
+        if metric == "steps"
+        else _daily_values(data[stream], *_DAILY[metric][1:])
+    )
+    return _ok(
+        [
+            {"date": d.isoformat(), "value": v}
+            for d, v in sorted(values.items())
+            if start <= d <= end
+        ]
+    )
 
 
 async def _health_sleep(ctx: SourceContext, params: dict[str, Any]) -> dict[str, Any]:
-    data = await _archive(ctx, "sleep")
-    if data is None:
-        return _not_ready(ctx._archive_status or "unavailable")
+    if (data := await _archive(ctx, "sleep")) is None:
+        return _archive_not_ready(ctx)
     start, end = _window(params["days"])
     nights = _sleep_nights(data["sleep"])
     return _ok([n for d, n in sorted(nights.items()) if start <= d <= end])
@@ -487,10 +475,9 @@ async def _health_days(ctx: SourceContext, params: dict[str, Any]) -> dict[str, 
         "sleep",
         "steps",
     )
-    data = await _archive(ctx, *streams)
-    if data is None:
-        return _not_ready(ctx._archive_status or "unavailable")
-    start, end = _window(params["days"])
+    if (data := await _archive(ctx, *streams)) is None:
+        return _archive_not_ready(ctx)
+    start, _ = _window(params["days"])
     hrv = _daily_values(data[streams[0]], *_DAILY["hrv"][1:])
     rhr = _daily_values(data[streams[1]], *_DAILY["resting_hr"][1:])
     nights = _sleep_nights(data["sleep"])
@@ -500,37 +487,35 @@ async def _health_days(ctx: SourceContext, params: dict[str, Any]) -> dict[str, 
         for r in (await _food_days(ctx, {"days": params["days"]}))["rows"]
     }
     rows = []
-    day = start
-    while day <= end:
+    for i in range(params["days"]):
+        day = start + timedelta(days=i)
         night = nights.get(day) or {}
+        iso = day.isoformat()
         rows.append(
             {
-                "date": day.isoformat(),
+                "date": iso,
                 "hrv": hrv.get(day),
                 "resting_hr": rhr.get(day),
                 "asleep": night.get("asleep"),
                 "deep": night.get("deep"),
                 "rem": night.get("rem"),
                 "steps": steps.get(day),
-                "kcal_in": food.get(day.isoformat()),
+                "kcal_in": food.get(iso),
             }
         )
-        day += timedelta(days=1)
     return _ok(rows)
 
 
 async def _body_weighins(ctx: SourceContext, params: dict[str, Any]) -> dict[str, Any]:
-    data = await _archive(ctx, "weight", "body-fat")
-    if data is None:
-        return _not_ready(ctx._archive_status or "unavailable")
+    if (data := await _archive(ctx, "weight", "body-fat")) is None:
+        return _archive_not_ready(ctx)
     start, end = _window(params["days"])
     fat: dict[str, float] = {}
     for rec in data["body-fat"]:
         body = rec.get("bodyFat") or {}
         try:
-            fat[_civil(body["sampleTime"]["civilTime"]["date"]).isoformat()] = float(
-                body["percentage"]
-            )
+            day = _civil(body["sampleTime"]["civilTime"]["date"])
+            fat[day.isoformat()] = float(body["percentage"])
         except (KeyError, TypeError, ValueError):
             continue
     rows = []
@@ -542,9 +527,8 @@ async def _body_weighins(ctx: SourceContext, params: dict[str, Any]) -> dict[str
         except (KeyError, TypeError, ValueError):
             continue
         if start <= day <= end:
-            rows.append(
-                {"date": day.isoformat(), "kg": kg, "fat": fat.get(day.isoformat())}
-            )
+            iso = day.isoformat()
+            rows.append({"date": iso, "kg": kg, "fat": fat.get(iso)})
     rows.sort(key=lambda r: str(r["date"]))
     return _ok(rows)
 
@@ -561,10 +545,8 @@ async def _fetch(
     ctx: SourceContext, sql: str, params: tuple[Any, ...]
 ) -> list[dict[str, Any]]:
     async with ctx.container.conn.execute(sql, params) as cursor:
-        columns = [c[0] for c in cursor.description or ()]
-        return [
-            dict(zip(columns, row, strict=False)) for row in await cursor.fetchall()
-        ]
+        cols = [c[0] for c in cursor.description or ()]
+        return [dict(zip(cols, row, strict=False)) for row in await cursor.fetchall()]
 
 
 def _archive_meals(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -572,9 +554,8 @@ def _archive_meals(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     meals = []
     for rec in records:
         log = rec.get("nutritionLog") or {}
-        interval = log.get("interval") or {}
         try:
-            civil = interval["civilStartTime"]
+            civil = (log.get("interval") or {})["civilStartTime"]
             day = _civil(civil["date"])
             clock = civil.get("time") or {}
         except (KeyError, TypeError, ValueError):
@@ -603,22 +584,15 @@ def _archive_meals(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 async def _all_meals(
     ctx: SourceContext, start: date, end: date
 ) -> list[dict[str, Any]]:
-    """Local meals, plus Google Health logs for days with no local entries.
-
-    Blacki exports its own meals to Google Health, so a day with local entries
-    uses only those, which avoids counting the same meal twice.
-    """
+    """Local meals, plus Google Health logs for days with no local entries."""
     await ctx.container.calorie_storage.initialize()
     clause, owner = _owner_clause(ctx.user)
     local = await _fetch(
         ctx,
-        f"""
-        SELECT id, logged_date AS date, logged_at, description AS name,
-               calories AS kcal, protein_g AS protein, carbs_g AS carbs,
-               fat_g AS fat, meal_type
-        FROM calorie_logs WHERE {clause} AND logged_date >= ? AND logged_date <= ?
-        ORDER BY logged_date, logged_at LIMIT 400
-        """,  # noqa: S608 - fixed clause
+        "SELECT id, logged_date AS date, logged_at, description AS name, "  # noqa: S608
+        "calories AS kcal, protein_g AS protein, carbs_g AS carbs, "
+        f"fat_g AS fat, meal_type FROM calorie_logs WHERE {clause} "
+        "AND logged_date >= ? AND logged_date <= ? ORDER BY logged_date, logged_at LIMIT 400",  # noqa: E501
         (*owner, start.isoformat(), end.isoformat()),
     )
     for row in local:
@@ -633,9 +607,7 @@ async def _all_meals(
         if start.isoformat() <= m["date"] <= end.isoformat()
         and m["date"] not in local_days
     ]
-    meals = local + remote
-    meals.sort(key=lambda m: (str(m["date"]), str(m["time"])))
-    return meals
+    return sorted(local + remote, key=lambda m: (str(m["date"]), str(m["time"])))
 
 
 async def _food_days(ctx: SourceContext, params: dict[str, Any]) -> dict[str, Any]:
@@ -651,25 +623,30 @@ async def _food_days(ctx: SourceContext, params: dict[str, Any]) -> dict[str, An
                 "carbs": None,
                 "fat": None,
                 "entries": 0,
-            },
+            },  # noqa: E501
         )
         day["kcal"] += meal["kcal"] or 0
         day["entries"] += 1
         for key in ("protein", "carbs", "fat"):
             if meal[key] is not None:
                 day[key] = (day[key] or 0) + meal[key]
-    rows = [totals[d] for d in sorted(totals)]
-    for row in rows:
-        for key in ("protein", "carbs", "fat"):
-            if row[key] is not None:
-                row[key] = round(float(row[key]))
+    rows = [
+        {
+            **totals[d],
+            **{
+                k: round(float(totals[d][k]))
+                for k in ("protein", "carbs", "fat")
+                if totals[d][k] is not None
+            },
+        }
+        for d in sorted(totals)
+    ]
     return _ok(rows)
 
 
 async def _food_meals(ctx: SourceContext, params: dict[str, Any]) -> dict[str, Any]:
     """Meals from the most recent ``days`` days that have any logs (up to 60 back)."""
-    start, end = _window(60)
-    meals = await _all_meals(ctx, start, end)
+    meals = await _all_meals(ctx, *_window(60))
     keep = sorted({m["date"] for m in meals})[-params["days"] :]
     return _ok([m for m in meals if m["date"] in keep])
 
@@ -681,11 +658,9 @@ async def _local_sessions(
     clause, owner = _owner_clause(ctx.user)
     rows = await _fetch(
         ctx,
-        f"""
-        SELECT workout_date, created_at, split_name, metrics FROM workout_sessions
-        WHERE {clause} AND workout_date >= ? AND workout_date <= ?
-        ORDER BY workout_date
-        """,  # noqa: S608 - fixed clause
+        "SELECT workout_date, created_at, split_name, metrics FROM workout_sessions "  # noqa: S608
+        f"WHERE {clause} AND workout_date >= ? AND workout_date <= ? "
+        "ORDER BY workout_date",
         (*owner, start.isoformat(), end.isoformat()),
     )
     out = []
@@ -694,15 +669,13 @@ async def _local_sessions(
             metrics = json.loads(row["metrics"] or "{}")
         except (TypeError, json.JSONDecodeError):
             metrics = {}
-        minutes = (
-            _num(metrics.get("duration_min") or metrics.get("duration_minutes")) or 0
-        )
+        mins = _num(metrics.get("duration_min") or metrics.get("duration_minutes")) or 0
         out.append(
             {
                 "date": row["workout_date"],
                 "time": str(row["created_at"] or "")[11:16],
                 "name": str(row["split_name"] or "Workout").title(),
-                "minutes": round(minutes),
+                "minutes": round(mins),
                 "kcal": round(_num(metrics.get("kcal")) or 0),
                 "km": round(_num(metrics.get("km")) or 0, 2),
                 "source": "blacki",
@@ -735,13 +708,12 @@ async def _training_weekly(
             "minutes": 0,
             "sessions": 0,
             "kcal": 0,
-        }
+        }  # noqa: E501
         for i in range(weeks)
     }
     for s in sessions:
         d = date.fromisoformat(s["date"])
-        key = (d - timedelta(days=d.weekday())).isoformat()
-        if key in totals:
+        if (key := (d - timedelta(days=d.weekday())).isoformat()) in totals:
             totals[key]["minutes"] += s["minutes"]
             totals[key]["sessions"] += 1
             totals[key]["kcal"] += s["kcal"]
@@ -773,8 +745,7 @@ async def _files_list(ctx: SourceContext, params: dict[str, Any]) -> dict[str, A
 
 async def _targets(ctx: SourceContext, params: dict[str, Any]) -> dict[str, Any]:
     targets = await ctx.store.get_pref(ctx.user.chat_user_id, "targets") or {}
-    row = {k: targets.get(k) for k in SOURCES["targets"].fields or ()}
-    return _ok([row])
+    return _ok([{k: targets.get(k) for k in SOURCES["targets"].fields or ()}])
 
 
 async def _tracker(ctx: SourceContext, params: dict[str, Any]) -> dict[str, Any]:
@@ -795,15 +766,13 @@ async def _tracker(ctx: SourceContext, params: dict[str, Any]) -> dict[str, Any]
         )
     except ValueError as exc:
         return _error(str(exc))
-    rows = result if isinstance(result, list) else []
-    return _ok(rows[: params["limit"]])
+    return _ok((result if isinstance(result, list) else [])[: params["limit"]])
 
 
 async def _cards(
     ctx: SourceContext, params: dict[str, Any], *, pinned: bool
 ) -> dict[str, Any]:
-    cards = await ctx.store.list_cards(ctx.user.chat_user_id, pinned_only=pinned)
-    return _ok(cards)
+    return _ok(await ctx.store.list_cards(ctx.user.chat_user_id, pinned_only=pinned))
 
 
 RESOLVERS: dict[str, Resolver] = {
@@ -828,37 +797,31 @@ def validate_params(
 ) -> tuple[dict[str, Any], list[str]]:
     """Check query parameters against the source's declared limits."""
     spec = SOURCES[source]
-    errors: list[str] = []
+    allowed = ", ".join(spec.params) or "none"
+    errors = [
+        f"{source} has no setting {k!r} (allowed: {allowed})"
+        for k in raw
+        if k not in spec.params
+    ]
     out: dict[str, Any] = {}
-    for key in raw:
-        if key not in spec.params:
-            allowed = ", ".join(spec.params) or "none"
-            errors.append(f"{source} has no setting {key!r} (allowed: {allowed})")
-    for key, param in spec.params.items():
-        value = raw.get(key, param.default)
+    for key, p in spec.params.items():
+        value = raw.get(key, p.default)
         if value is None:
-            if param.required:
+            if p.required:
                 errors.append(f"{source} needs {key!r}")
             continue
-        if param.kind == "int":
-            if type(value) is not int or not param.min <= value <= param.max:  # type: ignore[operator]
-                errors.append(
-                    f"{source} {key} must be a whole number {param.min}..{param.max}"
-                )
-                continue
-        elif param.kind == "enum":
-            if value not in param.options:
-                errors.append(
-                    f"{source} {key} must be one of {', '.join(param.options)}"
-                )
-                continue
-        elif param.kind == "text" and (
-            not isinstance(value, str)
-            or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", value)
+        if p.kind == "int" and (
+            type(value) is not int or not p.min <= value <= p.max  # type: ignore[operator]
+        ):
+            errors.append(f"{source} {key} must be a whole number {p.min}..{p.max}")
+        elif p.kind == "enum" and value not in p.options:
+            errors.append(f"{source} {key} must be one of {', '.join(p.options)}")
+        elif p.kind == "text" and (
+            not isinstance(value, str) or not _NAME_RE.fullmatch(value)
         ):
             errors.append(f"{source} {key} must be a lowercase name")
-            continue
-        out[key] = value
+        else:
+            out[key] = value
     return out, errors
 
 

@@ -14,6 +14,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
+from .config import format_origin
 from .service import BrowserTakeoverService, get_browser_takeover_service
 
 COOKIE_NAME = "blacki_browser_takeover"
@@ -50,261 +51,168 @@ _SECURITY_HEADERS = {
 }
 
 _PAGE = """<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Private browser control</title>
-  <style>
-    :root { color-scheme: dark; font-family: system-ui, sans-serif; }
-    body { margin: 0; background: #111; color: #eee; display: grid;
-           min-height: 100vh; grid-template-rows: auto 1fr auto; }
-    header, footer { padding: 12px; display: flex; gap: 12px; align-items: center;
-                     background: #191919; }
-    header { justify-content: space-between; }
-    #site-info { min-width: 0; }
-    #site-info strong { display: block; }
-    #expected, #current { display: block; margin-top: 4px; color: #bbb;
-                          font-size: 12px; overflow-wrap: anywhere; }
-    #current.warning { color: #ffcf70; font-weight: 650; }
-    #viewport { width: 100%; height: 100%; object-fit: contain; touch-action: none;
-                background: #080808; }
-    #keyboard { flex: 1; min-width: 0; padding: 12px; border-radius: 8px;
-                border: 1px solid #555; background: #222; color: #fff; }
-    button { padding: 11px 16px; border: 0; border-radius: 8px; font-weight: 650; }
-    #done { background: #b7f7c2; color: #102414; }
-    #status { color: #bbb; font-size: 14px; white-space: nowrap; }
-  </style>
-</head>
-<body>
-  <header>
-    <div id="site-info">
-      <strong>Private browser control</strong>
-      <span id="expected">Expected site: verifying...</span>
-      <span id="current">Current site: waiting for browser...</span>
-    </div>
-    <span id="status">Connecting...</span>
-  </header>
-  <canvas id="viewport" tabindex="0" aria-label="Remote browser viewport"></canvas>
-  <footer>
-    <input id="keyboard" type="password" autocomplete="off" autocapitalize="none"
-           spellcheck="false" placeholder="Tap here for the mobile keyboard">
-    <button id="done" type="button">Done</button>
-  </footer>
-<script>
-(() => {
-  const status = document.querySelector('#status');
-  const expected = document.querySelector('#expected');
-  const current = document.querySelector('#current');
-  const canvas = document.querySelector('#viewport');
-  const keyboard = document.querySelector('#keyboard');
-  const context = canvas.getContext('2d');
-  let socket;
-  let expectedOrigin = '';
-  let currentOrigin = '';
-  let metadata = {deviceWidth: 1280, deviceHeight: 720};
-  const activeTouches = new Set();
-
-  const send = value => {
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify(value));
-    }
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Private browser control</title>
+<style>
+:root{color-scheme:dark;font-family:system-ui,sans-serif}
+body{margin:0;background:#111;color:#eee;display:grid;min-height:100vh;
+  grid-template-rows:auto 1fr auto}
+header,footer{padding:12px;display:flex;gap:12px;align-items:center;background:#191919}
+header{justify-content:space-between}#site-info{min-width:0}
+#site-info strong{display:block}
+#expected,#current{display:block;margin-top:4px;color:#bbb;font-size:12px;
+  overflow-wrap:anywhere}
+#current.warning{color:#ffcf70;font-weight:650}
+#viewport{width:100%;height:100%;object-fit:contain;touch-action:none;
+  background:#080808}
+#keyboard{flex:1;min-width:0;padding:12px;border-radius:8px;border:1px solid #555;
+  background:#222;color:#fff}
+button{padding:11px 16px;border:0;border-radius:8px;font-weight:650}
+#done{background:#b7f7c2;color:#102414}
+#status{color:#bbb;font-size:14px;white-space:nowrap}
+</style></head><body>
+<header><div id="site-info"><strong>Private browser control</strong>
+  <span id="expected">Expected site: verifying...</span>
+  <span id="current">Current site: waiting for browser...</span>
+</div><span id="status">Connecting...</span></header>
+<canvas id="viewport" tabindex="0" aria-label="Remote browser viewport"></canvas>
+<footer><input id="keyboard" type="password" autocomplete="off" autocapitalize="none"
+  spellcheck="false" placeholder="Tap here for the mobile keyboard">
+  <button id="done" type="button">Done</button></footer>
+<script>(()=>{
+  const $=s=>document.querySelector(s),status=$('#status'),expected=$('#expected');
+  const current=$('#current'),canvas=$('#viewport'),kb=$('#keyboard');
+  const ctx=canvas.getContext('2d'),touches=new Set();
+  let ws,expOrigin='',curOrigin='',meta={deviceWidth:1280,deviceHeight:720};
+  const send=v=>{if(ws?.readyState===WebSocket.OPEN)ws.send(JSON.stringify(v));};
+  const press=(k,c=k)=>{
+    send({type:'input_keyboard',eventType:'keyDown',key:k,code:c});
+    send({type:'input_keyboard',eventType:'keyUp',key:k,code:c});
   };
-  const key = (eventType, value, code = value) =>
-    send({type: 'input_keyboard', eventType, key: value, code});
-  const press = (value, code = value) => {
-    key('keyDown', value, code); key('keyUp', value, code);
-  };
-
-  function renderOrigins() {
-    expected.textContent = expectedOrigin
-      ? `Expected site: ${expectedOrigin}`
-      : 'Expected site: verifying...';
-    if (!currentOrigin) {
-      current.textContent = 'Current site: waiting for browser...';
-      current.classList.remove('warning');
-      return;
+  function renderOrigins(){
+    expected.textContent=expOrigin?`Expected site: ${expOrigin}`
+      :'Expected site: verifying...';
+    if(!curOrigin){
+      current.textContent='Current site: waiting for browser...';
+      return current.classList.remove('warning');
     }
-    current.textContent = `Current site: ${currentOrigin}`;
-    const changed = Boolean(expectedOrigin && currentOrigin !== expectedOrigin);
-    current.classList.toggle('warning', changed);
-    if (changed) {
-      current.textContent += ' - verify this site before typing sensitive data';
-    }
+    const diff=Boolean(expOrigin&&curOrigin!==expOrigin);
+    current.classList.toggle('warning',diff);
+    current.textContent=`Current site: ${curOrigin}`
+      +(diff?' - verify this site before typing sensitive data':'');
   }
-
-  async function redeem() {
-    const token = location.hash.slice(1);
-    history.replaceState(null, '', location.pathname);
-    if (!token) {
+  async function redeem(){
+    const token=location.hash.slice(1);
+    history.replaceState(null,'',location.pathname);
+    if(!token)
       throw new Error('This takeover link is missing or has already been used.');
-    }
-    const response = await fetch(`${location.pathname}/redeem`, {
-      method: 'POST', credentials: 'same-origin',
-      headers: {'content-type': 'application/json'}, body: JSON.stringify({token})
+    const res=await fetch(`${location.pathname}/redeem`,{
+      method:'POST',credentials:'same-origin',
+      headers:{'content-type':'application/json'},body:JSON.stringify({token})
     });
-    if (!response.ok) throw new Error('This takeover link is invalid or expired.');
+    if(!res.ok)throw new Error('This takeover link is invalid or expired.');
   }
-
-  function connectStream() {
-    const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    socket = new WebSocket(`${scheme}//${location.host}${location.pathname}/ws`);
-    socket.onopen = () => {
-      status.textContent = 'Connected';
-      send({type: 'config', maxFps: 12, pacing: 'ack'});
+  function connectStream(){
+    const proto=location.protocol==='https:'?'wss:':'ws:';
+    ws=new WebSocket(`${proto}//${location.host}${location.pathname}/ws`);
+    ws.onopen=()=>{
+      status.textContent='Connected';
+      send({type:'config',maxFps:12,pacing:'ack'});
     };
-    socket.onclose = () => { status.textContent = 'Disconnected'; };
-    socket.onmessage = event => {
-      if (typeof event.data !== 'string') return;
-      let message;
-      try {
-        message = JSON.parse(event.data);
-      } catch {
-        return;
+    ws.onclose=()=>{status.textContent='Disconnected';};
+    ws.onmessage=e=>{
+      if(typeof e.data!=='string')return;
+      let m;try{m=JSON.parse(e.data);}catch{return;}
+      if(m.type==='takeover_meta'){
+        expOrigin=m.expectedOrigin||'';return renderOrigins();
       }
-      if (message.type === 'takeover_meta') {
-        expectedOrigin = message.expectedOrigin || '';
-        renderOrigins();
-        return;
-      }
-      if (message.type === 'navigation') {
-        currentOrigin = message.origin || '';
-        renderOrigins();
-        return;
-      }
-      if (message.type === 'frame') {
-        metadata = message.metadata || metadata;
-        const image = new Image();
-        image.onload = () => {
-          canvas.width = image.width; canvas.height = image.height;
-          context.drawImage(image, 0, 0);
-          if (message.seq !== undefined) send({type: 'ack', seq: message.seq});
+      if(m.type==='navigation'){curOrigin=m.origin||'';return renderOrigins();}
+      if(m.type==='frame'){
+        meta=m.metadata||meta;
+        const img=new Image();
+        img.onload=()=>{
+          canvas.width=img.width;canvas.height=img.height;ctx.drawImage(img,0,0);
+          if(m.seq!==undefined)send({type:'ack',seq:m.seq});
         };
-        image.src = `data:image/jpeg;base64,${message.data}`;
+        img.src=`data:image/jpeg;base64,${m.data}`;
       }
     };
   }
-
-  function displayedContentRect() {
-    const rect = canvas.getBoundingClientRect();
-    const sourceWidth = canvas.width || metadata.deviceWidth;
-    const sourceHeight = canvas.height || metadata.deviceHeight;
-    if (!rect.width || !rect.height || !sourceWidth || !sourceHeight) return null;
-    const scale = Math.min(rect.width / sourceWidth, rect.height / sourceHeight);
-    const width = sourceWidth * scale;
-    const height = sourceHeight * scale;
-    return {
-      left: rect.left + (rect.width - width) / 2,
-      top: rect.top + (rect.height - height) / 2,
-      width,
-      height
-    };
+  function pt(e){
+    const r=canvas.getBoundingClientRect(),sw=canvas.width||meta.deviceWidth;
+    const sh=canvas.height||meta.deviceHeight;
+    if(!r.width||!r.height||!sw||!sh)return null;
+    const s=Math.min(r.width/sw,r.height/sh),w=sw*s,h=sh*s;
+    const lx=e.clientX-(r.left+(r.width-w)/2),ly=e.clientY-(r.top+(r.height-h)/2);
+    return(lx<0||ly<0||lx>w||ly>h)?null
+      :{x:lx*meta.deviceWidth/w,y:ly*meta.deviceHeight/h};
   }
-
-  function point(event) {
-    const rect = displayedContentRect();
-    if (!rect) return null;
-    const localX = event.clientX - rect.left;
-    const localY = event.clientY - rect.top;
-    if (localX < 0 || localY < 0 || localX > rect.width || localY > rect.height) {
-      return null;
+  const touchEnd=e=>{
+    if(e.pointerType==='touch'&&touches.delete(e.pointerId))
+      send({type:'input_touch',eventType:'touchEnd',touchPoints:[]});
+  };
+  canvas.addEventListener('pointerdown',e=>{
+    const p=pt(e);if(!p)return;e.preventDefault();
+    if(e.pointerType==='touch'){
+      touches.add(e.pointerId);canvas.setPointerCapture?.(e.pointerId);
+      return send({type:'input_touch',eventType:'touchStart',
+        touchPoints:[{x:p.x,y:p.y,id:e.pointerId}]});
     }
-    return {
-      x: localX * metadata.deviceWidth / rect.width,
-      y: localY * metadata.deviceHeight / rect.height
-    };
-  }
-
-  canvas.addEventListener('pointerdown', event => {
-    const p = point(event);
-    if (!p) return;
-    event.preventDefault();
-    if (event.pointerType === 'touch') {
-      activeTouches.add(event.pointerId);
-      canvas.setPointerCapture?.(event.pointerId);
-      send({type: 'input_touch', eventType: 'touchStart',
-            touchPoints: [{x: p.x, y: p.y, id: event.pointerId}]});
-      return;
-    }
-    send({type: 'input_mouse', eventType: 'mousePressed', x: p.x, y: p.y,
-          button: 'left', clickCount: 1});
+    send({type:'input_mouse',eventType:'mousePressed',x:p.x,y:p.y,
+      button:'left',clickCount:1});
   });
-
-  canvas.addEventListener('pointermove', event => {
-    if (event.pointerType !== 'touch' || !activeTouches.has(event.pointerId)) return;
-    const p = point(event);
-    if (!p) return;
-    event.preventDefault();
-    send({type: 'input_touch', eventType: 'touchMove',
-          touchPoints: [{x: p.x, y: p.y, id: event.pointerId}]});
+  canvas.addEventListener('pointermove',e=>{
+    if(e.pointerType!=='touch'||!touches.has(e.pointerId))return;
+    const p=pt(e);if(!p)return;e.preventDefault();
+    send({type:'input_touch',eventType:'touchMove',
+      touchPoints:[{x:p.x,y:p.y,id:e.pointerId}]});
   });
-
-  canvas.addEventListener('pointerup', event => {
-    event.preventDefault();
-    if (event.pointerType === 'touch') {
-      if (activeTouches.delete(event.pointerId)) {
-        send({type: 'input_touch', eventType: 'touchEnd', touchPoints: []});
-      }
-      return;
-    }
-    const p = point(event);
-    if (!p) return;
-    send({type: 'input_mouse', eventType: 'mouseReleased', x: p.x, y: p.y,
-          button: 'left', clickCount: 1});
+  canvas.addEventListener('pointerup',e=>{
+    e.preventDefault();
+    if(e.pointerType==='touch')return touchEnd(e);
+    const p=pt(e);if(!p)return;
+    send({type:'input_mouse',eventType:'mouseReleased',x:p.x,y:p.y,
+      button:'left',clickCount:1});
     canvas.focus();
   });
-
-  canvas.addEventListener('pointercancel', event => {
-    if (event.pointerType === 'touch' && activeTouches.delete(event.pointerId)) {
-      send({type: 'input_touch', eventType: 'touchEnd', touchPoints: []});
-    }
+  canvas.addEventListener('pointercancel',touchEnd);
+  canvas.addEventListener('wheel',e=>{
+    const p=pt(e);if(!p)return;e.preventDefault();
+    send({type:'input_mouse',eventType:'mouseWheel',x:p.x,y:p.y,
+      deltaX:e.deltaX,deltaY:e.deltaY});
+  },{passive:false});
+  canvas.addEventListener('keydown',e=>{e.preventDefault();press(e.key,e.code);});
+  kb.addEventListener('beforeinput',e=>{
+    e.preventDefault();
+    if(e.inputType==='deleteContentBackward')press('Backspace','Backspace');
+    else if(e.data)for(const c of e.data)press(c,c);
+    kb.value='';
   });
-
-  canvas.addEventListener('wheel', event => {
-    const p = point(event);
-    if (!p) return;
-    event.preventDefault();
-    send({type: 'input_mouse', eventType: 'mouseWheel', x: p.x, y: p.y,
-          deltaX: event.deltaX, deltaY: event.deltaY});
-  }, {passive: false});
-
-  canvas.addEventListener('keydown', event => {
-    event.preventDefault(); press(event.key, event.code);
+  kb.addEventListener('keydown',e=>{
+    if(e.key==='Enter'||e.key==='Tab'){e.preventDefault();press(e.key,e.code);}
   });
-  keyboard.addEventListener('beforeinput', event => {
-    event.preventDefault();
-    if (event.inputType === 'deleteContentBackward') press('Backspace', 'Backspace');
-    else if (event.data) for (const char of event.data) press(char, char);
-    keyboard.value = '';
+  $('#done').addEventListener('click',async()=>{
+    const res=await fetch(`${location.pathname}/complete`,
+      {method:'POST',credentials:'same-origin'});
+    if(res.ok){
+      status.textContent='Control returned. You can close this page.';
+      kb.disabled=true;ws?.close();
+    }else status.textContent='Session expired.';
   });
-  keyboard.addEventListener('keydown', event => {
-    if (event.key === 'Enter' || event.key === 'Tab') {
-      event.preventDefault(); press(event.key, event.code);
-    }
-  });
-  document.querySelector('#done').addEventListener('click', async () => {
-    const response = await fetch(`${location.pathname}/complete`, {
-      method: 'POST', credentials: 'same-origin'
-    });
-    if (response.ok) {
-      status.textContent = 'Control returned. You can close this page.';
-      keyboard.disabled = true; socket?.close();
-    } else status.textContent = 'Session expired.';
-  });
-
-  redeem().then(connectStream).catch(error => { status.textContent = error.message; });
-})();
-</script>
-</body>
-</html>"""
+  redeem().then(connectStream).catch(err=>{status.textContent=err.message;});
+})();</script></body></html>"""
 
 
 def _service() -> BrowserTakeoverService | None:
     return get_browser_takeover_service()
 
 
-def _same_origin(request: Request | WebSocket, service: BrowserTakeoverService) -> bool:
-    return request.headers.get("origin") == service.config.public_origin
+def _origin_service(request: Request | WebSocket) -> BrowserTakeoverService | None:
+    service = _service()
+    if service is None or request.headers.get("origin") != service.config.public_origin:
+        return None
+    return service
 
 
 def _private_response(content: Any, *, status_code: int = 200) -> JSONResponse:
@@ -339,36 +247,39 @@ def _only_keys(payload: dict[str, Any], allowed: frozenset[str]) -> bool:
     return all(key in allowed for key in payload)
 
 
-def _valid_ack(payload: dict[str, Any]) -> bool:
-    if not _only_keys(payload, frozenset({"type", "seq"})):
-        return False
-    seq = payload.get("seq")
-    return _is_int(seq) and 0 <= seq <= 2**53 - 1
-
-
-def _valid_config(payload: dict[str, Any]) -> bool:
-    if not _only_keys(payload, frozenset({"type", "maxFps", "pacing"})):
-        return False
-    if "maxFps" not in payload and "pacing" not in payload:
-        return False
-    if not _optional_int_between(payload.get("maxFps"), 0, 120):
-        return False
-    pacing = payload.get("pacing")
-    return pacing is None or pacing == "ack"
-
-
 def _short_string(value: Any, *, max_bytes: int = 128) -> bool:
     return isinstance(value, str) and len(value.encode()) <= max_bytes
 
 
+def _valid_ack(payload: dict[str, Any]) -> bool:
+    seq = payload.get("seq")
+    return (
+        _only_keys(payload, frozenset({"type", "seq"}))
+        and _is_int(seq)
+        and 0 <= seq <= 2**53 - 1
+    )
+
+
+def _valid_config(payload: dict[str, Any]) -> bool:
+    pacing = payload.get("pacing")
+    return (
+        _only_keys(payload, frozenset({"type", "maxFps", "pacing"}))
+        and ("maxFps" in payload or "pacing" in payload)
+        and _optional_int_between(payload.get("maxFps"), 0, 120)
+        and (pacing is None or pacing == "ack")
+    )
+
+
 def _valid_keyboard(payload: dict[str, Any]) -> bool:
-    allowed = frozenset({"type", "eventType", "key", "code", "text", "modifiers"})
-    if not _only_keys(payload, allowed):
-        return False
     event_type = payload.get("eventType")
-    if event_type not in _ALLOWED_KEYBOARD_EVENTS:
-        return False
-    if not _optional_int_between(payload.get("modifiers"), 0, 15):
+    if (
+        not _only_keys(
+            payload,
+            frozenset({"type", "eventType", "key", "code", "text", "modifiers"}),
+        )
+        or event_type not in _ALLOWED_KEYBOARD_EVENTS
+        or not _optional_int_between(payload.get("modifiers"), 0, 15)
+    ):
         return False
     if event_type == "char":
         text = payload.get("text")
@@ -377,88 +288,67 @@ def _valid_keyboard(payload: dict[str, Any]) -> bool:
             and bool(text)
             and len(text.encode()) <= _MAX_TEXT_BYTES
         )
-    key = payload.get("key")
-    code = payload.get("code")
+    key, code = payload.get("key"), payload.get("code")
     return _short_string(key) and bool(key) and (code is None or _short_string(code))
 
 
 def _valid_mouse(payload: dict[str, Any]) -> bool:
-    allowed = frozenset(
-        {
-            "type",
-            "eventType",
-            "x",
-            "y",
-            "button",
-            "clickCount",
-            "deltaX",
-            "deltaY",
-            "modifiers",
-        }
-    )
-    if not _only_keys(payload, allowed):
-        return False
     event_type = payload.get("eventType")
-    if event_type not in _ALLOWED_MOUSE_EVENTS:
-        return False
-    if not _bounded_number(payload.get("x")) or not _bounded_number(payload.get("y")):
-        return False
-    if not _optional_int_between(payload.get("modifiers"), 0, 15):
-        return False
     button = payload.get("button")
-    if button is not None and button not in _ALLOWED_MOUSE_BUTTONS:
-        return False
-    if not _optional_int_between(payload.get("clickCount"), 0, 3):
+    if (
+        not _only_keys(
+            payload,
+            frozenset(
+                {
+                    "type",
+                    "eventType",
+                    "x",
+                    "y",
+                    "button",
+                    "clickCount",
+                    "deltaX",
+                    "deltaY",
+                    "modifiers",
+                }
+            ),
+        )
+        or event_type not in _ALLOWED_MOUSE_EVENTS
+        or not (_bounded_number(payload.get("x")) and _bounded_number(payload.get("y")))
+        or not _optional_int_between(payload.get("modifiers"), 0, 15)
+        or (button is not None and button not in _ALLOWED_MOUSE_BUTTONS)
+        or not _optional_int_between(payload.get("clickCount"), 0, 3)
+    ):
         return False
     if event_type == "mouseWheel":
-        if "deltaX" not in payload and "deltaY" not in payload:
-            return False
-        return ("deltaX" not in payload or _bounded_number(payload.get("deltaX"))) and (
-            "deltaY" not in payload or _bounded_number(payload.get("deltaY"))
+        return (
+            ("deltaX" in payload or "deltaY" in payload)
+            and ("deltaX" not in payload or _bounded_number(payload.get("deltaX")))
+            and ("deltaY" not in payload or _bounded_number(payload.get("deltaY")))
         )
     return True
 
 
 def _valid_touch_point(point: Any) -> bool:
-    if not isinstance(point, dict):
-        return False
-    if not _only_keys(point, frozenset({"x", "y", "id"})):
-        return False
-    if not _bounded_number(point.get("x")) or not _bounded_number(point.get("y")):
-        return False
-    return _optional_int_between(point.get("id"), 0, 2**31 - 1)
+    return (
+        isinstance(point, dict)
+        and _only_keys(point, frozenset({"x", "y", "id"}))
+        and _bounded_number(point.get("x"))
+        and _bounded_number(point.get("y"))
+        and _optional_int_between(point.get("id"), 0, 2**31 - 1)
+    )
 
 
 def _valid_touch(payload: dict[str, Any]) -> bool:
-    if not _only_keys(payload, frozenset({"type", "eventType", "touchPoints"})):
-        return False
     event_type = payload.get("eventType")
-    if event_type not in _ALLOWED_TOUCH_EVENTS:
-        return False
     points = payload.get("touchPoints")
-    if not isinstance(points, list) or len(points) > 10:
-        return False
-    if event_type != "touchEnd" and not points:
-        return False
-    return all(_valid_touch_point(point) for point in points)
-
-
-def _valid_client_message(message: str) -> bool:
-    if len(message.encode()) > _MAX_INPUT_BYTES:
-        return False
-    try:
-        payload = json.loads(message)
-    except json.JSONDecodeError:
-        return False
-    if not isinstance(payload, dict):
-        return False
-    message_type = payload.get("type")
-    validator = (
-        _CLIENT_MESSAGE_VALIDATORS.get(message_type)
-        if isinstance(message_type, str)
-        else None
+    return (
+        _only_keys(payload, frozenset({"type", "eventType", "touchPoints"}))
+        and event_type in _ALLOWED_TOUCH_EVENTS
+        and isinstance(points, list)
+        and len(points) <= 10
+        and (event_type == "touchEnd" or bool(points))
+        and all(_valid_touch_point(point) for point in points)
     )
-    return validator is not None and validator(payload)
 
 
 _CLIENT_MESSAGE_VALIDATORS: dict[str, Callable[[dict[str, Any]], bool]] = {
@@ -470,23 +360,31 @@ _CLIENT_MESSAGE_VALIDATORS: dict[str, Callable[[dict[str, Any]], bool]] = {
 }
 
 
+def _valid_client_message(message: str) -> bool:
+    if len(message.encode()) > _MAX_INPUT_BYTES:
+        return False
+    try:
+        payload = json.loads(message)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    msg_type = payload.get("type")
+    validator = (
+        _CLIENT_MESSAGE_VALIDATORS.get(msg_type) if isinstance(msg_type, str) else None
+    )
+    return validator is not None and validator(payload)
+
+
 def _normalized_web_origin(url: str) -> str | None:
     try:
         parsed = urlsplit(url)
-        host = parsed.hostname
-        port = parsed.port
+        host, port = parsed.hostname, parsed.port
     except ValueError:
         return None
     if parsed.scheme not in {"http", "https"} or host is None:
         return None
-    host = host.lower()
-    if ":" in host:
-        host = f"[{host}]"
-    default_port = (parsed.scheme == "https" and port == 443) or (
-        parsed.scheme == "http" and port == 80
-    )
-    suffix = "" if port is None or default_port else f":{port}"
-    return f"{parsed.scheme.lower()}://{host}{suffix}"
+    return format_origin(parsed.scheme, host, port)
 
 
 def _compact_json(value: dict[str, Any]) -> str:
@@ -500,35 +398,30 @@ def _safe_server_message(message: str) -> str | None:
         return None
     if not isinstance(payload, dict):
         return None
-    message_type = payload.get("type")
-    if message_type == "frame":
+    msg_type = payload.get("type")
+    if msg_type == "frame":
         data = payload.get("data")
         if not isinstance(data, str):
             return None
         safe: dict[str, Any] = {"type": "frame", "data": data}
-        seq = payload.get("seq")
-        if _is_int(seq) and seq >= 0:
+        if _is_int(seq := payload.get("seq")) and seq >= 0:
             safe["seq"] = seq
-        metadata = payload.get("metadata")
-        if isinstance(metadata, dict):
-            safe_metadata = {
-                key: value
-                for key, value in metadata.items()
-                if key in _FRAME_METADATA_KEYS and _is_number(value)
+        if isinstance(metadata := payload.get("metadata"), dict):
+            safe_meta = {
+                k: v
+                for k, v in metadata.items()
+                if k in _FRAME_METADATA_KEYS and _is_number(v)
             }
-            if safe_metadata:
-                safe["metadata"] = safe_metadata
+            if safe_meta:
+                safe["metadata"] = safe_meta
         return _compact_json(safe)
-    if message_type == "status":
-        connected = payload.get("connected")
-        if not isinstance(connected, bool):
-            return None
+    if msg_type == "status" and isinstance(connected := payload.get("connected"), bool):
         return _compact_json({"type": "status", "connected": connected})
-    if message_type == "url":
-        url = payload.get("url")
-        origin = _normalized_web_origin(url) if isinstance(url, str) else None
-        if origin is None:
-            return None
+    if (
+        msg_type == "url"
+        and isinstance(url := payload.get("url"), str)
+        and (origin := _normalized_web_origin(url))
+    ):
         return _compact_json({"type": "navigation", "origin": origin})
     return None
 
@@ -545,19 +438,19 @@ def create_browser_takeover_router() -> APIRouter:
 
     @router.post("/redeem")
     async def redeem(request: Request) -> Response:
-        service = _service()
-        if service is None or not _same_origin(request, service):
+        service = _origin_service(request)
+        if service is None:
             return _invalid_response()
+        token = ""
         try:
             raw_body = await request.body()
             if len(raw_body) > 4096:
                 return _invalid_response()
             body = json.loads(raw_body)
-            token = body.get("token", "") if isinstance(body, dict) else ""
-            if not isinstance(token, str):
-                token = ""
+            if isinstance(body, dict) and isinstance(body.get("token"), str):
+                token = body["token"]
         except (json.JSONDecodeError, UnicodeDecodeError):
-            token = ""
+            pass
         browser_token = await service.redeem(token)
         if browser_token is None:
             return _invalid_response()
@@ -575,12 +468,9 @@ def create_browser_takeover_router() -> APIRouter:
 
     @router.post("/complete")
     async def complete(request: Request) -> Response:
-        service = _service()
-        token = request.cookies.get(COOKIE_NAME)
-        if (
-            service is None
-            or not _same_origin(request, service)
-            or not await service.complete(token)
+        service = _origin_service(request)
+        if service is None or not await service.complete(
+            request.cookies.get(COOKIE_NAME)
         ):
             return _invalid_response()
         response = _private_response({"status": "complete"})
@@ -589,16 +479,15 @@ def create_browser_takeover_router() -> APIRouter:
 
     @router.websocket("/ws")
     async def browser_stream(websocket: WebSocket) -> None:
-        service = _service()
-        token = websocket.cookies.get(COOKIE_NAME)
-        if service is None or not _same_origin(websocket, service):
-            await websocket.close(code=4401)
-            return
-        session = await service.authorize(token)
+        service = _origin_service(websocket)
+        session = (
+            None
+            if service is None
+            else await service.authorize(websocket.cookies.get(COOKIE_NAME))
+        )
         if session is None:
             await websocket.close(code=4401)
             return
-
         await websocket.accept()
         await websocket.send_json(
             {"type": "takeover_meta", "expectedOrigin": session.expected_origin}
@@ -614,9 +503,9 @@ def create_browser_takeover_router() -> APIRouter:
                     async for message in upstream:
                         if isinstance(message, bytes):
                             await websocket.send_bytes(message)
-                            continue
-                        safe_message = _safe_server_message(message)
-                        if safe_message is not None:
+                        elif (
+                            safe_message := _safe_server_message(message)
+                        ) is not None:
                             await websocket.send_text(safe_message)
 
                 async def from_user() -> None:
@@ -630,8 +519,7 @@ def create_browser_takeover_router() -> APIRouter:
                     asyncio.create_task(from_user()),
                 }
                 done, pending = await asyncio.wait(
-                    tasks,
-                    return_when=asyncio.FIRST_COMPLETED,
+                    tasks, return_when=asyncio.FIRST_COMPLETED
                 )
                 for task in pending:
                     task.cancel()

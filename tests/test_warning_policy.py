@@ -73,8 +73,8 @@ def test_async_pytest_run_closes_bootstrap_loop_without_warnings(
 
         import pytest
 
-        @pytest.mark.parametrize("iteration", range(8))
         @pytest.mark.asyncio
+        @pytest.mark.parametrize("iteration", range(8))
         async def test_async_runner(iteration):
             await asyncio.sleep(0)
             assert iteration >= 0

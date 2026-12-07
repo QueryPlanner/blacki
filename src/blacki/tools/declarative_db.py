@@ -12,20 +12,15 @@ from blacki.declarative_db.storage import get_declarative_db_storage
 logger = logging.getLogger(__name__)
 
 
-def _require_user_id(tool_context: ToolContext) -> str | None:
-    """Return the user id from the tool context, or None if not identified."""
+def _err(message: str) -> dict[str, Any]:
+    return {"status": "error", "message": message}
+
+
+def _require_user_id(tool_context: ToolContext) -> str | dict[str, Any]:
     user_id = getattr(tool_context, "user_id", None) or tool_context.state.get(
         "user_id"
     )
-    return str(user_id) if user_id else None
-
-
-def _user_not_identified_error() -> dict[str, Any]:
-    """Build the standard error response for a missing user id."""
-    return {
-        "status": "error",
-        "message": "User not identified in tool context.",
-    }
+    return str(user_id) if user_id else _err("User not identified in tool context.")
 
 
 async def create_custom_table(
@@ -55,14 +50,11 @@ async def create_custom_table(
     Returns:
         A status dictionary confirming creation or detailing validation errors.
     """
-    user_id = _require_user_id(tool_context)
-    if not user_id:
-        return _user_not_identified_error()
-
+    if isinstance(user_id := _require_user_id(tool_context), dict):
+        return user_id
     try:
-        storage = get_declarative_db_storage()
-        await storage.create_custom_table(
-            user_id=str(user_id),
+        await get_declarative_db_storage().create_custom_table(
+            user_id=user_id,
             table_name=table_name,
             columns=columns,
             description=description,
@@ -76,10 +68,7 @@ async def create_custom_table(
         }
     except Exception as e:
         logger.exception("Failed to create custom table %s", table_name)
-        return {
-            "status": "error",
-            "message": f"Failed to create table: {e}",
-        }
+        return _err(f"Failed to create table: {e}")
 
 
 async def delete_custom_table(
@@ -95,14 +84,10 @@ async def delete_custom_table(
     Returns:
         A status dictionary.
     """
-    user_id = _require_user_id(tool_context)
-    if not user_id:
-        return _user_not_identified_error()
-
+    if isinstance(user_id := _require_user_id(tool_context), dict):
+        return user_id
     try:
-        storage = get_declarative_db_storage()
-        deleted = await storage.delete_custom_table(str(user_id), table_name)
-        if deleted:
+        if await get_declarative_db_storage().delete_custom_table(user_id, table_name):
             return {
                 "status": "success",
                 "message": (
@@ -110,16 +95,10 @@ async def delete_custom_table(
                     "were successfully deleted."
                 ),
             }
-        return {
-            "status": "error",
-            "message": f"Table '{table_name}' was not found.",
-        }
+        return _err(f"Table '{table_name}' was not found.")
     except Exception as e:
         logger.exception("Failed to delete custom table %s", table_name)
-        return {
-            "status": "error",
-            "message": f"Failed to delete table: {e}",
-        }
+        return _err(f"Failed to delete table: {e}")
 
 
 async def create_query_template(
@@ -158,14 +137,11 @@ async def create_query_template(
     Returns:
         A status dictionary.
     """
-    user_id = _require_user_id(tool_context)
-    if not user_id:
-        return _user_not_identified_error()
-
+    if isinstance(user_id := _require_user_id(tool_context), dict):
+        return user_id
     try:
-        storage = get_declarative_db_storage()
-        await storage.create_query_template(
-            user_id=str(user_id),
+        await get_declarative_db_storage().create_query_template(
+            user_id=user_id,
             template_name=template_name,
             table_name=table_name,
             query_type=query_type,
@@ -185,10 +161,7 @@ async def create_query_template(
         }
     except Exception as e:
         logger.exception("Failed to create query template %s", template_name)
-        return {
-            "status": "error",
-            "message": f"Failed to register query template: {e}",
-        }
+        return _err(f"Failed to register query template: {e}")
 
 
 async def execute_query_template(
@@ -208,27 +181,16 @@ async def execute_query_template(
         A result dictionary containing status and output records (for SELECT) or
         affected rows count / last inserted ID (for write queries).
     """
-    user_id = _require_user_id(tool_context)
-    if not user_id:
-        return _user_not_identified_error()
-
+    if isinstance(user_id := _require_user_id(tool_context), dict):
+        return user_id
     try:
-        storage = get_declarative_db_storage()
-        res = await storage.execute_query_template(
-            user_id=str(user_id),
-            template_name=template_name,
-            parameters=parameters,
+        res = await get_declarative_db_storage().execute_query_template(
+            user_id=user_id, template_name=template_name, parameters=parameters
         )
-        return {
-            "status": "success",
-            "result": res,
-        }
+        return {"status": "success", "result": res}
     except Exception as e:
         logger.exception("Failed to execute query template %s", template_name)
-        return {
-            "status": "error",
-            "message": f"Execution failed: {e}",
-        }
+        return _err(f"Execution failed: {e}")
 
 
 async def list_custom_tables_and_templates(
@@ -242,20 +204,13 @@ async def list_custom_tables_and_templates(
     Returns:
         A dictionary mapping table names to their schema structures and query templates.
     """
-    user_id = _require_user_id(tool_context)
-    if not user_id:
-        return _user_not_identified_error()
-
+    if isinstance(user_id := _require_user_id(tool_context), dict):
+        return user_id
     try:
-        storage = get_declarative_db_storage()
-        schemas = await storage.list_custom_tables_and_templates(str(user_id))
-        return {
-            "status": "success",
-            "tables": schemas,
-        }
+        schemas = await get_declarative_db_storage().list_custom_tables_and_templates(
+            user_id
+        )
+        return {"status": "success", "tables": schemas}
     except Exception as e:
         logger.exception("Failed to list schemas")
-        return {
-            "status": "error",
-            "message": f"Failed to fetch custom schemas: {e}",
-        }
+        return _err(f"Failed to fetch custom schemas: {e}")

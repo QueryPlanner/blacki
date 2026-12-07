@@ -13,13 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ..wiki import wiki_configured
-from .data import (
-    _as_dict,
-    _iso_timestamp,
-    _otel_id,
-    _trace_time,
-    scan_traces_sync,
-)
+from .data import _as_dict, _iso_timestamp, _otel_id, _trace_time, scan_traces_sync
 from .models import JsonObject
 
 _TRACE_ID = re.compile(r"[0-9a-f]{32}")
@@ -34,7 +28,6 @@ _SESSION_KEYS = (
 _USER_KEYS = ("blacki.user_id", "user.id")
 _DIRECT_USER = re.compile(r"telegram-chat-([1-9][0-9]{0,18})")
 
-# Experimental OpenTelemetry GenAI attributes written by ADK on model calls.
 INPUT_MESSAGES = "gen_ai.input.messages"
 OUTPUT_MESSAGES = "gen_ai.output.messages"
 SYSTEM_INSTRUCTIONS = "gen_ai.system_instructions"
@@ -53,7 +46,6 @@ def valid_capture_id(trace_id: str, span_id: str) -> bool:
 
 
 def _decode(value: Any) -> Any:
-    """Decode an attribute that the SDK stored as a JSON string."""
     if not isinstance(value, str):
         return value
     try:
@@ -68,7 +60,6 @@ def _as_list(value: Any) -> list[Any]:
 
 
 def _prompt(attributes: JsonObject) -> str:
-    """Join the text of the system instructions sent with a model call."""
     return "\n".join(
         part["content"]
         for part in _as_list(attributes.get(SYSTEM_INSTRUCTIONS))
@@ -77,7 +68,6 @@ def _prompt(attributes: JsonObject) -> str:
 
 
 def _tools(attributes: JsonObject) -> tuple[list[JsonObject], bool]:
-    """Return the tool definitions and whether any could not be read."""
     tools: list[JsonObject] = []
     partial = False
     for definition in _as_list(attributes.get(TOOL_DEFINITIONS)):
@@ -86,11 +76,11 @@ def _tools(attributes: JsonObject) -> tuple[list[JsonObject], bool]:
         if not isinstance(name, str) or not name:
             partial = True
             continue
-        description = item.get("description")
+        desc = item.get("description")
         tools.append(
             {
                 "name": name,
-                "description": description if isinstance(description, str) else "",
+                "description": desc if isinstance(desc, str) else "",
                 "parameters": item.get("parameters") or {},
             }
         )
@@ -103,7 +93,6 @@ def _part_id(part: Mapping[str, Any]) -> str:
 
 
 def _normalize_part(part: Mapping[str, Any], names: Mapping[str, str]) -> JsonObject:
-    """Map one GenAI message part onto the inspector's part shape."""
     kind = part.get("type")
     if kind in {"text", "reasoning"}:
         content = part.get("content")
@@ -138,7 +127,6 @@ def _normalize_part(part: Mapping[str, Any], names: Mapping[str, str]) -> JsonOb
 
 
 def _message_parts(messages: Iterable[Any], kind: str) -> Iterator[JsonObject]:
-    """Yield the parts of one GenAI type from a list of messages."""
     for message in messages:
         for part in _as_list(_as_dict(message).get("parts")):
             item = _as_dict(part)
@@ -148,18 +136,15 @@ def _message_parts(messages: Iterable[Any], kind: str) -> Iterator[JsonObject]:
 
 def _parts_text(parts: Iterable[JsonObject]) -> str:
     return "\n".join(
-        part["text"]
-        for part in parts
-        if part["type"] in {"text", "thought"} and part["text"]
+        p["text"] for p in parts if p["type"] in {"text", "thought"} and p["text"]
     )
 
 
 def _tool_names(messages: Iterable[Any]) -> dict[str, str]:
-    """Map tool call IDs to tool names so results can be labeled."""
     return {
-        call_id: str(item.get("name") or "")
+        cid: str(item.get("name") or "")
         for item in _message_parts(messages, "tool_call")
-        if (call_id := _part_id(item))
+        if (cid := _part_id(item))
     }
 
 
@@ -179,14 +164,12 @@ def _normalize_message(message: Any, names: Mapping[str, str]) -> JsonObject:
 
 
 def _messages(attributes: JsonObject) -> list[JsonObject]:
-    """Return the conversation sent to the model, oldest first."""
     messages = _as_list(attributes.get(INPUT_MESSAGES))
     names = _tool_names(messages)
     return [_normalize_message(message, names) for message in messages]
 
 
 def _response(attributes: JsonObject) -> JsonObject | None:
-    """Return the model's output messages, finish reasons, and token usage."""
     outputs = _as_list(attributes.get(OUTPUT_MESSAGES))
     if not outputs:
         return None
@@ -194,8 +177,7 @@ def _response(attributes: JsonObject) -> JsonObject | None:
     parts: list[JsonObject] = []
     reasons: list[str] = []
     for output in outputs:
-        message = _normalize_message(output, names)
-        parts.extend(message["parts"])
+        parts.extend(_normalize_message(output, names)["parts"])
         reason = _as_dict(output).get("finish_reason")
         if isinstance(reason, str) and reason:
             reasons.append(reason)
@@ -213,35 +195,37 @@ def _response(attributes: JsonObject) -> JsonObject | None:
 
 
 def _duration_ms(record: JsonObject | None) -> int | None:
-    """Return a span's wall-clock duration in whole milliseconds."""
     if record is None:
         return None
-    start = _trace_time(record, "start_time")
-    end = _trace_time(record, "end_time")
-    if start is None or end is None or end < start:
-        return None
-    return round((end - start) * 1000)
+    start, end = _trace_time(record, "start_time"), _trace_time(record, "end_time")
+    return (
+        None
+        if start is None or end is None or end < start
+        else round((end - start) * 1000)
+    )
 
 
 def _tool_span_index(records: Iterable[JsonObject]) -> dict[str, JsonObject]:
-    """Index tool execution spans by their tool call ID."""
-    index: dict[str, JsonObject] = {}
-    for record in records:
-        call_id = _as_dict(record.get("attributes")).get(TOOL_CALL_ID)
-        if isinstance(call_id, str) and call_id:
-            index[call_id] = record
-    return index
+    return {
+        call_id: record
+        for record in records
+        if isinstance(
+            call_id := _as_dict(record.get("attributes")).get(TOOL_CALL_ID), str
+        )
+        and call_id
+    }
 
 
 def _tool_results(records: Iterable[JsonObject]) -> dict[str, Any]:
-    """Index tool results by call ID from the messages sent to later calls."""
-    results: dict[str, Any] = {}
-    for record in records:
-        messages = _as_list(_as_dict(record.get("attributes")).get(INPUT_MESSAGES))
-        for item in _message_parts(messages, "tool_call_response"):
-            if call_id := _part_id(item):
-                results[call_id] = item.get("response")
-    return results
+    return {
+        call_id: item.get("response")
+        for record in records
+        for item in _message_parts(
+            _as_list(_as_dict(record.get("attributes")).get(INPUT_MESSAGES)),
+            "tool_call_response",
+        )
+        if (call_id := _part_id(item))
+    }
 
 
 def _tool_calls(
@@ -249,10 +233,8 @@ def _tool_calls(
     spans: Mapping[str, JsonObject],
     results: Mapping[str, Any],
 ) -> list[JsonObject]:
-    """Pair each tool call in a response with its execution span and result."""
     calls: list[JsonObject] = []
-    outputs = _as_list(attributes.get(OUTPUT_MESSAGES))
-    for item in _message_parts(outputs, "tool_call"):
+    for item in _message_parts(_as_list(attributes.get(OUTPUT_MESSAGES)), "tool_call"):
         call_id = _part_id(item)
         record = spans.get(call_id)
         status = _as_dict(record.get("status")).get("status_code") if record else None
@@ -270,15 +252,9 @@ def _tool_calls(
 
 
 def _raw_span(record: JsonObject) -> str:
-    """Render the span exactly as it was recorded, with JSON attributes decoded."""
-    attributes = {
-        key: _decode(value) for key, value in _as_dict(record.get("attributes")).items()
-    }
+    attributes = {k: _decode(v) for k, v in _as_dict(record.get("attributes")).items()}
     return json.dumps(
-        {**record, "attributes": attributes},
-        ensure_ascii=False,
-        indent=2,
-        default=str,
+        {**record, "attributes": attributes}, ensure_ascii=False, indent=2, default=str
     )
 
 
@@ -303,23 +279,20 @@ def _invocation(
     trace_id, span_id = key
     seen: set[str] = set()
     invocation_ids: set[str] = set()
-    while (trace_id, span_id) in spans:
-        record = spans[(trace_id, span_id)]
+    while (record := spans.get((trace_id, span_id))) is not None:
         if not record or span_id in seen or len(seen) >= 64:
             return None
         seen.add(span_id)
-        attributes = _as_dict(record.get("attributes"))
+        attrs = _as_dict(record.get("attributes"))
         for keys, expected in ((_USER_KEYS, user_id), (_SESSION_KEYS, session_id)):
-            if any(k in attributes and attributes[k] != expected for k in keys):
+            if any(k in attrs and attrs[k] != expected for k in keys):
                 return None
         for name in _INVOCATION_KEYS:
-            if name in attributes:
-                value = attributes[name]
-                if not isinstance(value, str) or not value:
+            if name in attrs:
+                if not isinstance(value := attrs[name], str) or not value:
                     return None
                 invocation_ids.add(value)
-        parent = _otel_id(record.get("parent_id"))
-        if not isinstance(parent, str):
+        if not isinstance(parent := _otel_id(record.get("parent_id")), str):
             break
         span_id = parent
     return next(iter(invocation_ids)) if len(invocation_ids) == 1 else None
@@ -335,22 +308,11 @@ def _read_only(path: Path) -> Iterator[sqlite3.Connection]:
         yield db
 
 
-def _has_table(db: sqlite3.Connection, name: str) -> bool:
-    return (
-        db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
-        ).fetchone()
-        is not None
-    )
-
-
 class DashboardPrivateStore:
     """Expose scoped views without changing trace capture or database state."""
 
     def __init__(self, sessions: Path, traces: Path, wiki: Path) -> None:
-        self.sessions = sessions
-        self.traces = traces
-        self.wiki = wiki
+        self.sessions, self.traces, self.wiki = sessions, traces, wiki
 
     async def get_context(
         self,
@@ -380,47 +342,43 @@ class DashboardPrivateStore:
 
         spans: dict[tuple[str, str], JsonObject] = {}
         for record in scan.records:
-            span_key = _span_key(record)
-            if span_key:
+            if span_key := _span_key(record):
                 spans[span_key] = {} if span_key in spans else record
-        keys = [key] if key else list(spans)
+
         candidates: dict[str, list[tuple[tuple[str, str], JsonObject]]] = defaultdict(
             list
         )
-        for span_key in keys:
-            attributes = _as_dict(spans.get(span_key, {}).get("attributes"))
-            if INPUT_MESSAGES not in attributes:
-                continue
-            invocation = _invocation(span_key, spans, user_id, session_id)
-            if invocation is not None:
-                candidates[invocation].append((span_key, attributes))
+        for span_key in [key] if key else list(spans):
+            attrs = _as_dict(spans.get(span_key, {}).get("attributes"))
+            if (
+                INPUT_MESSAGES in attrs
+                and (inv := _invocation(span_key, spans, user_id, session_id))
+                is not None
+            ):
+                candidates[inv].append((span_key, attrs))
 
         captures = []
         try:
             with _read_only(self.sessions) as db:
-                exists = db.execute(
-                    "SELECT 1 FROM sessions "
-                    "WHERE app_name='blacki' AND user_id=? AND id=?",
-                    (user_id, session_id),
-                ).fetchone()
-                if exists is None:
+                if (
+                    db.execute(
+                        "SELECT 1 FROM sessions "
+                        "WHERE app_name='blacki' AND user_id=? AND id=?",
+                        (user_id, session_id),
+                    ).fetchone()
+                    is None
+                ):
                     return {"status": "session_missing"}
-                # Check candidate IDs against all events, including events
-                # outside the dashboard's bounded transcript snapshot.
                 verified = db.execute(
-                    """
-                    SELECT invocation_id FROM events
-                    WHERE app_name='blacki'
-                      AND invocation_id IN (SELECT value FROM json_each(?))
-                    GROUP BY invocation_id
-                    HAVING COUNT(CASE WHEN user_id=? AND session_id=? THEN 1 END)
-                           = COUNT(*)
-                    """,
+                    "SELECT invocation_id FROM events WHERE app_name='blacki' "
+                    "AND invocation_id IN (SELECT value FROM json_each(?)) "
+                    "GROUP BY invocation_id HAVING "
+                    "COUNT(CASE WHEN user_id=? AND session_id=? THEN 1 END)=COUNT(*)",
                     (json.dumps(list(candidates)), user_id, session_id),
                 )
                 for (invocation,) in verified:
-                    for span_key, attributes in candidates[invocation]:
-                        model = attributes.get("gen_ai.request.model")
+                    for span_key, attrs in candidates[invocation]:
+                        model = attrs.get("gen_ai.request.model")
                         item = {
                             "trace_id": span_key[0],
                             "span_id": span_key[1],
@@ -430,18 +388,18 @@ class DashboardPrivateStore:
                             "model": model if isinstance(model, str) else None,
                         }
                         if key:
-                            tools, partial = _tools(attributes)
+                            tools, partial = _tools(attrs)
                             return {
                                 "status": "available",
                                 "capture": {
                                     **item,
-                                    "system_prompt": _prompt(attributes),
+                                    "system_prompt": _prompt(attrs),
                                     "tools": tools,
                                     "partial_tools": partial,
-                                    "messages": _messages(attributes),
-                                    "response": _response(attributes),
+                                    "messages": _messages(attrs),
+                                    "response": _response(attrs),
                                     "tool_calls": _tool_calls(
-                                        attributes,
+                                        attrs,
                                         _tool_span_index(scan.records),
                                         _tool_results(scan.records),
                                     ),
@@ -464,20 +422,12 @@ class DashboardPrivateStore:
         }
 
     async def get_wiki(
-        self,
-        user_id: str,
-        page: int | None,
-        revision: int | None,
-        offset: int,
+        self, user_id: str, page: int | None, revision: int | None, offset: int
     ) -> JsonObject:
         return await asyncio.to_thread(self._get_wiki, user_id, page, revision, offset)
 
     def _get_wiki(
-        self,
-        user_id: str,
-        page: int | None,
-        revision: int | None,
-        offset: int,
+        self, user_id: str, page: int | None, revision: int | None, offset: int
     ) -> JsonObject:
         match = _DIRECT_USER.fullmatch(user_id)
         if not match or (owner := int(match[1])) > 2**63 - 1:
@@ -503,34 +453,30 @@ class DashboardPrivateStore:
                 ).fetchone()
                 if state is not None and not state["enabled"]:
                     return {"status": "wiki_disabled"}
-                current_revision = state["revision"] if state is not None else 0
-                if revision is not None and revision != current_revision:
+                cur_rev = state["revision"] if state is not None else 0
+                if revision is not None and revision != cur_rev:
                     return {"status": "wiki_changed"}
-                if not _has_table(db, "wiki_pages"):
-                    # A claim-based database has no pages until the next wiki
-                    # operation migrates its schema.
+                if (
+                    db.execute(
+                        "SELECT 1 FROM sqlite_master "
+                        "WHERE type='table' AND name='wiki_pages'"
+                    ).fetchone()
+                    is None
+                ):
                     return {"status": "empty"}
                 pages = db.execute(
-                    """
-                    SELECT path FROM wiki_pages
-                    WHERE owner=? ORDER BY path LIMIT 51 OFFSET ?
-                    """,
+                    "SELECT path FROM wiki_pages WHERE owner=? "
+                    "ORDER BY path LIMIT 51 OFFSET ?",
                     (owner, offset),
                 ).fetchall()
                 if not pages:
                     return {"status": "empty"}
-                # A revision-bound position keeps page names out of access logs
-                # and prevents writes from moving the browser's selection.
                 page_index = offset if page is None else page
                 if not offset <= page_index < offset + min(50, len(pages)):
                     return {"status": "page_missing"}
-                # The read-only transaction keeps this page consistent with the
-                # listing above.
-                selected = db.execute(
-                    """
-                    SELECT path, markdown, updated_at FROM wiki_pages
-                    WHERE owner=? AND path=?
-                    """,
+                sel = db.execute(
+                    "SELECT path, markdown, updated_at FROM wiki_pages "
+                    "WHERE owner=? AND path=?",
                     (owner, pages[page_index - offset]["path"]),
                 ).fetchone()
                 return {
@@ -538,12 +484,12 @@ class DashboardPrivateStore:
                     "pages": [row["path"] for row in pages[:50]],
                     "more_pages": len(pages) > 50,
                     "page": page_index,
-                    "revision": current_revision,
+                    "revision": cur_rev,
                     "selected": {
-                        "path": selected["path"],
-                        "markdown": selected["markdown"],
-                        "chars": len(selected["markdown"]),
-                        "updated_at": selected["updated_at"],
+                        "path": sel["path"],
+                        "markdown": sel["markdown"],
+                        "chars": len(sel["markdown"]),
+                        "updated_at": sel["updated_at"],
                     },
                 }
         except sqlite3.Error:

@@ -79,8 +79,11 @@ def safe_provider_error_code(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     cleaned = value.strip()
-    if not cleaned or len(cleaned) > 80 or not cleaned.isascii():
-        return None
-    if not all(char.isalnum() or char in {"_", "-", "."} for char in cleaned):
-        return None
-    return cleaned
+    if (
+        cleaned
+        and len(cleaned) <= 80
+        and cleaned.isascii()
+        and all(c.isalnum() or c in "_-." for c in cleaned)
+    ):
+        return cleaned
+    return None

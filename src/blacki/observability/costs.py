@@ -98,15 +98,13 @@ def _set_span_cost_attributes(observation: CostObservation) -> None:
     span = trace.get_current_span()
     if not span.is_recording():
         return
-    cost = observation.get("cost_usd")
-    if cost is not None:
-        span.set_attribute("gen_ai.usage.cost", cost)
-    estimated = observation.get("estimated_cost_usd")
-    if estimated is not None:
-        span.set_attribute("gen_ai.usage.cost_estimate", estimated)
-    upstream = observation.get("upstream_cost_usd")
-    if upstream is not None:
-        span.set_attribute("gen_ai.cost.upstream_inference_cost", upstream)
+    for key, attr in (
+        ("cost_usd", "gen_ai.usage.cost"),
+        ("estimated_cost_usd", "gen_ai.usage.cost_estimate"),
+        ("upstream_cost_usd", "gen_ai.cost.upstream_inference_cost"),
+    ):
+        if (value := observation.get(key)) is not None:
+            span.set_attribute(attr, value)
     span.set_attribute("gen_ai.cost.source", str(observation["cost_source"]))
     span.set_attribute("gen_ai.cost.kind", str(observation["cost_kind"]))
 
@@ -133,11 +131,9 @@ async def _record_observation(observation: CostObservation, ledger_path: Path) -
     """Set span attributes, merge into the active capture, and write its ledger row."""
     _set_span_cost_attributes(observation)
     capture = _remember_observation(observation)
-    if capture is None:
+    if capture is None or capture.observation is None:
         return
     remembered = capture.observation
-    if remembered is None:  # pragma: no cover - defensive capture invariant
-        return
     record = UsageRecord(
         dedupe_key=str(remembered["dedupe_key"]),
         observed_at=time.time(),

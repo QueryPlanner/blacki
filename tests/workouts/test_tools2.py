@@ -16,7 +16,6 @@ def mock_tool_context():
     return mock_context
 
 
-@pytest.mark.asyncio
 @patch("blacki.tools.workouts.get_storage")
 @patch("blacki.tools.workouts.parse_date")
 async def test_log_workout_append(

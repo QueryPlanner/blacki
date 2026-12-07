@@ -202,9 +202,20 @@ def health_user_id_for_telegram_user(user_id: str) -> str | None:
 def telegram_chat_id_for_health_user(user_id: str) -> int | None:
     """Extract a chat ID only from a topic-independent health identity."""
     match = _TELEGRAM_HEALTH_CHAT_PATTERN.fullmatch(user_id)
-    if match is None:
-        return None
-    return int(match.group("chat_id"))
+    return int(match.group("chat_id")) if match else None
+
+
+def is_private_health_user_id(health_user_id: str) -> bool:
+    """Return True only for a positive (private-chat) Telegram health identity."""
+    chat_id = telegram_chat_id_for_health_user(health_user_id)
+    return chat_id is not None and chat_id > 0
+
+
+def safe_error_code(value: str | None, fallback: str = "provider_error") -> str:
+    """Keep persisted error codes bounded, ASCII-printable, and payload-free."""
+    if isinstance(value, str) and value and value.isascii() and value.isprintable():
+        return value[:80]
+    return fallback
 
 
 def _positive_int(value: str, name: str) -> int:

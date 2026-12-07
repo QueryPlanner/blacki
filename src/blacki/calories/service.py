@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import math
 from datetime import UTC, datetime, time, timedelta
 from functools import partial
@@ -37,16 +36,14 @@ def validate_meal(entry: CalorieEntry) -> None:
 def nutrition_payload(entry: CalorieEntry) -> dict[str, Any]:
     """Map a meal to the verified Google Health NutritionLog wire shape.
 
-    Unknown nutrients are omitted. ``serving`` is intentionally omitted: the
-    Health API requires a verified ``foodMeasurementUnit`` when that object is
-    present, and Blacki has no source for a truthful unit.
+    Unknown nutrients and ``serving`` are intentionally omitted because Blacki
+    has no source for a truthful ``foodMeasurementUnit``.
     """
     tz = get_app_timezone()
     logged = datetime.fromisoformat(entry.logged_at)
-    if logged.tzinfo is None:
-        logged = logged.replace(tzinfo=tz)
-    else:
-        logged = logged.astimezone(tz)
+    logged = (
+        logged.replace(tzinfo=tz) if logged.tzinfo is None else logged.astimezone(tz)
+    )
     meal_date = datetime.strptime(entry.logged_date, "%Y-%m-%d").date()
     start = (
         logged
@@ -54,10 +51,8 @@ def nutrition_payload(entry: CalorieEntry) -> dict[str, Any]:
         else datetime.combine(meal_date, time(12), tzinfo=tz)
     )
     end = start + timedelta(seconds=1)
-    start_offset = start.utcoffset()
-    end_offset = end.utcoffset()
-    if start_offset is None or end_offset is None:  # pragma: no cover
-        raise ValueError("meal timezone offset is unavailable")
+    start_offset = start.utcoffset() or timedelta(0)
+    end_offset = end.utcoffset() or timedelta(0)
     nutrition: dict[str, Any] = {
         "interval": {
             "startTime": start.astimezone(UTC).isoformat().replace("+00:00", "Z"),
@@ -70,13 +65,10 @@ def nutrition_payload(entry: CalorieEntry) -> dict[str, Any]:
     }
     if entry.meal_type:
         nutrition["mealType"] = entry.meal_type.upper()
-    nutrients: list[dict[str, Any]] = []
     if entry.protein_g is not None:
-        nutrients.append(
+        nutrition["nutrients"] = [
             {"nutrient": "PROTEIN", "quantity": {"grams": entry.protein_g}}
-        )
-    if nutrients:
-        nutrition["nutrients"] = nutrients
+        ]
     if entry.carbs_g is not None:
         nutrition["totalCarbohydrate"] = {"grams": entry.carbs_g}
     if entry.fat_g is not None:
@@ -92,8 +84,7 @@ class MealService:
         self._nutrition: NutritionStorage | Any | None = None
 
     async def _get_nutrition_storage(self) -> NutritionStorage | Any:
-        health = self.container.google_health_storage
-        nutrition = getattr(health, "nutrition", None)
+        nutrition = getattr(self.container.google_health_storage, "nutrition", None)
         if nutrition is None:
             nutrition = NutritionStorage(self.container.conn, self.container.lock)
             self._nutrition = nutrition
@@ -109,12 +100,7 @@ class MealService:
         entry_id: int | None = None,
         updates: dict[str, Any] | None = None,
     ) -> tuple[int, str]:
-        """Create, edit, or delete a meal and return its sync status.
-
-        ``entry`` selects create, a non-empty ``updates`` mapping selects edit,
-        and ``entry=None`` with ``entry_id`` selects delete. All local writes
-        and export revisions happen under the same SQLite transaction.
-        """
+        """Create, edit, or delete a meal and return its sync status."""
         if entry_id is None and entry is None:
             raise ValueError("A new meal is required")
         if entry_id is not None and entry is not None:
@@ -127,111 +113,56 @@ class MealService:
         await calorie_storage.initialize()
         await health.initialize()
 
-        async with container.lock:
-            await container.conn.execute("BEGIN")
-            try:
-                original: CalorieEntry | None = None
-                if entry_id is not None:
-                    async with container.conn.execute(
-                        "SELECT * FROM calorie_logs WHERE id = ? AND user_id = ?",
-                        (entry_id, user_id),
-                    ) as cursor:
-                        row = await cursor.fetchone()
-                    if row is None:
-                        raise ValueError("Meal not found or you do not have permission")
-                    original = CalorieEntry.model_validate(dict(row))
-
-                if entry is not None:
-                    if entry.user_id != user_id:
-                        raise ValueError("Meal owner does not match the current user")
-                    validate_meal(entry)
-                    created = True
-                elif updates:
-                    if original is None:  # pragma: no cover
-                        raise RuntimeError("edit requires the original meal row")
+        async with calorie_storage._transaction():
+            if entry is not None:
+                if entry.user_id != user_id:
+                    raise ValueError("Meal owner does not match the current user")
+                validate_meal(entry)
+                target_id = await calorie_storage.add_entry(entry, use_lock=False)
+                created = True
+            else:
+                target_id = int(entry_id)  # type: ignore[arg-type]
+                original = await calorie_storage.get_entry(target_id, user_id)
+                if original is None:
+                    raise ValueError("Meal not found or you do not have permission")
+                created = False
+                if updates:
                     entry = CalorieEntry.model_validate(
                         {**original.model_dump(), **updates}
                     )
                     validate_meal(entry)
-                    created = False
-                elif entry_id is not None:
-                    created = False
-                else:  # pragma: no cover
-                    raise ValueError("A new meal is required")
-
-                if entry_id is None:
-                    if entry is None:  # pragma: no cover
-                        raise RuntimeError("create requires a meal entry")
-                    async with container.conn.execute(
-                        """
-                        INSERT INTO calorie_logs
-                            (user_id, description, calories, protein_g, carbs_g,
-                             fat_g, meal_type, logged_at, logged_date)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            user_id,
-                            entry.description,
-                            entry.calories,
-                            entry.protein_g,
-                            entry.carbs_g,
-                            entry.fat_g,
-                            entry.meal_type,
-                            entry.logged_at,
-                            entry.logged_date,
-                        ),
-                    ) as cursor:
-                        inserted_id = cursor.lastrowid
-                    if inserted_id is None:  # pragma: no cover
-                        raise RuntimeError("Meal insert did not return an identifier")
-                    entry_id = int(inserted_id)
-                elif entry is None:
-                    await container.conn.execute(
-                        "DELETE FROM calorie_logs WHERE id = ? AND user_id = ?",
-                        (entry_id, user_id),
+                    await calorie_storage.update_entry(
+                        target_id,
+                        user_id,
+                        use_lock=False,
+                        description=entry.description,
+                        calories=entry.calories,
+                        protein_g=entry.protein_g,
+                        carbs_g=entry.carbs_g,
+                        fat_g=entry.fat_g,
+                        meal_type=entry.meal_type,
+                        logged_at=entry.logged_at,
+                        logged_date=entry.logged_date,
                     )
                 else:
-                    await container.conn.execute(
-                        """
-                        UPDATE calorie_logs
-                        SET description = ?, calories = ?, protein_g = ?,
-                            carbs_g = ?, fat_g = ?, meal_type = ?,
-                            logged_at = ?, logged_date = ?
-                        WHERE id = ? AND user_id = ?
-                        """,
-                        (
-                            entry.description,
-                            entry.calories,
-                            entry.protein_g,
-                            entry.carbs_g,
-                            entry.fat_g,
-                            entry.meal_type,
-                            entry.logged_at,
-                            entry.logged_date,
-                            entry_id,
-                            user_id,
-                        ),
+                    await calorie_storage.delete_entry(
+                        target_id, user_id, use_lock=False
                     )
 
-                sync_status = await self._enqueue_export(
-                    nutrition=nutrition,
-                    health=health,
-                    user_id=user_id,
-                    private=private,
-                    entry_id=entry_id,
-                    entry=entry,
-                    original=original,
-                    created=created,
-                    updates=updates,
-                )
-                await container.conn.execute("COMMIT")
-                if sync_status == "pending" and container.nutrition_export_worker:
-                    container.nutrition_export_worker.wake()
-                return entry_id, sync_status
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    await container.conn.execute("ROLLBACK")
-                raise
+            sync_status = await self._enqueue_export(
+                nutrition=nutrition,
+                health=health,
+                user_id=user_id,
+                private=private,
+                entry_id=target_id,
+                entry=entry,
+                created=created,
+                updates=updates,
+            )
+
+        if sync_status == "pending" and container.nutrition_export_worker:
+            container.nutrition_export_worker.wake()
+        return target_id, sync_status
 
     async def _enqueue_export(
         self,
@@ -242,7 +173,6 @@ class MealService:
         private: bool,
         entry_id: int,
         entry: CalorieEntry | None,
-        original: CalorieEntry | None,
         created: bool,
         updates: dict[str, Any] | None,
     ) -> str:
@@ -273,8 +203,6 @@ class MealService:
             previous_cancelled and connection is not None
         )
 
-        # New private meals enroll immediately. Historical meals are enrolled by
-        # NutritionBackfillCoordinator after the user grants both scopes.
         should_enqueue = (
             private
             and can_use_account
@@ -302,28 +230,25 @@ class MealService:
             health_user_id=health_user_id,
         )
         if entry is None:
-            target = await self._latest_remote_resource(
-                nutrition, entry_id, health_user_id
-            )
+            target = await nutrition.latest_remote_resource(entry_id, health_user_id)
             await enqueue(payload=None, operation="delete", target_resource_name=target)
         else:
             payload = nutrition_payload(entry)
             if previous is not None and (
                 updates is None or "logged_date" not in updates
             ):
-                prior_payload = await nutrition.latest_payload(entry_id)
-                prior_interval = _interval_from_payload(prior_payload)
+                prior_interval = _interval_from_payload(
+                    await nutrition.latest_payload(entry_id)
+                )
                 if prior_interval is not None:
                     payload["nutritionLog"]["interval"] = prior_interval
 
-            # Google Health's anonymous data points cannot be edited. Delete a
-            # previously reconciled/in-flight point before creating its revision.
             if (
                 previous is not None
                 and str(previous.get("desired_operation")) == "upsert"
             ):
-                target = await self._latest_remote_resource(
-                    nutrition, entry_id, health_user_id
+                target = await nutrition.latest_remote_resource(
+                    entry_id, health_user_id
                 )
                 if target is not None:
                     await enqueue(
@@ -339,32 +264,6 @@ class MealService:
         )
         return "authorization_required"
 
-    async def _latest_remote_resource(
-        self,
-        nutrition: NutritionStorage | Any,
-        meal_id: int,
-        health_user_id: str | None = None,
-    ) -> str | None:
-        revisions = await nutrition.revisions(meal_id)
-        for revision in reversed(revisions):
-            if revision.get("operation", "upsert") != "upsert":
-                continue
-            resource_name = revision.get("resource_name")
-            if resource_name is None:
-                continue
-            if health_user_id is not None and not str(resource_name).startswith(
-                f"users/{health_user_id}/dataTypes/nutrition-log/dataPoints/"
-            ):
-                continue
-            state = str(revision.get("state", "queued"))
-            if state in {"synced", "in_flight", "uncertain"}:
-                return str(resource_name)
-        latest_remote_resource = getattr(nutrition, "latest_remote_resource", None)
-        if latest_remote_resource is None:
-            return None
-        resource_name = await latest_remote_resource(meal_id, health_user_id)
-        return str(resource_name) if resource_name is not None else None
-
 
 def _nutrition_authorized(connection: Any | None) -> bool:
     return bool(
@@ -375,12 +274,8 @@ def _nutrition_authorized(connection: Any | None) -> bool:
 
 
 def _interval_from_payload(payload: dict[str, Any] | None) -> dict[str, Any] | None:
-    if payload is None:
-        return None
-    nutrition = payload.get("nutritionLog")
-    if not isinstance(nutrition, dict):
-        return None
-    interval = nutrition.get("interval")
+    nutrition = payload.get("nutritionLog") if payload is not None else None
+    interval = nutrition.get("interval") if isinstance(nutrition, dict) else None
     return dict(interval) if isinstance(interval, dict) else None
 
 
