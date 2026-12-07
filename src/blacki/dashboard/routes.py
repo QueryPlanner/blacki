@@ -268,12 +268,15 @@ def create_dashboard_router(
     router = APIRouter(prefix="/dashboard", tags=["dashboard"])
 
     @router.get("")
-    @router.get("/")
+    @router.get("/", operation_id="dashboard_page_with_slash_dashboard__get")
     async def dashboard_page() -> Response:
         return _asset_response("index.html")
 
     @router.get("/assets/{asset_name:path}")
-    @router.get("/static/{asset_name:path}")
+    @router.get(
+        "/static/{asset_name:path}",
+        operation_id="dashboard_static_asset_dashboard_static__asset_name__get",
+    )
     async def dashboard_asset(asset_name: str) -> Response:
         return _asset_response(asset_name)
 

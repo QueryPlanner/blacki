@@ -645,3 +645,16 @@ class TestAgentTools:
             setattr(self.mock_storage, attr, AsyncMock(side_effect=Exception("err")))
             res = await coro
             assert res["status"] == "error" and expected in res["message"].lower()
+
+    def test_tool_docstrings_preserve_model_query_constraints(self) -> None:
+        create_doc = create_query_template.__doc__ or ""
+        for token in (
+            '"SELECT", "INSERT", "UPDATE", "DELETE"',
+            '"ASC" or "DESC"',
+            "filter_columns",
+            "WHERE",
+            "parameters during execution",
+        ):
+            assert token in create_doc
+        exec_doc = execute_query_template.__doc__ or ""
+        assert "valid column" in exec_doc

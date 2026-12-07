@@ -144,6 +144,29 @@ class TestSqlStorageConn:
         rows = await storage._fetch_all("SELECT value FROM test_table")
         assert rows == [{"value": "ok"}]
 
+    async def test_transaction_rolls_back_failed_commit(self, storage) -> None:
+        await storage.conn.execute("PRAGMA foreign_keys = ON")
+        await storage.conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+        await storage.conn.execute(
+            "CREATE TABLE child ("
+            "id INTEGER PRIMARY KEY, "
+            "parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED"
+            ")"
+        )
+        with pytest.raises(aiosqlite.IntegrityError):
+            async with storage._transaction():
+                await storage._execute(
+                    "INSERT INTO child (parent_id) VALUES (?)", (999,), use_lock=False
+                )
+        async with storage._transaction():
+            await storage._execute(
+                "INSERT INTO test_table (value) VALUES (?)",
+                ("after-commit-error",),
+                use_lock=False,
+            )
+        rows = await storage._fetch_all("SELECT value FROM test_table")
+        assert rows == [{"value": "after-commit-error"}]
+
     async def test_execute_write_and_ensure_columns(self, storage) -> None:
         rid = await storage._execute(
             "INSERT INTO test_table (value) VALUES (?)", ("v1",)

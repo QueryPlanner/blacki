@@ -10,7 +10,7 @@ from __future__ import annotations
 import contextlib
 import difflib
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, NoReturn, TypeGuard
 
@@ -240,29 +240,22 @@ def _deref(ctx: _Ctx, expr: Expr) -> Expr:
     return expr
 
 
-def _resolve_stmt(
-    ctx: _Ctx, name: str, line: int, fn: Callable[[Expr], dict[str, Any]]
-) -> dict[str, Any]:
-    if name in ctx.resolving:
-        ctx.bail(f"{name!r} refers to itself", line)
-    ctx.used.add(name)
-    ctx.resolving.append(name)
-    try:
-        return fn(ctx.program.statements[name].expr)
-    finally:
-        ctx.resolving.pop()
-
-
 def _component(
     ctx: _Ctx, expr: Expr, depth: int, allowed: tuple[str, ...] = ()
 ) -> dict[str, Any]:
     line = expr.line
     if isinstance(expr, Ref):
-        if expr.name not in ctx.program.statements:
-            ctx.bail(f"{expr.name!r} is not defined", line)
-        return _resolve_stmt(
-            ctx, expr.name, line, lambda e: _component(ctx, e, depth, allowed)
-        )
+        name = expr.name
+        if name not in ctx.program.statements:
+            ctx.bail(f"{name!r} is not defined", line)
+        if name in ctx.resolving:
+            ctx.bail(f"{name!r} refers to itself", line)
+        ctx.used.add(name)
+        ctx.resolving.append(name)
+        try:
+            return _component(ctx, ctx.program.statements[name].expr, depth, allowed)
+        finally:
+            ctx.resolving.pop()
     if not isinstance(expr, Call) or expr.is_action:
         ctx.bail("expected a part such as Stat(...) or a name that holds one", line)
     spec = COMPONENTS.get(expr.name)
@@ -524,9 +517,15 @@ def _expr(
                 f"{expr.name} is data; use Count({expr.name}) or Avg({expr.name}.field)",  # noqa: E501
                 line,
             )
-        return _resolve_stmt(
-            ctx, expr.name, line, lambda e: _expr(ctx, e, scope, allow_any_field)
-        )
+        name = expr.name
+        if name in ctx.resolving:
+            ctx.bail(f"{name!r} refers to itself", line)
+        ctx.used.add(name)
+        ctx.resolving.append(name)
+        try:
+            return _expr(ctx, ctx.program.statements[name].expr, scope, allow_any_field)
+        finally:
+            ctx.resolving.pop()
     if isinstance(expr, FieldAccess):
         ctx.bail(
             "use Latest(data.field), Avg(data.field) or similar to read a field", line

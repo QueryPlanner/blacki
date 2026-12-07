@@ -321,3 +321,17 @@ def test_dashboard_reads_the_writer_ledger_path(
     )
     assert writer_path == dashboard_path
     assert snap.available is True and snap.cumulative.records == 1
+
+
+def test_dashboard_aliases_preserve_openapi_operation_ids(tmp_path: Path) -> None:
+    app = FastAPI()
+    app.include_router(create_dashboard_router(_env(tmp_path)))
+    paths = app.openapi()["paths"]
+    assert (
+        paths["/dashboard/"]["get"]["operationId"]
+        == "dashboard_page_with_slash_dashboard__get"
+    )
+    assert (
+        paths["/dashboard/static/{asset_name}"]["get"]["operationId"]
+        == "dashboard_static_asset_dashboard_static__asset_name__get"
+    )

@@ -1941,16 +1941,31 @@ class TelegramBot:
             await self.runtime.create_next_session(
                 locator=identity.locator, state=state
             )
-            text = "🔄 Session reset\\. Starting a fresh ADK conversation\\."
         except Exception:
             logger.exception("Failed to reset Telegram session for chat %s", chat_id)
-            text = (
-                "❌ Sorry, I couldn't reset the conversation right now\\. "
-                "Please try again\\."
+            await self.api.send_message(
+                chat_id=chat_id,
+                text=(
+                    "❌ Sorry, I couldn't reset the conversation right now\\. "
+                    "Please try again\\."
+                ),
+                parse_mode=ParseMode.MARKDOWN_V2,
             )
-        await self.api.send_message(
-            chat_id=chat_id, text=text, parse_mode=ParseMode.MARKDOWN_V2
-        )
+            return
+
+        text = "🔄 Session reset\\. Starting a fresh ADK conversation\\."
+        try:
+            await self.api.send_message(
+                chat_id=chat_id, text=text, parse_mode=ParseMode.MARKDOWN_V2
+            )
+        except Exception:
+            logger.exception(
+                "Failed to send Telegram reset confirmation for chat %s; retrying",
+                chat_id,
+            )
+            await self.api.send_message(
+                chat_id=chat_id, text=text, parse_mode=ParseMode.MARKDOWN_V2
+            )
 
     async def _handle_file_upload(
         self,

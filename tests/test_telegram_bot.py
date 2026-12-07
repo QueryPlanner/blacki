@@ -698,6 +698,17 @@ class TestTelegramBotCommands:
         await bot._handle_command(mock_message, "/reset")
         assert len(rt.create_next_session_calls) == 1
 
+        api.send_message.reset_mock()
+        api.send_message.side_effect = [
+            TelegramApiError("Bad Gateway", error_code=502),
+            None,
+        ]
+        await bot._handle_command(mock_message, "/reset")
+        assert len(rt.create_next_session_calls) == 2
+        assert api.send_message.await_count == 2
+        assert "Session reset" in api.send_message.call_args.kwargs["text"]
+
+        api.send_message.side_effect = None
         rt.create_next_session_error = RuntimeError("reset failed")
         await bot._handle_command(mock_message, "/reset")
         assert "couldn't reset" in api.send_message.call_args.kwargs["text"]

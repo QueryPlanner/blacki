@@ -274,3 +274,11 @@ async def test_pages_cards_and_action_endpoints(
                 json={"action": "theme.set", "args": {"theme": "light"}},
             )
         assert r_500.status_code == 500 and "reload the page" in r_500.json()["message"]
+
+        with patch(
+            "blacki.miniapp.routes.get_miniapp_service",
+            side_effect=RuntimeError("container unavailable"),
+        ):
+            for path in ("/miniapp/api/page/today", "/miniapp/api/card/c1"):
+                r_unauth = await client.get(path)
+                assert r_unauth.status_code == 401

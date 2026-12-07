@@ -501,3 +501,21 @@ async def test_write_script_atomic_rollback(
     assert await _vers(service, user) == {"alpha": 2, "bravo": 1}
     assert await service.store.list_cards(user.chat_user_id) == []
     assert await service.store.get_page(user.chat_user_id, "charlie") is None
+
+
+async def test_write_long_valid_expression_chain_as_page_and_card(
+    service: MiniAppService, user: MiniAppUser
+) -> None:
+    chain = ["v0 = 1"] + [f"v{i} = v{i - 1} + 1" for i in range(1, 180)]
+    body = "\n".join([*chain, 'root = Page("Chain", [Stat("Sum", v179)])'])
+    page_res = await service.tool_write(user, f'page chain "Chain"\n{body}', None)
+    assert page_res["status"] == "ok"
+    assert await service.store.get_page(user.chat_user_id, "chain") is not None
+    card_res = await service.tool_write(user, f'card "Chain"\n{body}', None)
+    assert card_res["status"] == "ok"
+    assert (
+        await service.store.get_card(
+            user.chat_user_id, card_res["results"][0]["card_id"]
+        )
+        is not None
+    )

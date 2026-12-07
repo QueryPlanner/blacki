@@ -122,11 +122,15 @@ def create_miniapp_app(config: MiniAppConfig, bot_token: str | None) -> FastAPI:
         return MiniAppUser(user_id)
 
     async def load_item(
-        auth: str | None, ident: str, loader: _Loader, missing_msg: str
+        auth: str | None,
+        ident: str,
+        loader_factory: Callable[[], _Loader],
+        missing_msg: str,
     ) -> Response:
         user = await current_user(auth)
         if len(ident) > 40:
             raise HTTPException(404, missing_msg)
+        loader = loader_factory()
         try:
             return _json(await loader(user, ident))
         except LookupError as exc:
@@ -187,7 +191,10 @@ def create_miniapp_app(config: MiniAppConfig, bot_token: str | None) -> FastAPI:
         page_id: str, authorization: str | None = Header(default=None)
     ) -> Response:
         return await load_item(
-            authorization, page_id, get_miniapp_service().load, "page not found"
+            authorization,
+            page_id,
+            lambda: get_miniapp_service().load,
+            "page not found",
         )
 
     @app.get("/miniapp/api/card/{card_id}")
@@ -197,7 +204,7 @@ def create_miniapp_app(config: MiniAppConfig, bot_token: str | None) -> FastAPI:
         return await load_item(
             authorization,
             card_id,
-            get_miniapp_service().load_card,
+            lambda: get_miniapp_service().load_card,
             "card not found or expired",
         )
 

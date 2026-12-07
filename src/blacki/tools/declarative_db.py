@@ -31,12 +31,24 @@ async def create_custom_table(
 ) -> dict[str, Any]:
     """Create a new custom physical table and register its metadata.
 
+    The physical SQLite table is securely created with the specified columns and
+    types, and is scoped and isolated per user.
+
     Args:
-        table_name: Logical table name (lowercase, alphanumeric).
-        columns: Column dicts with name, type (TEXT/INTEGER/REAL/BLOB),
-            and optional primary_key, not_null, default keys.
+        table_name: The name of the table to create (lowercase, alphanumeric).
+        columns: A list of dicts specifying column definitions. Each column dict
+                 can have:
+                 - "name" (str): Column name (alphanumeric, lowercase).
+                 - "type" (str): Column type. Restricted strictly to:
+                                 "TEXT", "INTEGER", "REAL", "BLOB".
+                 - "primary_key" (bool): Whether column is primary key.
+                 - "not_null" (bool): Whether column cannot be null.
+                 - "default" (any): Default column value.
         tool_context: ADK tool context.
-        description: Optional table description.
+        description: A short optional description of the table's purpose.
+
+    Returns:
+        A status dictionary confirming creation or detailing validation errors.
     """
     if isinstance(user_id := _require_user_id(tool_context), dict):
         return user_id
@@ -63,7 +75,15 @@ async def delete_custom_table(
     table_name: str,
     tool_context: ToolContext,
 ) -> dict[str, Any]:
-    """Physically drop a custom table and delete all its query templates."""
+    """Physically drop a custom table and delete all its query templates.
+
+    Args:
+        table_name: The logical name of the table to drop.
+        tool_context: ADK tool context.
+
+    Returns:
+        A status dictionary.
+    """
     if isinstance(user_id := _require_user_id(tool_context), dict):
         return user_id
     try:
@@ -93,7 +113,30 @@ async def create_query_template(
     limit_val: int | None = None,
     description: str | None = None,
 ) -> dict[str, Any]:
-    """Save a parameterized query template against a custom user table."""
+    """Save a query template against a custom user table.
+
+    Rather than compiling raw string statements, templates define structure.
+    The storage manager compiles them securely into parameterized queries
+    during runtime execution.
+
+    Args:
+        template_name: The name of this query template (unique per user).
+        table_name: The logical table this query executes against.
+        query_type: The action of the query. Must be one of:
+                    "SELECT", "INSERT", "UPDATE", "DELETE".
+        tool_context: ADK tool context.
+        select_columns: List of columns to return (for SELECT). If empty, returns all.
+        filter_columns: List of columns to bind parameters to inside the WHERE clause
+                        (e.g., ["id"] maps to WHERE "id" = ?). All must be
+                        passed in parameters during execution.
+        order_by_column: Name of column to sort on (for SELECT).
+        order_by_direction: Sorting direction (for SELECT). Must be "ASC" or "DESC".
+        limit_val: Optional integer pagination constraint (for SELECT).
+        description: A brief optional description of what the query template does.
+
+    Returns:
+        A status dictionary.
+    """
     if isinstance(user_id := _require_user_id(tool_context), dict):
         return user_id
     try:
@@ -126,7 +169,18 @@ async def execute_query_template(
     parameters: dict[str, Any],
     tool_context: ToolContext,
 ) -> dict[str, Any]:
-    """Execute a saved query template securely with column-validated inputs."""
+    """Execute a saved query template securely with inputs.
+
+    Args:
+        template_name: Name of the template to run.
+        parameters: A dictionary of key-value bindings. Every key must map
+                    exactly to a valid column defined for the underlying table.
+        tool_context: ADK tool context.
+
+    Returns:
+        A result dictionary containing status and output records (for SELECT) or
+        affected rows count / last inserted ID (for write queries).
+    """
     if isinstance(user_id := _require_user_id(tool_context), dict):
         return user_id
     try:
@@ -142,7 +196,14 @@ async def execute_query_template(
 async def list_custom_tables_and_templates(
     tool_context: ToolContext,
 ) -> dict[str, Any]:
-    """List all custom tables, columns, and registered templates for the active user."""
+    """List all custom tables, columns, and registered templates for the active user.
+
+    Args:
+        tool_context: ADK tool context.
+
+    Returns:
+        A dictionary mapping table names to their schema structures and query templates.
+    """
     if isinstance(user_id := _require_user_id(tool_context), dict):
         return user_id
     try:

@@ -60,6 +60,11 @@ function el(tag, classes = "", value, ...children) {
   return node;
 }
 
+function appendAll(parent, items, renderItem) {
+  for (const item of items) parent.append(renderItem(item));
+  return parent;
+}
+
 function action(label, classes, onClick, ...children) {
   const node = el("button", classes, label, ...children);
   node.type = "button";
@@ -327,7 +332,7 @@ async function loadCaptures(contents, subtitle, params, signal) {
 function renderTranscript(body, transcript, params, signal) {
   body.replaceChildren(requestContext(params, signal), el("div", "thread-title", null, el("h3", "", "Conversation"), el("span", "", "Oldest first")));
   if (!transcript.messages.length) body.append(notice("This session has no saved conversation events."));
-  else body.append(el("ol", "message-list", null, ...transcript.messages.map(renderMessage)));
+  else body.append(appendAll(el("ol", "message-list"), transcript.messages, renderMessage));
   warnings(body, transcript);
 }
 
@@ -350,13 +355,13 @@ function capturePart(part) {
 
 function captureMessages(output, messages) {
   if (!messages?.length) return output.append(el("p", "help", "This request did not record any conversation messages."));
-  output.append(el("ol", "capture-messages", null, ...messages.map((m) => {
+  output.append(appendAll(el("ol", "capture-messages"), messages, (m) => {
     const item = el("li", "capture-message", null,
-      el("div", "capture-message-head", null, el("b", "", roleLabels[m.role] || m.role || "Message"), el("span", "", plural(m.parts?.length ?? 0, "part"))),
-      ...(m.parts ?? []).map(capturePart));
+      el("div", "capture-message-head", null, el("b", "", roleLabels[m.role] || m.role || "Message"), el("span", "", plural(m.parts?.length ?? 0, "part"))));
+    appendAll(item, m.parts ?? [], capturePart);
     if (!m.parts?.length && m.text) item.append(el("p", "message-text", m.text));
     return item;
-  })));
+  }));
 }
 
 function captureResponse(output, response) {
@@ -364,7 +369,7 @@ function captureResponse(output, response) {
   const metadata = responseFields.filter(([k]) => response[k] != null).map(([k, l, f]) => [l, f(response[k])]);
   if (response.error_message) metadata.push(["Error", response.error_message]);
   if (metadata.length) output.append(facts(metadata, "capture-facts"));
-  if (response.parts?.length) output.append(...response.parts.map(capturePart));
+  if (response.parts?.length) appendAll(output, response.parts, capturePart);
   else output.append(el("p", "help", "The response did not include any content parts."));
   if (response.usage && Object.keys(response.usage).length) {
     output.append(el("h4", "capture-subhead", "Token usage"), facts(
@@ -375,13 +380,13 @@ function captureResponse(output, response) {
 
 function captureToolCalls(output, calls) {
   if (!calls?.length) return output.append(el("p", "help", "This response did not call any tools."));
-  output.append(el("ol", "tool-call-list", null, ...calls.map((c) => {
+  output.append(appendAll(el("ol", "tool-call-list"), calls, (c) => {
     const meta = [c.status, c.duration_ms == null ? null : formatMs(c.duration_ms)].filter(Boolean).join(" · ");
     return el("li", "tool-call", null,
       el("div", "tool-call-head", null, el("b", "", c.name || "Unnamed tool"), el("span", "", meta || "No result recorded")),
       captureBlock("Arguments", jsonText(c.args ?? {})),
       c.response != null ? captureBlock("Result", jsonText(c.response)) : el("p", "help", "No tool result was recorded."));
-  })));
+  }));
 }
 
 function renderCapture(container, capture, selectedSection, onSelect) {
@@ -399,7 +404,7 @@ function renderCapture(container, capture, selectedSection, onSelect) {
     output.replaceChildren();
     if (section === "prompt") output.append(el("pre", "prompt", capture.system_prompt));
     else if (section === "tools") {
-      if (tools.length) output.append(el("div", "tool-list", null, ...tools.map((t) => el("details", "tool", null, el("summary", "", t.name, hiddenSpan("caret")), el("p", "message-text", t.description)))));
+      if (tools.length) output.append(appendAll(el("div", "tool-list"), tools, (t) => el("details", "tool", null, el("summary", "", t.name, hiddenSpan("caret")), el("p", "message-text", t.description))));
       else output.append(el("p", "help", "This request did not record tool descriptions."));
       if (capture.partial_tools) output.append(el("p", "warning", "Some tool declarations were missing or could not be read."));
     } else if (section === "messages") captureMessages(output, messages);
@@ -563,14 +568,14 @@ async function openTrace(target, id, signal) {
   target.replaceChildren(notice("Reading trace spans…", "status"));
   try {
     const trace = await api("trace", { trace_id: id }, traceSignal), ids = new Set(trace.spans.map((s) => s.span_id));
-    const list = el("ul", "trace-rows", null, ...trace.spans.map((span) => {
+    const list = appendAll(el("ul", "trace-rows"), trace.spans, (span) => {
       const body = el("div", "entry-body", null, el("p", "muted", span.span_id),
         el("p", "muted", `${dateTime(span.start_time)} · Cost ${costValue(span.cost_usd, span.estimated_cost_usd)}`));
       if (Object.keys(span.attributes || {}).length) body.append(el("pre", "prompt", JSON.stringify(span.attributes, null, 2)));
       if (span.events?.length) body.append(el("pre", "prompt", JSON.stringify(span.events, null, 2)));
       return el("li", ids.has(span.parent_span_id) ? "trace-child" : "", null,
         el("details", "log-entry", null, el("summary", "", null, el("strong", "", span.name), el("span", "level", `${span.status} · ${formatMs(span.duration_ms)}`)), body));
-    }));
+    });
     const report = reportBox(trace.name,
       el("p", "help", `${trace.status} · ${dateTime(trace.start_time)} · ${plural(trace.span_count, "span")}`),
       el("p", "help", `Trace ${trace.trace_id} · Cost ${costValue(trace.cost_usd, trace.estimated_cost_usd)}`),

@@ -142,11 +142,11 @@ class SqlStorage(ABC):
             await self._conn.execute(begin_sql)
             try:
                 yield
+                await self._conn.execute("COMMIT")
             except BaseException:
                 with suppress(Exception):
                     await self._conn.execute("ROLLBACK")
                 raise
-            await self._conn.execute("COMMIT")
 
     async def _execute_write(
         self,
