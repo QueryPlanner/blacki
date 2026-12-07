@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 import yaml
 
-from blacki.utils.config import ServerEnv
+from blacki.core.config import ServerEnv
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BASH_EXECUTABLE = shutil.which("bash")

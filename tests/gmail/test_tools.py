@@ -15,17 +15,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from google.adk.tools.tool_confirmation import ToolConfirmation
 
-from blacki.gmail.client import GmailAttachmentDownload, GmailService
-from blacki.gmail.errors import (
+from blacki.core.storage.sqlite import create_connection
+from blacki.features.gmail import tools as gt
+from blacki.features.gmail.client import GmailAttachmentDownload, GmailService
+from blacki.features.gmail.errors import (
     GmailApiError,
     GmailConfigurationError,
     GmailCredentialError,
     GmailError,
     GmailInputError,
 )
-from blacki.gmail.storage import SqliteGmailStorage
-from blacki.storage.sqlite import create_connection
-from blacki.tools import gmail as gt
+from blacki.features.gmail.storage import SqliteGmailStorage
 
 from .conftest import USER_ID, gmail_storage, make_config
 
@@ -194,7 +194,7 @@ async def test_gmail_tool_maps_known_and_unexpected_errors_safely(
     expected_result: dict[str, Any],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    caplog.set_level(logging.ERROR, logger="blacki.tools.gmail")
+    caplog.set_level(logging.ERROR, logger="blacki.features.gmail.tools")
     async with _ready_toolset(tmp_path) as (toolset, service, _):
         service.search_messages.side_effect = error
         search = next(
@@ -227,7 +227,7 @@ async def test_large_gmail_results_spill_to_sandbox_or_truncate() -> None:
         ]
     }
     manager, sandbox = _sandbox_manager()
-    with patch("blacki.tools.gmail.get_sandbox_manager", return_value=manager):
+    with patch("blacki.features.gmail.tools.get_sandbox_manager", return_value=manager):
         compact = await gt._materialize_large_gmail_result(
             large, identity="message:message-1", tool_context=ctx
         )
@@ -245,7 +245,9 @@ async def test_large_gmail_results_spill_to_sandbox_or_truncate() -> None:
         ]
     }
     disabled_mgr, _ = _sandbox_manager(error="disabled")
-    with patch("blacki.tools.gmail.get_sandbox_manager", return_value=disabled_mgr):
+    with patch(
+        "blacki.features.gmail.tools.get_sandbox_manager", return_value=disabled_mgr
+    ):
         trunc = await gt._materialize_large_gmail_result(
             multi, identity="thread:thread-1", tool_context=ctx
         )
@@ -257,7 +259,9 @@ async def test_large_gmail_results_spill_to_sandbox_or_truncate() -> None:
     assert len(trunc["messages"][1]["text_body"]) == 2_000
 
     failing_mgr, _ = _sandbox_manager(write_side_effect=RuntimeError("write failed"))
-    with patch("blacki.tools.gmail.get_sandbox_manager", return_value=failing_mgr):
+    with patch(
+        "blacki.features.gmail.tools.get_sandbox_manager", return_value=failing_mgr
+    ):
         failed = await gt._materialize_large_gmail_result(
             {"text_body": "x" * 9_000}, identity="message:write-fails", tool_context=ctx
         )
@@ -279,7 +283,7 @@ async def test_large_gmail_results_spill_to_sandbox_or_truncate() -> None:
     }
     assert gt._map_gmail_bodies(unserializable, lambda _: "")["text_body"] == ""
     assert gt._truncate_gmail_result(unserializable)["html_body"] == 1
-    with patch("blacki.tools.gmail.get_sandbox_manager") as get_mgr:
+    with patch("blacki.features.gmail.tools.get_sandbox_manager") as get_mgr:
         fallback = await gt._materialize_large_gmail_result(
             unserializable, identity="message:bad", tool_context=ctx
         )
@@ -302,11 +306,13 @@ async def test_gmail_attachment_download_failure_paths(
         write_side_effect=RuntimeError("write secret"),
         delete_side_effect=RuntimeError("cleanup secret") if cleanup_fails else None,
     )
-    caplog.set_level(logging.WARNING, logger="blacki.tools.gmail")
+    caplog.set_level(logging.WARNING, logger="blacki.features.gmail.tools")
     token = gt._ACTIVE_SERVICE.set(service)
     try:
         with (
-            patch("blacki.tools.gmail.get_sandbox_manager", return_value=manager),
+            patch(
+                "blacki.features.gmail.tools.get_sandbox_manager", return_value=manager
+            ),
             pytest.raises(GmailError, match="could not be written"),
         ):
             await gt.gmail_download_attachment("message-1", "1", tool_context=_ctx())
@@ -318,7 +324,10 @@ async def test_gmail_attachment_download_failure_paths(
 
         disabled_mgr, _ = _sandbox_manager(error="sandbox disabled")
         with (
-            patch("blacki.tools.gmail.get_sandbox_manager", return_value=disabled_mgr),
+            patch(
+                "blacki.features.gmail.tools.get_sandbox_manager",
+                return_value=disabled_mgr,
+            ),
             pytest.raises(GmailCredentialError, match="unavailable"),
         ):
             await gt.gmail_download_attachment("message-1", "1", tool_context=_ctx())
@@ -358,7 +367,9 @@ async def test_all_gmail_wrappers_use_the_active_user_scoped_service(
             assert await gt.gmail_get_thread("thread-1", tool_context=ctx) == {
                 "thread": True
             }
-            with patch("blacki.tools.gmail.get_sandbox_manager", return_value=manager):
+            with patch(
+                "blacki.features.gmail.tools.get_sandbox_manager", return_value=manager
+            ):
                 assert await gt.gmail_download_attachment(
                     "message-1", "1", tool_context=ctx
                 ) == {
@@ -446,7 +457,8 @@ async def test_service_context_factory_and_storage_lifecycle(tmp_path: Path) -> 
             gt._ACTIVE_SERVICE.reset(token)
 
         with patch(
-            "blacki.tools.gmail.GmailConfig.from_environment", return_value=None
+            "blacki.features.gmail.tools.GmailConfig.from_environment",
+            return_value=None,
         ):
             with pytest.raises(GmailConfigurationError):
                 async with gt._service_for_context(_ctx()):
@@ -455,9 +467,12 @@ async def test_service_context_factory_and_storage_lifecycle(tmp_path: Path) -> 
                 gt.create_gmail_toolset()
 
         with (
-            patch("blacki.tools.gmail.GmailConfig.from_environment", return_value=cfg),
             patch(
-                "blacki.tools.gmail.get_container",
+                "blacki.features.gmail.tools.GmailConfig.from_environment",
+                return_value=cfg,
+            ),
+            patch(
+                "blacki.features.gmail.tools.get_container",
                 side_effect=RuntimeError("container unavailable"),
             ),
         ):
@@ -468,9 +483,12 @@ async def test_service_context_factory_and_storage_lifecycle(tmp_path: Path) -> 
                 gt.create_gmail_toolset(config=cfg)
 
         with (
-            patch("blacki.tools.gmail.GmailConfig.from_environment", return_value=cfg),
             patch(
-                "blacki.tools.gmail.get_container",
+                "blacki.features.gmail.tools.GmailConfig.from_environment",
+                return_value=cfg,
+            ),
+            patch(
+                "blacki.features.gmail.tools.get_container",
                 return_value=SimpleNamespace(gmail_storage=storage),
             ),
         ):

@@ -8,14 +8,14 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from blacki.dashboard.routes import create_dashboard_router
-from blacki.observability.ledger import (
+from blacki.core.config import ServerEnv
+from blacki.core.observability.ledger import (
     UsageRecord,
     default_usage_ledger_path,
     read_usage_ledger,
     write_usage_record,
 )
-from blacki.utils.config import ServerEnv
+from blacki.surfaces.dashboard.routes import create_dashboard_router
 
 
 class FakeDashboardStore:
@@ -134,7 +134,7 @@ def test_page_assets_and_unknown_paths_are_protected(
 def test_resource_and_serialization_failures_are_generic(tmp_path: Path) -> None:
     client, _ = _client(tmp_path, FakeDashboardStore())
     with patch(
-        "blacki.dashboard.routes._asset_path",
+        "blacki.surfaces.dashboard.routes._asset_path",
         side_effect=RuntimeError("resource implementation detail"),
     ):
         res = client.get("/dashboard/static/dashboard.js")
@@ -145,7 +145,7 @@ def test_resource_and_serialization_failures_are_generic(tmp_path: Path) -> None
     _assert_headers(res)
 
     with patch(
-        "blacki.dashboard.routes.jsonable_encoder",
+        "blacki.surfaces.dashboard.routes.jsonable_encoder",
         side_effect=[
             RuntimeError("serialization detail"),
             {"error": "Dashboard data is temporarily unavailable."},
@@ -244,9 +244,10 @@ def test_default_store_wiring_degradation_and_init_failure(tmp_path: Path) -> No
     log_dir.mkdir()
     with (
         patch(
-            "blacki.dashboard.routes.DashboardStore", return_value=FakeDashboardStore()
+            "blacki.surfaces.dashboard.routes.DashboardStore",
+            return_value=FakeDashboardStore(),
         ) as ctor,
-        patch("blacki.dashboard.routes.get_log_dir", return_value=log_dir),
+        patch("blacki.surfaces.dashboard.routes.get_log_dir", return_value=log_dir),
     ):
         client, _ = _client(tmp_path, use_default_store=True)
     assert client.get("/dashboard/api/overview").status_code == 200
@@ -258,7 +259,7 @@ def test_default_store_wiring_degradation_and_init_failure(tmp_path: Path) -> No
         tmp_path / ".adk" / "costs.db",
     )
 
-    with patch("blacki.dashboard.routes.get_log_dir", return_value=log_dir):
+    with patch("blacki.surfaces.dashboard.routes.get_log_dir", return_value=log_dir):
         real_client, _ = _client(tmp_path, use_default_store=True)
     resp = real_client.get("/dashboard/api/overview")
     assert resp.status_code == 200 and resp.json()["degraded"] is True
@@ -267,7 +268,8 @@ def test_default_store_wiring_degradation_and_init_failure(tmp_path: Path) -> No
     _assert_headers(resp)
 
     with patch(
-        "blacki.dashboard.routes.DashboardStore", side_effect=OSError("private path")
+        "blacki.surfaces.dashboard.routes.DashboardStore",
+        side_effect=OSError("private path"),
     ):
         broken_client, _ = _client(tmp_path, use_default_store=True)
     assert broken_client.get("/dashboard").status_code == 200

@@ -10,15 +10,18 @@ import aiosqlite
 import pytest
 from cryptography.fernet import Fernet
 
-from blacki.calories.service import (
+from blacki.container import AppContainer, reset_container_for_tests, set_container
+from blacki.features.health.config import (
+    GOOGLE_HEALTH_NUTRITION_SCOPES,
+    GoogleHealthConfig,
+)
+from blacki.features.meals.service import (
     MealService,
     get_meal_service,
     nutrition_payload,
     validate_meal,
 )
-from blacki.calories.storage import CalorieEntry
-from blacki.container import AppContainer, reset_container_for_tests, set_container
-from blacki.health.config import GOOGLE_HEALTH_NUTRITION_SCOPES, GoogleHealthConfig
+from blacki.features.meals.storage import CalorieEntry
 
 USER_ID = "telegram-chat-500"
 OTHER_HEALTH_USER_ID = "telegram-chat-999"
@@ -310,7 +313,7 @@ async def test_mutate_account_edges_rollback_and_standalone_fallback(
     assert await nutrition.latest_remote_resource(eid_lr) == rev_lr["resource_name"]
 
     # Standalone NutritionStorage fallback + get_meal_service binding
-    from blacki.health.nutrition_storage import NutritionStorage
+    from blacki.features.health.nutrition_storage import NutritionStorage
 
     class _NoNutrition:
         async def initialize(self) -> None:

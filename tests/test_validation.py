@@ -2,12 +2,12 @@
 
 import pytest
 
-from blacki.utils.exceptions import (
+from blacki.core.exceptions import (
     InvalidTokenFormatError,
     MissingAPIKeyError,
     TelegramAuthError,
 )
-from blacki.utils.validation import (
+from blacki.core.validation import (
     validate_api_keys,
     validate_configuration,
     validate_telegram_token,

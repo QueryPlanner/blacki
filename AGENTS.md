@@ -59,13 +59,15 @@ capability boundaries:
   storage, and optional Telegram polling.
 - `src/blacki/agent.py` builds the root agent, model configuration, plugins, and
   the public and private Telegram agent variants.
-- `src/blacki/registry.py` is the tool factory. It decides which tools are
-  exposed for the public runner and the Telegram root agent.
-- `src/blacki/prompts/` contains instruction text and ADK policy plugins.
-  Feature-specific operating and safety instructions belong in a loaded skill
-  when possible.
-- `src/blacki/telegram/` maps private Telegram chats and topics to ADK sessions.
-  Telegram long polling is outbound and does not require a public webhook.
+- `src/blacki/container.py` owns the process-wide lazy SQLite storage container.
+- `src/blacki/runtime/registry.py` is the tool factory. It decides which tools
+  are exposed for the public runner and the Telegram root agent.
+- `src/blacki/runtime/prompts.py` contains root instruction text and
+  `TemporalContextPlugin`. Feature-specific operating and safety instructions
+  belong in a loaded skill when possible.
+- `src/blacki/surfaces/telegram/` maps private Telegram chats and topics to ADK
+  sessions. Telegram long polling is outbound and does not require a public
+  webhook.
 - SQLite stores application data, session metadata, OAuth state, and catalogs.
   Secrets and refresh tokens stay on the Blacki host and are never copied into
   a sandbox.
@@ -106,8 +108,8 @@ deduplication, failure cleanup, and user-facing consent.
 
 ### Gmail boundary
 
-Gmail is a direct Gmail REST API connector under `src/blacki/gmail/`, not a
-general-purpose shared service. OAuth credentials are stored per private
+Gmail is a direct Gmail REST API connector under `src/blacki/features/gmail/`,
+not a general-purpose shared service. OAuth credentials are stored per private
 Telegram user, Gmail tools are registered only for the private root-agent
 flow; public agents cannot call Gmail. The Gmail skill in
 `src/blacki/skills/gmail/SKILL.md` supplies the agent-facing usage and safety
@@ -249,14 +251,16 @@ storage and privacy controls. Do not broaden a feature's data retention or
 external delivery merely because another feature already does so.
 
 ### Code Structure
-*   **`src/blacki/`**: Contains the core agent logic.
+*   **`src/blacki/`**: Organized into six top-level packages plus thin entrypoints.
     *   `agent.py`: Thin ADK composition and discovery entry point.
+    *   `container.py`: Process-wide DI container for lazy SQLite storage singletons.
     *   `server.py`: FastAPI server entry point with OTel instrumentation.
-    *   `tools/`: Tool adapters and the tool-list factory.
-    *   `models/`: Model construction, inference profiles, and capabilities.
-    *   `runtime/adk.py`: Telegram-facing ADK runner and session orchestration.
-    *   `prompts/`: Agent instruction text and policy plugins.
-    *   `observability/`: Logging, tracing, lifecycle, and usage accounting.
+    *   `core/`: Shared primitives (config, paths, crypto, identity, time, validation, storage base, observability setup & ledger).
+    *   `models/`: Model catalog, factory, inference profiles, cost accounting, and `openai/` Responses API adapter.
+    *   `runtime/`: ADK runner (`adk.py`), lifecycle callbacks (`lifecycle.py`), root prompts (`prompts.py`), tool registry (`registry.py`), skill loader (`skills.py`), and action identity.
+    *   `features/`: Self-contained vertical capabilities (`browser_takeover`, `declarative_db`, `gmail`, `health`, `meals`, `reminders`, `sandbox`, `search`, `speech`, `user_files`, `weather`, `wiki`, `workouts`), each colocating its storage, service, tools, and plugins.
+    *   `surfaces/`: User and operator interfaces (`dashboard`, `miniapp`, `telegram`).
+    *   `skills/`: Bundled `SKILL.md` markdown assets.
 
 *   **`tests/`**: Unit and integration tests.
 

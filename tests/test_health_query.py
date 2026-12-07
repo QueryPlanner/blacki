@@ -18,12 +18,12 @@ from google.adk.sessions import InMemorySessionService, Session
 from google.adk.tools import ToolContext
 
 from blacki.container import AppContainer, reset_container_for_tests, set_container
-from blacki.health import query as module
-from blacki.health.catalog import HEALTH_STREAMS
-from blacki.health.config import GOOGLE_HEALTH_SCOPES
-from blacki.health.query import query_archive
-from blacki.health.storage import SqliteGoogleHealthStorage
-from blacki.tools.health import query_health_data
+from blacki.features.health import query as module
+from blacki.features.health.catalog import HEALTH_STREAMS
+from blacki.features.health.config import GOOGLE_HEALTH_SCOPES
+from blacki.features.health.query import query_archive
+from blacki.features.health.storage import SqliteGoogleHealthStorage
+from blacki.features.health.tools import query_health_data
 
 
 def context(owner: str = "telegram-chat-42", chat_type: str = "private") -> ToolContext:

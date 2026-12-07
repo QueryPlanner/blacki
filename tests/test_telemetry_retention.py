@@ -9,8 +9,8 @@ import pytest
 from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
 from opentelemetry.sdk.trace import TracerProvider
 
-from blacki.dashboard.data import DashboardStore
-from blacki.observability import setup
+from blacki.core.observability import setup
+from blacki.surfaces.dashboard.data import DashboardStore
 
 
 async def test_local_telemetry_rolls_over_and_dashboard_reads_both_files(

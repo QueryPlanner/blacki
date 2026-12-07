@@ -6,10 +6,10 @@ import logging
 
 import pytest
 
+from blacki.core.exceptions import ConfigurationError
 from blacki.models.catalog import supported_model_ids
 from blacki.models.factory import build_model
-from blacki.models.openai_responses import OpenAIResponsesLlm
-from blacki.utils.exceptions import ConfigurationError
+from blacki.models.openai.responses import OpenAIResponsesLlm
 
 
 @pytest.fixture(autouse=True)

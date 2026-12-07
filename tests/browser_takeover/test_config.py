@@ -2,7 +2,7 @@
 
 import pytest
 
-from blacki.browser_takeover.config import (
+from blacki.features.browser_takeover.config import (
     BrowserTakeoverConfig,
     BrowserTakeoverConfigurationError,
 )

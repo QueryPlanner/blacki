@@ -17,14 +17,15 @@ from google.adk.sessions import InMemorySessionService, Session
 from google.adk.sessions.database_session_service import DatabaseSessionService
 from google.genai import types
 
+from blacki.core.config import ServerEnv
 from blacki.models.inference import (
     InferenceProfile,
     ReasoningConfig,
     ReasoningEffort,
     get_active_inference_profile,
 )
-from blacki.models.openai_items import item_metadata
-from blacki.models.openai_responses import OpenAIResponsesLlm
+from blacki.models.openai.items import item_metadata
+from blacki.models.openai.responses import OpenAIResponsesLlm
 from blacki.runtime.adk import (
     MODEL_RETURNED_NO_CONTENT,
     AdkRuntime,
@@ -43,7 +44,6 @@ from blacki.runtime.adk import (
     create_adk_runtime,
     create_session_service,
 )
-from blacki.utils.config import ServerEnv
 
 DEFAULT_LOCATOR = SessionLocator(
     user_id="telegram-chat-123", session_id_prefix="telegram-chat-123"

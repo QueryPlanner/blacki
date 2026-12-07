@@ -11,16 +11,16 @@ import aiosqlite
 import pytest
 from cryptography.fernet import Fernet
 
-from blacki.calories.service import MealService
-from blacki.calories.storage import CalorieEntry
 from blacki.container import AppContainer
-from blacki.health.config import (
+from blacki.features.health.config import (
     GOOGLE_HEALTH_NUTRITION_SCOPES,
     GOOGLE_HEALTH_READ_SCOPES,
     GoogleHealthConfig,
 )
-from blacki.health.nutrition_backfill import NutritionBackfillCoordinator
-from blacki.health.nutrition_storage import BACKFILL_VERSION
+from blacki.features.health.nutrition_backfill import NutritionBackfillCoordinator
+from blacki.features.health.nutrition_storage import BACKFILL_VERSION
+from blacki.features.meals.service import MealService
+from blacki.features.meals.storage import CalorieEntry
 
 USER_ID = "telegram-chat-42"
 HEALTH_USER_ID = "google-account-42"

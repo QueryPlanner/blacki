@@ -14,10 +14,10 @@ import aiosqlite
 import httpx
 from cryptography.fernet import Fernet
 
-from blacki.gmail.client import GmailService
-from blacki.gmail.config import GMAIL_SCOPE, GmailConfig
-from blacki.gmail.storage import SqliteGmailStorage
-from blacki.storage.sqlite import create_connection
+from blacki.core.storage.sqlite import create_connection
+from blacki.features.gmail.client import GmailService
+from blacki.features.gmail.config import GMAIL_SCOPE, GmailConfig
+from blacki.features.gmail.storage import SqliteGmailStorage
 
 USER_ID = "telegram-chat-42"
 TOKEN_URL = httpx.URL("https://oauth2.googleapis.com/token")

@@ -10,7 +10,7 @@ from google.adk.tools import ToolContext
 from opensandbox import Sandbox
 from opensandbox.services.command import Commands
 
-from blacki.sandbox.manager import reset_sandbox_manager
+from blacki.features.sandbox.manager import reset_sandbox_manager
 
 
 @pytest.fixture

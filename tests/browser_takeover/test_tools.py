@@ -7,8 +7,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from google.adk.tools import ToolContext
 
-from blacki.browser_takeover import BrowserTakeoverError, BrowserTakeoverLease
-from blacki.tools.browser_takeover import _send_takeover_link, start_browser_takeover
+from blacki.features.browser_takeover import BrowserTakeoverError, BrowserTakeoverLease
+from blacki.features.browser_takeover.tools import (
+    _send_takeover_link,
+    start_browser_takeover,
+)
 
 
 def _context() -> ToolContext:
@@ -36,11 +39,12 @@ async def test_tool_returns_status_without_leaking_link() -> None:
     )
     with (
         patch(
-            "blacki.tools.browser_takeover.get_browser_takeover_service",
+            "blacki.features.browser_takeover.tools.get_browser_takeover_service",
             return_value=service,
         ),
         patch(
-            "blacki.tools.browser_takeover._send_takeover_link", new=AsyncMock()
+            "blacki.features.browser_takeover.tools._send_takeover_link",
+            new=AsyncMock(),
         ) as send,
     ):
         result = await start_browser_takeover(
@@ -95,11 +99,11 @@ async def test_tool_handles_error_and_expiry_paths(
     service = service_map[service_kind]
     with (
         patch(
-            "blacki.tools.browser_takeover.get_browser_takeover_service",
+            "blacki.features.browser_takeover.tools.get_browser_takeover_service",
             return_value=service,
         ),
         patch(
-            "blacki.tools.browser_takeover._send_takeover_link",
+            "blacki.features.browser_takeover.tools._send_takeover_link",
             new=AsyncMock(side_effect=send_error),
         ),
     ):
@@ -121,7 +125,9 @@ async def test_link_is_sent_directly_as_protected_telegram_content(
     cm = MagicMock(
         __aenter__=AsyncMock(return_value=api), __aexit__=AsyncMock(return_value=None)
     )
-    with patch("blacki.tools.browser_takeover.TelegramApiClient", return_value=cm):
+    with patch(
+        "blacki.features.browser_takeover.tools.TelegramApiClient", return_value=cm
+    ):
         await _send_takeover_link(
             "https://private.test/browser#token", 300, _context().state
         )

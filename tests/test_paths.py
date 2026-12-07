@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from blacki.config.paths import (
+from blacki.core.paths import (
     agent_root,
     application_data_directory,
     package_root,

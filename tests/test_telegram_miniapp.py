@@ -11,13 +11,13 @@ from unittest.mock import MagicMock, create_autospec
 
 import pytest
 
-from blacki.miniapp.service import hooks
 from blacki.runtime.adk import AdkRuntime
-from blacki.telegram import TelegramConfig
-from blacki.telegram.access import TelegramAccessStorage
-from blacki.telegram.api import TelegramApiClient
-from blacki.telegram.bot import TelegramBot
-from blacki.telegram.types import ChatType, Message
+from blacki.surfaces.miniapp.service import hooks
+from blacki.surfaces.telegram import TelegramConfig
+from blacki.surfaces.telegram.access import TelegramAccessStorage
+from blacki.surfaces.telegram.api import TelegramApiClient
+from blacki.surfaces.telegram.bot import TelegramBot
+from blacki.surfaces.telegram.types import ChatType, Message
 
 LAUNCH_URL = "https://app.example.test/miniapp/"
 ACCESS_CODE = "open-sesame"

@@ -7,8 +7,7 @@ import pytest
 from google.adk.tools import ToolContext
 from pydantic import ValidationError
 
-from blacki.calories.storage import DailySummary
-from blacki.tools.calories import (
+from blacki.features.meals.actions import (
     _is_private_tool_context,
     _meal_saved_message,
     delete_meal,
@@ -19,6 +18,7 @@ from blacki.tools.calories import (
     retry_meal_sync,
     set_calorie_goal,
 )
+from blacki.features.meals.storage import DailySummary
 
 
 @pytest.fixture
@@ -29,8 +29,8 @@ def ctx():
     return mock_context
 
 
-@patch("blacki.tools.calories.get_storage")
-@patch("blacki.tools.calories.get_preferences_storage")
+@patch("blacki.features.meals.actions.get_storage")
+@patch("blacki.features.meals.actions.get_preferences_storage")
 async def test_log_meal_success_dates_and_fallback_reads(
     mock_get_pref, mock_get_storage, ctx
 ) -> None:
@@ -120,8 +120,8 @@ async def test_calorie_tool_validations_and_missing_user(ctx) -> None:
         assert (await coro)["status"] == "error"
 
 
-@patch("blacki.tools.calories.get_storage")
-@patch("blacki.tools.calories.get_preferences_storage")
+@patch("blacki.features.meals.actions.get_storage")
+@patch("blacki.features.meals.actions.get_preferences_storage")
 async def test_summary_edit_delete_and_goal_success(
     mock_get_pref, mock_get_storage, ctx
 ) -> None:
@@ -165,7 +165,7 @@ async def test_summary_edit_delete_and_goal_success(
     mock_pref.set.assert_called_once_with("user1", "calorie_goal", 2500)
 
 
-@patch("blacki.tools.calories.get_storage")
+@patch("blacki.features.meals.actions.get_storage")
 async def test_storage_exceptions_and_validation_error(mock_get_storage, ctx) -> None:
     mock_storage = AsyncMock()
     mock_get_storage.return_value = mock_storage
@@ -188,7 +188,7 @@ async def test_storage_exceptions_and_validation_error(mock_get_storage, ctx) ->
     assert (await delete_meal(ctx, 1))["message"] == "owner mismatch"
 
     with patch(
-        "blacki.tools.calories.CalorieEntry",
+        "blacki.features.meals.actions.CalorieEntry",
         side_effect=ValidationError.from_exception_data(
             "CalorieEntry", [{"type": "missing", "loc": ("description",), "input": {}}]
         ),
@@ -198,9 +198,9 @@ async def test_storage_exceptions_and_validation_error(mock_get_storage, ctx) ->
         )
 
 
-@patch("blacki.tools.calories.get_storage")
-@patch("blacki.tools.calories.get_preferences_storage")
-@patch("blacki.tools.calories._try_get_meal_service")
+@patch("blacki.features.meals.actions.get_storage")
+@patch("blacki.features.meals.actions.get_preferences_storage")
+@patch("blacki.features.meals.actions._try_get_meal_service")
 async def test_tools_delegate_to_meal_service(
     mock_try_service, mock_get_pref, mock_get_storage, ctx
 ) -> None:

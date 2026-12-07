@@ -5,8 +5,8 @@ import sys
 
 import pytest
 
-from blacki.miniapp.compiler import compile_program
-from blacki.miniapp.lang import (
+from blacki.surfaces.miniapp.compiler import compile_program
+from blacki.surfaces.miniapp.lang import (
     MAX_EXPRESSION_OPERATORS,
     MAX_SOURCE_BYTES,
     BinaryOp,

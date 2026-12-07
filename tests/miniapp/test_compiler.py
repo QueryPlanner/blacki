@@ -2,17 +2,17 @@ from __future__ import annotations
 
 import pytest
 
-import blacki.miniapp.compiler as comp
-from blacki.miniapp.catalog import (
+import blacki.surfaces.miniapp.compiler as comp
+from blacki.surfaces.miniapp.catalog import (
     BUILTIN_PAGES,
     ActionSpec,
     ComponentSpec,
     FunctionSpec,
     Param,
 )
-from blacki.miniapp.compiler import CompileError, _Ctx, _deref, compile_program
-from blacki.miniapp.lang import Literal, Ref, Statement, parse
-from blacki.miniapp.store import builtin_source
+from blacki.surfaces.miniapp.compiler import CompileError, _Ctx, _deref, compile_program
+from blacki.surfaces.miniapp.lang import Literal, Ref, Statement, parse
+from blacki.surfaces.miniapp.store import builtin_source
 
 
 def _p(item: str, prefix: str = "") -> str:

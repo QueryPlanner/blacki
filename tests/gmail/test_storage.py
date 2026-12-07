@@ -10,19 +10,19 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from cryptography.fernet import Fernet
 
-from blacki.gmail.config import (
+from blacki.features.gmail.config import (
     GMAIL_SCOPE,
     GmailConfig,
     canonical_gmail_user_id,
     gmail_user_id_for_chat,
     resolve_gmail_redirect_uri,
 )
-from blacki.gmail.errors import (
+from blacki.features.gmail.errors import (
     GmailAlreadyConnectedError,
     GmailConfigurationError,
     GmailCredentialError,
 )
-from blacki.gmail.storage import _connection_from_row
+from blacki.features.gmail.storage import _connection_from_row
 
 from .conftest import USER_ID, gmail_storage, make_config
 

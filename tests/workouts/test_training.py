@@ -10,16 +10,7 @@ import aiosqlite
 import pytest
 from google.adk.tools import ToolContext
 
-from blacki.tools.workouts import (
-    advance_training_cycle,
-    get_todays_training,
-    get_training_history,
-    get_training_metrics,
-    log_training,
-    set_training_program,
-    update_training_metrics,
-)
-from blacki.workouts.storage import (
+from blacki.features.workouts.storage import (
     SetDetail,
     SqliteWorkoutStorage,
     TrainingMetric,
@@ -28,6 +19,15 @@ from blacki.workouts.storage import (
     TrainingProgramState,
     WorkoutExercise,
     WorkoutSession,
+)
+from blacki.features.workouts.tools import (
+    advance_training_cycle,
+    get_todays_training,
+    get_training_history,
+    get_training_metrics,
+    log_training,
+    set_training_program,
+    update_training_metrics,
 )
 
 NOW = "2026-06-07T12:00:00"
@@ -319,7 +319,7 @@ class TestSqliteTrainingStorage:
 
 
 class TestTrainingTools:
-    @patch("blacki.tools.workouts.get_storage")
+    @patch("blacki.features.workouts.tools.get_storage")
     async def test_set_training_program_success(self, mock_get_storage, ctx) -> None:
         mock_storage = AsyncMock()
         mock_get_storage.return_value = mock_storage
@@ -455,7 +455,7 @@ class TestTrainingTools:
             ),
         ],
     )
-    @patch("blacki.tools.workouts.get_storage")
+    @patch("blacki.features.workouts.tools.get_storage")
     async def test_set_training_program_validations(
         self, mock_get_storage, ctx, config: Any, baseline: Any
     ) -> None:
@@ -464,7 +464,7 @@ class TestTrainingTools:
             "status"
         ] == "error"
 
-    @patch("blacki.tools.workouts.get_storage")
+    @patch("blacki.features.workouts.tools.get_storage")
     async def test_get_todays_training_scenarios(self, mock_get_storage, ctx) -> None:
         mock_storage = AsyncMock()
         mock_get_storage.return_value = mock_storage
@@ -518,7 +518,7 @@ class TestTrainingTools:
             res_d1["status"] == "success" and res_d1["training_day"]["cycle_day"] == 1
         )
 
-    @patch("blacki.tools.workouts.get_storage")
+    @patch("blacki.features.workouts.tools.get_storage")
     async def test_log_training_success_shorthands_and_errors(
         self, mock_get_storage, ctx
     ) -> None:
@@ -579,7 +579,7 @@ class TestTrainingTools:
         ):
             assert (await log_training(ctx, **kwargs))["status"] == "error"
 
-    @patch("blacki.tools.workouts.get_storage")
+    @patch("blacki.features.workouts.tools.get_storage")
     async def test_advance_history_and_metrics_tools(
         self, mock_get_storage, ctx
     ) -> None:
@@ -656,7 +656,7 @@ class TestTrainingTools:
         ):
             assert (await call)["status"] == "error"
 
-        from blacki.tools.registry import ToolConfig, build_tools
+        from blacki.runtime.registry import ToolConfig, build_tools
 
         tool_names = {
             getattr(t, "name", None) or getattr(t, "__name__", "")

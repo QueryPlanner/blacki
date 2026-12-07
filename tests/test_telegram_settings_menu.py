@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 import aiosqlite
 import pytest
 
+from blacki.core.storage.preferences import SqlitePreferencesStorage
 from blacki.models.inference import (
     INFERENCE_PROFILE_PREFERENCE_KEY,
     LEGACY_MODEL_PREFERENCE_KEY,
@@ -20,10 +21,10 @@ from blacki.models.inference import (
     load_inference_profile,
     update_inference_profile,
 )
-from blacki.models.openai_responses import OpenAIResponsesLlm
-from blacki.telegram.api import TelegramApiClient
-from blacki.telegram.settings_menu import SettingsMenu
-from blacki.telegram.types import (
+from blacki.models.openai.responses import OpenAIResponsesLlm
+from blacki.surfaces.telegram.api import TelegramApiClient
+from blacki.surfaces.telegram.settings_menu import SettingsMenu
+from blacki.surfaces.telegram.types import (
     CallbackQuery,
     Chat,
     InlineKeyboardButton,
@@ -32,10 +33,9 @@ from blacki.telegram.types import (
     ParseMode,
     User,
 )
-from blacki.utils.preferences import SqlitePreferencesStorage
 
-_GET_PREFS = "blacki.telegram.settings_menu.get_preferences_storage"
-_UPDATE_PROFILE = "blacki.telegram.settings_menu.update_inference_profile"
+_GET_PREFS = "blacki.surfaces.telegram.settings_menu.get_preferences_storage"
+_UPDATE_PROFILE = "blacki.surfaces.telegram.settings_menu.update_inference_profile"
 
 
 def _query(data: str, *, with_message: bool = True) -> CallbackQuery:
@@ -309,7 +309,7 @@ async def test_thinking_menu_capability_rendering(
 
     load_profile.return_value = InferenceProfile(model="gpt-6-luna")
     with patch(
-        "blacki.telegram.settings_menu.CatalogCapabilitiesResolver",
+        "blacki.surfaces.telegram.settings_menu.CatalogCapabilitiesResolver",
         side_effect=RuntimeError("capability client unavailable"),
     ):
         await menu.send_thinking_menu(chat_id=123, message_thread_id=None)

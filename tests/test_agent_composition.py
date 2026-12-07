@@ -13,12 +13,12 @@ from google.adk.tools import ToolContext
 from google.genai import types
 
 from blacki.agent import TelegramModelOverridePlugin, create_agent, create_app
-from blacki.models.openai_items import item_metadata
-from blacki.models.openai_request import build_responses_request
-from blacki.models.openai_responses import OpenAIResponsesLlm
-from blacki.models.openai_summarizer import OpenAIEventsSummarizer
+from blacki.models.openai.items import item_metadata
+from blacki.models.openai.request import build_responses_request
+from blacki.models.openai.responses import OpenAIResponsesLlm
+from blacki.models.openai.summarizer import OpenAIEventsSummarizer
 from blacki.runtime.adk import AdkRuntime, SessionLocator
-from blacki.telegram.progress_callbacks import recover_telegram_tool_error
+from blacki.surfaces.telegram.progress_callbacks import recover_telegram_tool_error
 
 
 @pytest.mark.parametrize("private", [False, True])

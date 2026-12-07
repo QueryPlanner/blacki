@@ -8,7 +8,7 @@ import json
 import httpx
 import pytest
 
-from blacki.telegram.transcription import (
+from blacki.surfaces.telegram.transcription import (
     CLOUDFLARE_WHISPER_MODEL,
     MAX_CLOUDFLARE_WHISPER_AUDIO_BYTES,
     CloudflareWhisperConfig,

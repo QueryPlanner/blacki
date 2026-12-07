@@ -6,20 +6,20 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, create_autospec
 
-from blacki.health.service import (
+from blacki.features.health.service import (
     GoogleHealthOAuthError,
     GoogleHealthService,
     SyncResult,
 )
 from blacki.runtime.adk import AdkRuntime
-from blacki.telegram import TelegramConfig
-from blacki.telegram.api import TelegramApiClient
-from blacki.telegram.bot import (
+from blacki.surfaces.telegram import TelegramConfig
+from blacki.surfaces.telegram.api import TelegramApiClient
+from blacki.surfaces.telegram.bot import (
     TelegramBot,
     _format_google_health_sync_counts,
     _format_health_sync_result,
 )
-from blacki.telegram.types import CallbackQuery, ChatType, Message
+from blacki.surfaces.telegram.types import CallbackQuery, ChatType, Message
 
 
 def _config() -> TelegramConfig:

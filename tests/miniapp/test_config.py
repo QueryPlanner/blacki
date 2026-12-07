@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from blacki.miniapp.config import MiniAppConfig, MiniAppConfigurationError
+from blacki.surfaces.miniapp.config import MiniAppConfig, MiniAppConfigurationError
 
 _ENV_KEYS = (
     "MINIAPP_PORT",

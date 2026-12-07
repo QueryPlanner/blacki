@@ -16,7 +16,7 @@ from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.trace import ProxyTracerProvider
 
-from blacki.observability.setup import (
+from blacki.core.observability.setup import (
     ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS,
     GENAI_TELEMETRY_DEFAULTS,
     LOG_FILE_NAME,
@@ -37,7 +37,7 @@ from blacki.observability.setup import (
     shutdown_tracing,
 )
 
-_SETUP = "blacki.observability.setup"
+_SETUP = "blacki.core.observability.setup"
 
 
 @pytest.fixture

@@ -10,9 +10,9 @@ from google.adk.models.llm_request import LlmRequest
 from google.adk.sessions import InMemorySessionService, Session
 from google.adk.tools import ToolContext
 
-from blacki.wiki.pages import MAX_QUERY_LENGTH, SEARCH_RESULT_LIMIT
-from blacki.wiki.storage import WikiStore
-from blacki.wiki.tools import (
+from blacki.features.wiki.pages import MAX_QUERY_LENGTH, SEARCH_RESULT_LIMIT
+from blacki.features.wiki.storage import WikiStore
+from blacki.features.wiki.tools import (
     POLICY,
     WikiPolicyPlugin,
     WikiToolset,

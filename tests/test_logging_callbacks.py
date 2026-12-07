@@ -19,8 +19,8 @@ from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.genai import types
 
-from blacki.models.openai_items import item_metadata
-from blacki.observability.lifecycle import LoggingCallbacks
+from blacki.models.openai.items import item_metadata
+from blacki.runtime.lifecycle import LoggingCallbacks
 
 _ENCRYPTED_FIXTURE = "ENC_fixture_reasoning_blob"
 _REASONING_ITEM = {
@@ -116,7 +116,7 @@ def test_full_lifecycle_callbacks_capture_content_and_return_none(
     tool = MockBaseTool(name="calculator")
 
     monkeypatch.setattr(
-        "blacki.observability.lifecycle.attach_cost_metadata",
+        "blacki.runtime.lifecycle.attach_cost_metadata",
         lambda _r: {
             "cost_usd": 0.01,
             "upstream_cost_usd": 0.009,

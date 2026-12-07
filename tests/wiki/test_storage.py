@@ -4,8 +4,8 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from blacki.wiki.pages import PAGE_CHAR_LIMIT
-from blacki.wiki.storage import WikiStore
+from blacki.features.wiki.pages import PAGE_CHAR_LIMIT
+from blacki.features.wiki.storage import WikiStore
 
 PATH = "people/ana.md"
 OWNER_TWO = 34

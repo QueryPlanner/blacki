@@ -5,14 +5,14 @@ from unittest.mock import AsyncMock, create_autospec, patch
 import pytest
 from google.adk.tools import ToolContext
 
-from blacki.tools.workouts import (
+from blacki.features.workouts.storage import WorkoutSession
+from blacki.features.workouts.tools import (
     delete_workout,
     get_last_workout,
     get_todays_workout,
     log_workout,
     set_workout_split,
 )
-from blacki.workouts.storage import WorkoutSession
 
 FULL_SPLIT = {
     "monday": "push",
@@ -43,7 +43,7 @@ def _sess(sid: int = 1, date: str = "2026-04-26") -> WorkoutSession:
     )
 
 
-@patch("blacki.tools.workouts.get_storage")
+@patch("blacki.features.workouts.tools.get_storage")
 async def test_log_workout_create_compare_and_shorthand(mock_get_storage, ctx) -> None:
     mock_storage = AsyncMock()
     mock_get_storage.return_value = mock_storage
@@ -97,8 +97,8 @@ async def test_log_workout_and_split_validations(ctx) -> None:
     ] == "error"
 
 
-@patch("blacki.tools.workouts.get_storage")
-@patch("blacki.tools.workouts.get_preferences_storage")
+@patch("blacki.features.workouts.tools.get_storage")
+@patch("blacki.features.workouts.tools.get_preferences_storage")
 async def test_last_delete_and_set_split(mock_get_pref, mock_get_storage, ctx) -> None:
     mock_storage = AsyncMock()
     mock_get_storage.return_value = mock_storage
@@ -119,9 +119,9 @@ async def test_last_delete_and_set_split(mock_get_pref, mock_get_storage, ctx) -
     mock_pref.set.assert_called_once_with("user1", "workout_split", FULL_SPLIT)
 
 
-@patch("blacki.tools.workouts.get_storage")
-@patch("blacki.tools.workouts.get_preferences_storage")
-@patch("blacki.tools.workouts.now_utc")
+@patch("blacki.features.workouts.tools.get_storage")
+@patch("blacki.features.workouts.tools.get_preferences_storage")
+@patch("blacki.features.workouts.tools.now_utc")
 async def test_get_todays_workout_scenarios(
     mock_now, mock_get_pref, mock_get_storage, ctx
 ) -> None:

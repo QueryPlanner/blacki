@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from blacki.utils.preferences import SqlitePreferencesStorage
+    from blacki.core.storage.preferences import SqlitePreferencesStorage
 
 INFERENCE_PROFILE_PREFERENCE_KEY = "telegram_inference_profile"
 LEGACY_MODEL_PREFERENCE_KEY = "telegram_model_override"

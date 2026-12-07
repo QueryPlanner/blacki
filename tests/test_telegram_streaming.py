@@ -1,6 +1,6 @@
 import pytest
 
-from blacki.telegram.streaming import _get_open_entities, split_long_message
+from blacki.surfaces.telegram.streaming import _get_open_entities, split_long_message
 
 
 @pytest.mark.parametrize(

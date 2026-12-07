@@ -7,16 +7,16 @@ from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 
-from blacki.gmail import (
+from blacki.features.gmail import (
     GmailAlreadyConnectedError,
     GmailCredentialError,
     GmailOAuthService,
 )
 from blacki.runtime.adk import AdkRuntime
-from blacki.telegram import TelegramConfig
-from blacki.telegram.api import TelegramApiClient
-from blacki.telegram.bot import TelegramBot
-from blacki.telegram.types import CallbackQuery, ChatType, Message
+from blacki.surfaces.telegram import TelegramConfig
+from blacki.surfaces.telegram.api import TelegramApiClient
+from blacki.surfaces.telegram.bot import TelegramBot
+from blacki.surfaces.telegram.types import CallbackQuery, ChatType, Message
 
 
 def _config() -> TelegramConfig:
@@ -182,7 +182,9 @@ async def test_disconnect_gmail_clears_temporary_sandbox_artifacts(
             new_callable=AsyncMock,
             return_value=session,
         ) as get_session,
-        patch("blacki.sandbox.manager.get_sandbox_manager", return_value=manager),
+        patch(
+            "blacki.features.sandbox.manager.get_sandbox_manager", return_value=manager
+        ),
     ):
         await bot._handle_callback_query(query)
     get_session.assert_awaited_once()

@@ -18,7 +18,12 @@ from conftest import MockState, MockToolContext
 from cryptography.fernet import Fernet
 
 from blacki.container import AppContainer, reset_container_for_tests, set_container
-from blacki.health.client import (
+from blacki.core.crypto import TokenEncryptionError
+from blacki.core.identity import (
+    health_user_id_for_telegram_user,
+    telegram_chat_id_for_health_user,
+)
+from blacki.features.health.client import (
     GoogleHealthApiError,
     GoogleHealthAuthError,
     GoogleHealthClient,
@@ -33,17 +38,14 @@ from blacki.health.client import (
     _raise_provider_error,
     _retry_after_seconds,
 )
-from blacki.health.config import (
+from blacki.features.health.config import (
     GOOGLE_HEALTH_SCOPES,
     GoogleHealthConfig,
     GoogleHealthConfigurationError,
-    TokenEncryptionError,
     google_health_configured_from_environment,
-    health_user_id_for_telegram_user,
-    telegram_chat_id_for_health_user,
 )
-from blacki.health.models import HealthDay, HealthSleep, HealthWorkout
-from blacki.health.normalize import (
+from blacki.features.health.models import HealthDay, HealthSleep, HealthWorkout
+from blacki.features.health.normalize import (
     _apply_component,
     _date_for_component,
     _DayBuilder,
@@ -51,20 +53,20 @@ from blacki.health.normalize import (
     _interval_seconds,
     normalize_data_points,
 )
-from blacki.health.scheduler import GoogleHealthScheduler
-from blacki.health.service import (
+from blacki.features.health.scheduler import GoogleHealthScheduler
+from blacki.features.health.service import (
     GoogleHealthOAuthError,
     GoogleHealthService,
     _build_trends,
     _date_window,
     format_health_summary,
 )
-from blacki.health.storage import (
+from blacki.features.health.storage import (
     HealthConnection,
     SqliteGoogleHealthStorage,
     _parse_timestamp,
 )
-from blacki.tools.health import get_health_summary
+from blacki.features.health.tools import get_health_summary
 
 USER = "telegram-chat-42"
 _NUTRITION_RESOURCE = (

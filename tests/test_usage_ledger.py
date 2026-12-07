@@ -7,8 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from blacki.config.paths import package_root
-from blacki.observability.ledger import (
+from blacki.core.observability.ledger import (
     COST_LEDGER_WARNING,
     UsageRecord,
     _fixed_cost,
@@ -19,6 +18,7 @@ from blacki.observability.ledger import (
     read_usage_ledger,
     write_usage_record,
 )
+from blacki.core.paths import package_root
 
 
 def _record(

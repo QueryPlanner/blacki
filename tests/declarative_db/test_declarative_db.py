@@ -14,22 +14,22 @@ import aiosqlite
 import pytest
 
 from blacki.container import set_container_from_connection
-from blacki.declarative_db.plugin import DeclarativeDbPlugin
-from blacki.declarative_db.storage import (
+from blacki.features.declarative_db.plugin import DeclarativeDbPlugin
+from blacki.features.declarative_db.storage import (
     SqliteDeclarativeDbStorage,
     get_declarative_db_storage,
 )
-from blacki.declarative_db.validation import (
-    sanitize_schema_metadata,
-    validate_column_type,
-    validate_identifier,
-)
-from blacki.tools.declarative_db import (
+from blacki.features.declarative_db.tools import (
     create_custom_table,
     create_query_template,
     delete_custom_table,
     execute_query_template,
     list_custom_tables_and_templates,
+)
+from blacki.features.declarative_db.validation import (
+    sanitize_schema_metadata,
+    validate_column_type,
+    validate_identifier,
 )
 
 ID_COL: list[dict[str, Any]] = [{"name": "id", "type": "INTEGER", "primary_key": True}]
@@ -75,7 +75,7 @@ class TestValidation:
 
 @pytest.fixture
 async def sqlite_conn(tmp_path: Path) -> AsyncIterator[aiosqlite.Connection]:
-    from blacki.storage.sqlite import create_connection
+    from blacki.core.storage.sqlite import create_connection
 
     conn = await create_connection(tmp_path / "test_declarative.db")
     yield conn
@@ -554,7 +554,7 @@ class TestDeclarativeDbPlugin:
         )
         req_err = MagicMock()
         with patch(
-            "blacki.declarative_db.plugin.get_declarative_db_storage",
+            "blacki.features.declarative_db.plugin.get_declarative_db_storage",
             return_value=mock_store,
         ):
             await plugin.before_model_callback(
@@ -571,7 +571,7 @@ class TestAgentTools:
     def setup_mock_container(self) -> Generator[None, None, None]:
         self.mock_storage = MagicMock()
         with patch(
-            "blacki.tools.declarative_db.get_declarative_db_storage",
+            "blacki.features.declarative_db.tools.get_declarative_db_storage",
             return_value=self.mock_storage,
         ):
             yield

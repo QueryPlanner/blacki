@@ -9,8 +9,8 @@ import pytest
 from conftest import MockState, MockToolContext
 from google.adk.tools import ToolContext
 
-import blacki.tools.brave_search as brave_mod
-from blacki.tools.brave_search import (
+import blacki.features.search.brave as brave_mod
+from blacki.features.search.brave import (
     _get_shared_brave_search_client,
     brave_search,
     reset_brave_search_client_cache,
@@ -89,7 +89,7 @@ async def test_brave_search_success_variants(
         }
     }
     with patch(
-        "blacki.tools.brave_search._get_shared_brave_search_client",
+        "blacki.features.search.brave._get_shared_brave_search_client",
         return_value=_mock_client(resp),
     ):
         kwargs = {"count": count_arg} if count_arg is not None else {}
@@ -131,7 +131,8 @@ async def test_brave_search_error_paths(
         )
     client = _mock_client(response=resp, side_effect=side_effect)
     with patch(
-        "blacki.tools.brave_search._get_shared_brave_search_client", return_value=client
+        "blacki.features.search.brave._get_shared_brave_search_client",
+        return_value=client,
     ):
         res = await brave_search("test query", _ctx())
     assert res["status"] == "error" and expected in res["error"].lower()

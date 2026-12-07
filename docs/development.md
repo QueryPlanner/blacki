@@ -63,16 +63,18 @@ internal classes and mock only external boundaries.
 
 ## Add a tool
 
-Put a Blacki-owned callable tool or toolset in `src/blacki/tools/`. Keep the
-provider client, OAuth service, storage, and other supporting code in its
-existing domain package. Register the tool in `src/blacki/tools/registry.py`
-and add it to the appropriate public, private, or worker exposure path.
+Put a Blacki-owned callable tool or toolset in `tools.py` inside its owning
+vertical slice under `src/blacki/features/<feature>/` (or
+`src/blacki/surfaces/<surface>/` when it belongs to a surface such as Mini App).
+Keep the provider client, OAuth service, storage, and other supporting code in
+that same slice. Register the tool in `src/blacki/runtime/registry.py` and add
+it to the appropriate public, private, or worker exposure path.
 
-Do not import `blacki.agent`, `blacki.server`, or `blacki.telegram` from a tool
-module. Do not add a tool to a domain package `__init__.py` as a shortcut. Add
-tests for its successful result, its provider-missing or failure path, its
-exposure boundary, and any confirmation metadata. Run the full quality-check
-sequence after changing the registry or an exposure rule.
+Do not import `blacki.agent`, `blacki.server`, or `blacki.surfaces.telegram.bot`
+from a tool module. Do not add a tool to a feature package `__init__.py` as a
+shortcut. Add tests for its successful result, its provider-missing or failure
+path, its exposure boundary, and any confirmation metadata. Run the full
+quality-check sequence after changing the registry or an exposure rule.
 
 ## Documentation
 

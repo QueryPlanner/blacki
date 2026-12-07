@@ -9,15 +9,15 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from blacki.gmail.client import GmailService
-from blacki.gmail.config import GMAIL_SCOPE
-from blacki.gmail.errors import (
+from blacki.features.gmail.client import GmailService
+from blacki.features.gmail.config import GMAIL_SCOPE
+from blacki.features.gmail.errors import (
     GmailAlreadyConnectedError,
     GmailCredentialError,
     GmailInputError,
     GmailMissingScopeError,
 )
-from blacki.gmail.oauth import (
+from blacki.features.gmail.oauth import (
     GmailOAuthError,
     GmailOAuthService,
     _hash_state,
@@ -186,7 +186,10 @@ async def test_convenience_oauth_wrappers_and_missing_dependencies(
         assert completion.connected is True
 
         with (
-            patch("blacki.gmail.oauth.GmailConfig.from_environment", return_value=None),
+            patch(
+                "blacki.features.gmail.oauth.GmailConfig.from_environment",
+                return_value=None,
+            ),
             pytest.raises(GmailOAuthError, match="not configured"),
         ):
             await complete_web_authorization(
@@ -194,7 +197,7 @@ async def test_convenience_oauth_wrappers_and_missing_dependencies(
             )
         with (
             patch(
-                "blacki.gmail.oauth.get_container",
+                "blacki.features.gmail.oauth.get_container",
                 side_effect=RuntimeError("container secret"),
             ),
             pytest.raises(GmailOAuthError, match="storage is not available"),
@@ -233,7 +236,7 @@ async def test_oauth_owned_client_private_ids_and_completion_edge_cases(
             next_state = extract_state(await service.begin_authorization(USER_ID))
             with (
                 patch(
-                    "blacki.gmail.oauth.exchange_code_for_tokens",
+                    "blacki.features.gmail.oauth.exchange_code_for_tokens",
                     new=AsyncMock(return_value={"scope": GMAIL_SCOPE}),
                 ),
                 pytest.raises(GmailCredentialError, match="refresh token"),

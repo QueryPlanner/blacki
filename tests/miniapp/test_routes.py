@@ -7,10 +7,15 @@ from unittest.mock import create_autospec, patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from blacki.miniapp.config import MiniAppConfig
-from blacki.miniapp.routes import _CSP, _asset, _is_strict_loopback, create_miniapp_app
-from blacki.miniapp.service import MiniAppService, hooks
-from blacki.miniapp.sources import MiniAppUser
+from blacki.surfaces.miniapp.config import MiniAppConfig
+from blacki.surfaces.miniapp.routes import (
+    _CSP,
+    _asset,
+    _is_strict_loopback,
+    create_miniapp_app,
+)
+from blacki.surfaces.miniapp.service import MiniAppService, hooks
+from blacki.surfaces.miniapp.sources import MiniAppUser
 
 from .conftest import make_init_data
 
@@ -276,7 +281,7 @@ async def test_pages_cards_and_action_endpoints(
         assert r_500.status_code == 500 and "reload the page" in r_500.json()["message"]
 
         with patch(
-            "blacki.miniapp.routes.get_miniapp_service",
+            "blacki.surfaces.miniapp.routes.get_miniapp_service",
             side_effect=RuntimeError("container unavailable"),
         ):
             for path in ("/miniapp/api/page/today", "/miniapp/api/card/c1"):

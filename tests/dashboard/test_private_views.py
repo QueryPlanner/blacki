@@ -11,7 +11,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.testclient import TestClient
 
-from blacki.dashboard.private_data import (
+from blacki.core.config import ServerEnv
+from blacki.features.wiki.storage import WikiStore
+from blacki.surfaces.dashboard.private_data import (
     _duration_ms,
     _invocation,
     _messages,
@@ -24,9 +26,7 @@ from blacki.dashboard.private_data import (
     _tool_span_index,
     _tools,
 )
-from blacki.dashboard.routes import create_dashboard_router
-from blacki.utils.config import ServerEnv
-from blacki.wiki.storage import WikiStore
+from blacki.surfaces.dashboard.routes import create_dashboard_router
 
 USER = "telegram-chat-12"
 OTHER = "telegram-chat-34"
@@ -36,7 +36,9 @@ PROMPT = "Use the captured instructions.\n" * 300 + "password: example-secret"
 
 @pytest.fixture
 def files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    monkeypatch.setattr("blacki.dashboard.routes.get_log_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        "blacki.surfaces.dashboard.routes.get_log_dir", lambda: tmp_path
+    )
     monkeypatch.setenv("BLACKI_WIKI_ENABLED", "true")
     state = tmp_path / ".adk"
     state.mkdir()

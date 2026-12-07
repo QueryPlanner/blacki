@@ -10,8 +10,8 @@ from google.adk.agents import LlmAgent
 
 from blacki.agent import create_agent
 from blacki.container import close_container, get_container, init_container
-from blacki.declarative_db.plugin import DeclarativeDbPlugin
-from blacki.prompts.instructions import TemporalContextPlugin
+from blacki.features.declarative_db.plugin import DeclarativeDbPlugin
+from blacki.runtime.prompts import TemporalContextPlugin
 
 _container_lock = asyncio.Lock()
 _active_invocations = 0

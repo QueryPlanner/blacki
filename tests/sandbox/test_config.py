@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
-from blacki.sandbox.config import (
+from blacki.features.sandbox.config import (
     SANDBOX_STATE_KEY,
     SandboxConfig,
     load_sandbox_config,

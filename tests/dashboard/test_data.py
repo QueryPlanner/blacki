@@ -13,8 +13,11 @@ from typing import Any, cast
 
 import pytest
 
-from blacki.dashboard import DashboardStore
-from blacki.dashboard.data import (
+from blacki.core.observability.ledger import UsageRecord, write_usage_record
+from blacki.models.costs import observe_openai_usage
+from blacki.runtime.lifecycle import begin_cost_capture
+from blacki.surfaces.dashboard import DashboardStore
+from blacki.surfaces.dashboard.data import (
     _activity_series,
     _attachment_item,
     _attributes,
@@ -53,10 +56,7 @@ from blacki.dashboard.data import (
     _trace_summary,
     _window_bounds,
 )
-from blacki.dashboard.models import clamp_limit, clamp_offset
-from blacki.observability.costs import observe_openai_usage
-from blacki.observability.ledger import UsageRecord, write_usage_record
-from blacki.observability.lifecycle import begin_cost_capture
+from blacki.surfaces.dashboard.models import clamp_limit, clamp_offset
 
 
 def _make_db(path: Path) -> None:
@@ -638,7 +638,8 @@ async def test_logs_traces_windowing_and_limits(
     assert damaged["start_time"] is None and damaged["end_time"] is None
 
     monkeypatch.setattr(
-        "blacki.dashboard.data._window_bounds", lambda _w: ("1h", 90.0, 150.0, [])
+        "blacki.surfaces.dashboard.data._window_bounds",
+        lambda _w: ("1h", 90.0, 150.0, []),
     )
     win_ov = (await store.get_overview("1h"))["stats"]
     assert (
@@ -878,7 +879,7 @@ def test_stats_warnings_timestamp_failures_and_message_edges(
 
     assert _parse_timestamp(BrokenDT(2026, 1, 1)) is None
     assert _normalize_epoch_seconds(cast(Any, object())) is None
-    monkeypatch.setattr("blacki.dashboard.data.datetime", BrokenDT)
+    monkeypatch.setattr("blacki.surfaces.dashboard.data.datetime", BrokenDT)
     assert _parse_timestamp("2026-01-01T00:00:00Z") is None
     assert _iso_timestamp(0) is None
     monkeypatch.undo()
@@ -1017,7 +1018,7 @@ def test_bounded_jsonl_iterator_rotation_and_snapshot_edges(
         )
 
     monkeypatch.setattr(
-        "blacki.dashboard.data.sqlite3.connect",
+        "blacki.surfaces.dashboard.data.sqlite3.connect",
         lambda *_a, **_kw: (_ for _ in ()).throw(sqlite3.OperationalError("hidden")),
     )
     assert _load_snapshot_sync(rows_db, "blacki").warnings
@@ -1042,7 +1043,7 @@ def test_jsonl_scan_handles_truncation_during_read(
         path.write_text("")
         return snap
 
-    monkeypatch.setattr("blacki.dashboard.data.os.fstat", truncate_after_stat)
+    monkeypatch.setattr("blacki.surfaces.dashboard.data.os.fstat", truncate_after_stat)
     scan = _scan_jsonl_sync(path, max_tail_bytes=tail_bytes)
     assert not scan.unavailable and scan.records == ()
     assert scan.truncated is (tail_bytes == 4)

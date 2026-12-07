@@ -17,8 +17,8 @@ from opensandbox.models.execd import (
     RunCommandOpts,
 )
 
-from blacki.tools.agent_browser import agent_browser
-from blacki.tools.registry import ToolConfig, build_tools
+from blacki.features.sandbox.agent_browser import agent_browser
+from blacki.runtime.registry import ToolConfig, build_tools
 
 
 @pytest.mark.parametrize("enabled", [False, True])

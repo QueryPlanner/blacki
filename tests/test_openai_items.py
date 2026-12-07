@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from google.genai import types
 
-from blacki.models.openai_items import (
+from blacki.models.openai.items import (
     METADATA_KEY,
     StoredItem,
     is_commentary,

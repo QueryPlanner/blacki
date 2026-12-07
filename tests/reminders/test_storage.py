@@ -9,7 +9,7 @@ import aiosqlite
 import pytest
 
 from blacki.container import reset_container_for_tests, set_container_from_connection
-from blacki.reminders.storage import (
+from blacki.features.reminders.storage import (
     DUE_REMINDERS_FETCH_LIMIT,
     Reminder,
     SqliteReminderStorage,

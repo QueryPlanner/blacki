@@ -13,17 +13,17 @@ from unittest.mock import MagicMock, patch
 import pytest
 from google.adk.models.llm_response import LlmResponse
 
+from blacki.core.observability.ledger import LEDGER_TABLE, read_usage_ledger
 from blacki.models import catalog
 from blacki.models.catalog import ModelEntry, get_model
-from blacki.observability.costs import (
+from blacki.models.costs import (
     _ACTIVE_CAPTURE,
     _remember_observation,
     _reset_unpriced_model_warnings,
     _set_span_cost_attributes,
     observe_openai_usage,
 )
-from blacki.observability.ledger import LEDGER_TABLE, read_usage_ledger
-from blacki.observability.lifecycle import attach_cost_metadata, begin_cost_capture
+from blacki.runtime.lifecycle import attach_cost_metadata, begin_cost_capture
 
 SPEC_USAGE: dict[str, Any] = {
     "input_tokens": 10_000,
@@ -77,7 +77,7 @@ def _model_entry(**overrides: Any) -> ModelEntry:
 def test_span_cost_attributes_and_observation_preservation() -> None:
     span = MagicMock()
     span.is_recording.return_value = True
-    with patch("blacki.observability.costs.trace.get_current_span", return_value=span):
+    with patch("blacki.models.costs.trace.get_current_span", return_value=span):
         _set_span_cost_attributes(
             {
                 "cost_usd": 0.01,
@@ -126,9 +126,7 @@ async def test_usage_missing_capture_write_errors_and_idempotency(
 
     _begin()
     caplog.set_level("WARNING")
-    with patch(
-        "blacki.observability.costs.write_usage_record", side_effect=OSError("ro")
-    ):
+    with patch("blacki.models.costs.write_usage_record", side_effect=OSError("ro")):
         await observe_openai_usage(
             {"input_tokens": 1, "output_tokens": 1}, "gpt-6.1-terra", ledger_path
         )
@@ -381,7 +379,7 @@ async def test_streaming_multi_invocation_and_span_attributes(tmp_path: Path) ->
     span = MagicMock()
     span.is_recording.return_value = True
     _begin("inv-2")
-    with patch("blacki.observability.costs.trace.get_current_span", return_value=span):
+    with patch("blacki.models.costs.trace.get_current_span", return_value=span):
         await observe_openai_usage(SPEC_USAGE, "gpt-6.1-terra", ledger_path)
     assert {c.args[0]: c.args[1] for c in span.set_attribute.call_args_list} == {
         "gen_ai.usage.cost_estimate": pytest.approx(0.0112),
@@ -395,7 +393,7 @@ async def test_streaming_multi_invocation_and_span_attributes(tmp_path: Path) ->
 
     span.reset_mock()
     _begin("inv-unpriced")
-    with patch("blacki.observability.costs.trace.get_current_span", return_value=span):
+    with patch("blacki.models.costs.trace.get_current_span", return_value=span):
         await observe_openai_usage(
             {"input_tokens": 1}, "gpt-unlisted", tmp_path / "u.db"
         )

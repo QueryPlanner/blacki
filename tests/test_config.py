@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 from pydantic import ValidationError
 
-from blacki.utils.config import ServerEnv, initialize_environment
+from blacki.core.config import ServerEnv, initialize_environment
 
 
 class TestServerEnv:

@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from blacki.reminders.recurrence import (
+from blacki.features.reminders.recurrence import (
     RecurringSchedule,
     get_next_trigger_time,
     validate_cron_expression,
@@ -125,7 +125,9 @@ class TestGetNextTriggerTimeEdgeCases:
         reference_time = datetime(2026, 4, 18, 12, 0, 0, tzinfo=UTC)
         naive_next_time = datetime(2026, 4, 18, 12, 1, 0)
 
-        with patch("blacki.reminders.recurrence.CronTrigger") as mock_cron_trigger_cls:
+        with patch(
+            "blacki.features.reminders.recurrence.CronTrigger"
+        ) as mock_cron_trigger_cls:
             mock_trigger = MagicMock()
             mock_trigger.get_next_fire_time.return_value = naive_next_time
             mock_cron_trigger_cls.from_crontab.return_value = mock_trigger
@@ -144,7 +146,9 @@ class TestGetNextTriggerTimeEdgeCases:
 
         reference_time = datetime(2026, 4, 18, 12, 0, 0, tzinfo=UTC)
 
-        with patch("blacki.reminders.recurrence.CronTrigger") as mock_cron_trigger_cls:
+        with patch(
+            "blacki.features.reminders.recurrence.CronTrigger"
+        ) as mock_cron_trigger_cls:
             mock_trigger = MagicMock()
             mock_trigger.get_next_fire_time.return_value = None
             mock_cron_trigger_cls.from_crontab.return_value = mock_trigger

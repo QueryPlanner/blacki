@@ -6,9 +6,14 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from google.adk.tools import ToolContext
 
-from blacki.miniapp.service import MiniAppService
-from blacki.miniapp.sources import MiniAppUser
-from blacki.tools.miniapp import _send_card_button, _user, miniapp_read, miniapp_write
+from blacki.surfaces.miniapp.service import MiniAppService
+from blacki.surfaces.miniapp.sources import MiniAppUser
+from blacki.surfaces.miniapp.tools import (
+    _send_card_button,
+    _user,
+    miniapp_read,
+    miniapp_write,
+)
 
 
 def _ctx(state: dict[str, Any]) -> ToolContext:
@@ -74,7 +79,7 @@ async def test_send_card_button_and_delivery(wired_service: MiniAppService) -> N
 
     with (
         patch.dict("os.environ", env_ok),
-        patch("blacki.tools.miniapp.TelegramApiClient") as mock_cls,
+        patch("blacki.surfaces.miniapp.tools.TelegramApiClient") as mock_cls,
     ):
         api = AsyncMock()
         mock_cls.return_value.__aenter__.return_value = api

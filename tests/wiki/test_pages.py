@@ -2,7 +2,7 @@
 
 import pytest
 
-from blacki.wiki.pages import (
+from blacki.features.wiki.pages import (
     PAGE_CHAR_LIMIT,
     SEARCH_LINE_LIMIT,
     EditError,

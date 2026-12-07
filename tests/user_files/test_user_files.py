@@ -14,15 +14,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import aiosqlite
 import pytest
 
-from blacki.tools.user_files import (
-    create_user_file_tools,
-    delete_user_file,
-    list_user_files,
-    restore_user_file,
+from blacki.features.user_files.config import (
+    SENDER_STATE_KEY,
+    R2FileConfig,
+    load_r2_file_config,
 )
-from blacki.user_files.config import SENDER_STATE_KEY, R2FileConfig, load_r2_file_config
-from blacki.user_files.plugin import UserFilesPromptPlugin
-from blacki.user_files.service import (
+from blacki.features.user_files.plugin import UserFilesPromptPlugin
+from blacki.features.user_files.service import (
     R2ObjectStore,
     StoredUserFile,
     UserFileService,
@@ -30,7 +28,13 @@ from blacki.user_files.service import (
     reset_user_file_service,
     sanitize_display_name,
 )
-from blacki.user_files.storage import SqliteUserFileStorage, UserFileRecord
+from blacki.features.user_files.storage import SqliteUserFileStorage, UserFileRecord
+from blacki.features.user_files.tools import (
+    create_user_file_tools,
+    delete_user_file,
+    list_user_files,
+    restore_user_file,
+)
 
 
 class FakeObjectStore:
@@ -431,8 +435,13 @@ async def test_tools_enforce_sender_and_materialize_verified_bytes() -> None:
         return_value={"sandbox": sandbox, "error": None}
     )
     with (
-        patch("blacki.tools.user_files.get_user_file_service", return_value=service),
-        patch("blacki.tools.user_files.get_sandbox_manager", return_value=manager),
+        patch(
+            "blacki.features.user_files.tools.get_user_file_service",
+            return_value=service,
+        ),
+        patch(
+            "blacki.features.user_files.tools.get_sandbox_manager", return_value=manager
+        ),
     ):
         listed = await list_user_files("report", 10, context)
         restored = await restore_user_file("opaque", context)
@@ -447,14 +456,21 @@ async def test_tools_enforce_sender_and_materialize_verified_bytes() -> None:
         await list_user_files("", 10, context)
     context.state = {SENDER_STATE_KEY: "sender"}
     service.restore.side_effect = FileNotFoundError("missing")
-    with patch("blacki.tools.user_files.get_user_file_service", return_value=service):
+    with patch(
+        "blacki.features.user_files.tools.get_user_file_service", return_value=service
+    ):
         missing = await restore_user_file("missing", context)
     assert missing["status"] == "not_found"
     service.restore.side_effect = None
     manager.get_or_create_sandbox.return_value = {"sandbox": None, "error": "down"}
     with (
-        patch("blacki.tools.user_files.get_user_file_service", return_value=service),
-        patch("blacki.tools.user_files.get_sandbox_manager", return_value=manager),
+        patch(
+            "blacki.features.user_files.tools.get_user_file_service",
+            return_value=service,
+        ),
+        patch(
+            "blacki.features.user_files.tools.get_sandbox_manager", return_value=manager
+        ),
         pytest.raises(RuntimeError, match="down"),
     ):
         await restore_user_file("opaque", context)
@@ -480,7 +496,9 @@ async def test_prompt_plugin_bounds_and_escapes_untrusted_metadata(
         session=SimpleNamespace(state={SENDER_STATE_KEY: "sender"})
     )
     monkeypatch.setenv("R2_FILES_ENABLED", "true")
-    with patch("blacki.user_files.plugin.get_user_file_service", return_value=service):
+    with patch(
+        "blacki.features.user_files.plugin.get_user_file_service", return_value=service
+    ):
         await UserFilesPromptPlugin().before_model_callback(
             callback_context=cast(Any, context), llm_request=request
         )
@@ -507,14 +525,16 @@ async def test_prompt_plugin_bounds_and_escapes_untrusted_metadata(
             llm_request=request,
         )
     with patch(
-        "blacki.user_files.plugin.get_user_file_service",
+        "blacki.features.user_files.plugin.get_user_file_service",
         side_effect=RuntimeError("catalog unavailable"),
     ):
         await plugin.before_model_callback(
             callback_context=cast(Any, context), llm_request=request
         )
     service.list_files.return_value = []
-    with patch("blacki.user_files.plugin.get_user_file_service", return_value=service):
+    with patch(
+        "blacki.features.user_files.plugin.get_user_file_service", return_value=service
+    ):
         await plugin.before_model_callback(
             callback_context=cast(Any, context), llm_request=request
         )
@@ -526,9 +546,16 @@ def test_lazy_service_uses_application_container(config: R2FileConfig) -> None:
     container = MagicMock(user_file_storage=storage)
     reset_user_file_service()
     with (
-        patch("blacki.user_files.service.load_r2_file_config", return_value=config),
-        patch("blacki.user_files.service.get_container", return_value=container),
-        patch("blacki.user_files.service.R2ObjectStore", return_value=MagicMock()),
+        patch(
+            "blacki.features.user_files.service.load_r2_file_config",
+            return_value=config,
+        ),
+        patch(
+            "blacki.features.user_files.service.get_container", return_value=container
+        ),
+        patch(
+            "blacki.features.user_files.service.R2ObjectStore", return_value=MagicMock()
+        ),
     ):
         first = get_user_file_service()
         second = get_user_file_service()

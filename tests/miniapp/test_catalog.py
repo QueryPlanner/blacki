@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from blacki.miniapp.catalog import (
+from blacki.surfaces.miniapp.catalog import (
     ACTIONS,
     AGENT_HOME_PAGE,
     BUILTIN_PAGES,

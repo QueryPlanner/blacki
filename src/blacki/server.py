@@ -18,19 +18,21 @@ from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
 from google.adk.cli.fast_api import get_fast_api_app
 
-from .browser_takeover.routes import create_browser_takeover_router
-from .config.paths import agent_root
 from .container import AppContainer, close_container, init_container
-from .dashboard.routes import create_dashboard_router
-from .observability.setup import (
+from .core import validation
+from .core.config import ServerEnv, initialize_environment
+from .core.exceptions import ConfigurationError
+from .core.observability.setup import (
     TelemetryProviders,
     configure_otel_resource,
     setup_logging,
     setup_tracing,
     shutdown_tracing,
 )
+from .core.paths import agent_root
+from .features.browser_takeover.routes import create_browser_takeover_router
 from .runtime.adk import create_adk_runtime
-from .utils import ConfigurationError, ServerEnv, initialize_environment, validation
+from .surfaces.dashboard.routes import create_dashboard_router
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +46,7 @@ setup_logging(log_level=env.log_level)
 _tracer_provider: TelemetryProviders | None = setup_tracing()
 
 if TYPE_CHECKING:
-    from .telegram.bot import TelegramBot
+    from .surfaces.telegram.bot import TelegramBot
 
 _telegram_bot: "TelegramBot | None" = None
 _container: AppContainer | None = None
@@ -73,7 +75,7 @@ def _schedule_google_health_backfill(telegram_user_id: str | None = None) -> Non
     if _google_health_export_worker is None:
         return
 
-    from .health.nutrition_backfill import NutritionBackfillCoordinator
+    from .features.health.nutrition_backfill import NutritionBackfillCoordinator
 
     coordinator = NutritionBackfillCoordinator(
         _container.google_health_storage,
@@ -115,10 +117,13 @@ async def _start_google_health() -> None:
         logger.info("Google Health connector not started (no container)")
         return
 
-    from .health.config import GoogleHealthConfig, GoogleHealthConfigurationError
-    from .health.nutrition_worker import NutritionExportWorker
-    from .health.scheduler import GoogleHealthScheduler
-    from .health.service import GoogleHealthService
+    from .features.health.config import (
+        GoogleHealthConfig,
+        GoogleHealthConfigurationError,
+    )
+    from .features.health.nutrition_worker import NutritionExportWorker
+    from .features.health.scheduler import GoogleHealthScheduler
+    from .features.health.service import GoogleHealthService
 
     try:
         config = GoogleHealthConfig.from_environment()
@@ -169,10 +174,10 @@ async def _start_telegram_bot() -> None:
 
     try:
         from .agent import create_agent, create_app
-        from .telegram import TelegramConfig
-        from .telegram.bot import TelegramBot
-        from .wiki import wiki_configured
-        from .wiki.storage import WikiStore
+        from .features.wiki import wiki_configured
+        from .features.wiki.storage import WikiStore
+        from .surfaces.telegram import TelegramConfig
+        from .surfaces.telegram.bot import TelegramBot
 
         logger.info("Telegram configuration detected, initializing bot...")
         telegram_config = TelegramConfig.model_validate(
@@ -220,7 +225,11 @@ async def _start_gmail() -> None:
         logger.info("Gmail connector not started (no container)")
         return
 
-    from .gmail import GmailConfig, GmailConfigurationError, GmailOAuthService
+    from .features.gmail import (
+        GmailConfig,
+        GmailConfigurationError,
+        GmailOAuthService,
+    )
 
     try:
         config = GmailConfig.from_environment()
@@ -259,7 +268,7 @@ async def _start_reminder_scheduler() -> None:
         logger.info("Reminder scheduler not started (no container)")
         return
 
-    from .reminders import get_scheduler
+    from .features.reminders import get_scheduler
 
     scheduler = get_scheduler()
     if _telegram_bot is not None:
@@ -306,8 +315,8 @@ async def _start_miniapp() -> None:
 
     from contextlib import nullcontext
 
-    from .miniapp.config import MiniAppConfig, MiniAppConfigurationError
-    from .miniapp.routes import create_miniapp_app
+    from .surfaces.miniapp.config import MiniAppConfig, MiniAppConfigurationError
+    from .surfaces.miniapp.routes import create_miniapp_app
 
     try:
         config = MiniAppConfig.from_environment()
@@ -360,7 +369,7 @@ async def _stop_miniapp() -> None:
             _miniapp_task.cancel()
         except Exception:
             logger.exception("Mini App server stopped with an error")
-    from .miniapp.service import reset_miniapp_service
+    from .surfaces.miniapp.service import reset_miniapp_service
 
     reset_miniapp_service()
     _miniapp_server = None
@@ -384,7 +393,7 @@ async def _stop_telegram_bot() -> None:
 async def _stop_reminder_scheduler() -> None:
     """Stop the reminder scheduler if running."""
     try:
-        from .reminders import get_scheduler
+        from .features.reminders import get_scheduler
 
         scheduler = get_scheduler()
         if scheduler._running:
@@ -476,16 +485,16 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await _stop_telegram_bot()
 
         if _container is not None:
-            from .user_files import reset_user_file_service
+            from .features.user_files import reset_user_file_service
 
             reset_user_file_service()
             await close_container()
             _container = None
 
-        from .browser_takeover import reset_browser_takeover_service
-        from .telegram.progress_callbacks import close_shared_notify_client
-        from .tools.brave_search import close_shared_brave_search_client
-        from .tools.search import close_shared_exa_search_client
+        from .features.browser_takeover import reset_browser_takeover_service
+        from .features.search.brave import close_shared_brave_search_client
+        from .features.search.tools import close_shared_exa_search_client
+        from .surfaces.telegram.progress_callbacks import close_shared_notify_client
 
         await close_shared_brave_search_client()
         await close_shared_exa_search_client()
@@ -522,8 +531,8 @@ async def google_health_callback(
     if _google_health_service is None:
         return _oauth_html("Google Health is not configured", status_code=503)
 
-    from .health.client import GoogleHealthApiError
-    from .health.service import GoogleHealthOAuthError
+    from .features.health.client import GoogleHealthApiError
+    from .features.health.service import GoogleHealthOAuthError
 
     fail = "Google Health authorization could not be completed"
     try:
@@ -579,7 +588,7 @@ async def gmail_callback(
             body="<p>Missing OAuth state.</p>",
         )
 
-    from .gmail import GmailApiError, GmailCredentialError, GmailOAuthError
+    from .features.gmail import GmailApiError, GmailCredentialError, GmailOAuthError
 
     try:
         completion = await _gmail_oauth_service.complete_authorization(

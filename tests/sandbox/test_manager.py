@@ -5,8 +5,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from blacki.sandbox.config import SandboxConfig
-from blacki.sandbox.manager import (
+from blacki.features.sandbox.config import SandboxConfig
+from blacki.features.sandbox.manager import (
     SandboxManager,
     get_sandbox_manager,
     reset_sandbox_manager,
@@ -46,7 +46,7 @@ class TestSandboxManager:
         mock_sandbox.id = "test-sandbox-id"
 
         with patch(
-            "blacki.sandbox.manager.Sandbox.create",
+            "blacki.features.sandbox.manager.Sandbox.create",
             new_callable=AsyncMock,
             return_value=mock_sandbox,
         ):
@@ -67,7 +67,7 @@ class TestSandboxManager:
         mock_sandbox.id = "existing-sandbox-id"
 
         with patch(
-            "blacki.sandbox.manager.Sandbox.connect",
+            "blacki.features.sandbox.manager.Sandbox.connect",
             new_callable=AsyncMock,
             return_value=mock_sandbox,
         ):
@@ -92,12 +92,12 @@ class TestSandboxManager:
 
         with (
             patch(
-                "blacki.sandbox.manager.Sandbox.connect",
+                "blacki.features.sandbox.manager.Sandbox.connect",
                 new_callable=AsyncMock,
                 side_effect=SandboxException("reconnect-credential-canary"),
             ),
             patch(
-                "blacki.sandbox.manager.Sandbox.create",
+                "blacki.features.sandbox.manager.Sandbox.create",
                 new_callable=AsyncMock,
                 return_value=mock_sandbox,
             ),
@@ -120,7 +120,7 @@ class TestSandboxManager:
         from opensandbox.exceptions import SandboxReadyTimeoutException
 
         with patch(
-            "blacki.sandbox.manager.Sandbox.create",
+            "blacki.features.sandbox.manager.Sandbox.create",
             new_callable=AsyncMock,
             side_effect=SandboxReadyTimeoutException("timeout-credential-canary"),
         ):
@@ -143,7 +143,7 @@ class TestSandboxManager:
         from opensandbox.exceptions import SandboxException
 
         with patch(
-            "blacki.sandbox.manager.Sandbox.create",
+            "blacki.features.sandbox.manager.Sandbox.create",
             new_callable=AsyncMock,
             side_effect=SandboxException("sdk-credential-canary"),
         ):
@@ -168,7 +168,7 @@ class TestSandboxManager:
         mock_sandbox.id = "test-sandbox-id"
 
         with patch(
-            "blacki.sandbox.manager.Sandbox.create",
+            "blacki.features.sandbox.manager.Sandbox.create",
             new_callable=AsyncMock,
             return_value=mock_sandbox,
         ) as mock_create:
@@ -197,7 +197,7 @@ class TestSandboxManager:
         canary = "credential-canary-value"
 
         with patch(
-            "blacki.sandbox.manager.Sandbox.create",
+            "blacki.features.sandbox.manager.Sandbox.create",
             new_callable=AsyncMock,
             side_effect=RuntimeError(canary),
         ):
@@ -242,7 +242,7 @@ class TestSandboxManager:
         tool_context.state = {}
 
         with patch(
-            "blacki.sandbox.manager.Sandbox.create",
+            "blacki.features.sandbox.manager.Sandbox.create",
             new_callable=AsyncMock,
             side_effect=RuntimeError("Unexpected error"),
         ):
@@ -302,7 +302,7 @@ class TestSandboxManager:
                 new_callable=AsyncMock,
                 return_value={"sandbox": sandbox, "error": None},
             ),
-            caplog.at_level("WARNING", logger="blacki.sandbox.manager"),
+            caplog.at_level("WARNING", logger="blacki.features.sandbox.manager"),
         ):
             await manager.clear_gmail_artifacts({"__sandbox_id__": "sandbox-1"})
         assert "file secret" not in caplog.text
