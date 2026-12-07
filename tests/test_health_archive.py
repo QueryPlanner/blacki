@@ -15,13 +15,13 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet
 
-from blacki.health import archive_worker
-from blacki.health.archive_worker import HealthArchiveWorker
-from blacki.health.catalog import SCOPE_PREFIX
-from blacki.health.client import GoogleHealthClient
-from blacki.health.config import GOOGLE_HEALTH_SCOPES, GoogleHealthConfig
-from blacki.health.service import GoogleHealthService
-from blacki.health.storage import SqliteGoogleHealthStorage
+from blacki.features.health import archive_worker
+from blacki.features.health.archive_worker import HealthArchiveWorker
+from blacki.features.health.catalog import SCOPE_PREFIX
+from blacki.features.health.client import GoogleHealthClient
+from blacki.features.health.config import GOOGLE_HEALTH_SCOPES, GoogleHealthConfig
+from blacki.features.health.service import GoogleHealthService
+from blacki.features.health.storage import SqliteGoogleHealthStorage
 
 
 @dataclass
@@ -474,7 +474,7 @@ async def test_checkpoint_cas_and_transaction_rollback(archive: ArchiveHarness) 
 async def test_summary_exposes_only_coverage_and_reports_import_progress(
     archive: ArchiveHarness,
 ) -> None:
-    from blacki.health.service import format_health_summary
+    from blacki.features.health.service import format_health_summary
 
     await archive.run(12)
     summary = await archive.worker.service.summary("telegram-chat-42")
@@ -595,7 +595,7 @@ async def test_transport_failure_is_bounded_and_visible(
 
 @pytest.mark.parametrize("value,valid", [("2000-01-01", True), ("invalid", False)])
 def test_configured_archive_boundary_is_validated(value: str, valid: bool) -> None:
-    from blacki.health.config import GoogleHealthConfigurationError
+    from blacki.features.health.config import GoogleHealthConfigurationError
 
     values = {
         "GOOGLE_HEALTH_CLIENT_ID": "client",
@@ -841,7 +841,7 @@ async def test_legacy_connection_never_imports_without_archival_consent(
     assert all(
         state["status"] == "archive_consent_required" for state in progress.values()
     )
-    from blacki.health.service import format_health_summary
+    from blacki.features.health.service import format_health_summary
 
     text = format_health_summary(
         await archive.worker.service.summary("telegram-chat-42")

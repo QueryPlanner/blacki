@@ -11,7 +11,7 @@ from google.adk.models.llm_request import LlmRequest
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
 
-from blacki.prompts.instructions import (
+from blacki.runtime.prompts import (
     TemporalContextPlugin,
     return_description_root,
     return_instruction_root,
@@ -79,7 +79,7 @@ class TestStablePromptLayers:
         instant = datetime(2025, 1, 15, 2, 0, tzinfo=UTC)
         with (
             patch.dict("os.environ", {"AGENT_TIMEZONE": "America/New_York"}),
-            patch("blacki.prompts.instructions.now_utc", return_value=instant),
+            patch("blacki.runtime.prompts.now_utc", return_value=instant),
         ):
             await TemporalContextPlugin().before_model_callback(
                 callback_context=context, llm_request=request

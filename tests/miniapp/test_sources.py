@@ -8,11 +8,12 @@ from unittest.mock import create_autospec, patch
 
 import pytest
 
-import blacki.miniapp.sources as src_module
+import blacki.surfaces.miniapp.sources as src_module
 from blacki.container import AppContainer
-from blacki.declarative_db.storage import SqliteDeclarativeDbStorage
-from blacki.health.config import GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION
-from blacki.miniapp.sources import (
+from blacki.features.declarative_db.storage import SqliteDeclarativeDbStorage
+from blacki.features.health.config import GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION
+from blacki.features.user_files.service import StoredUserFile, UserFileService
+from blacki.surfaces.miniapp.sources import (
     RESOLVERS,
     SOURCES,
     MiniAppUser,
@@ -30,8 +31,7 @@ from blacki.miniapp.sources import (
     resolve,
     validate_params,
 )
-from blacki.miniapp.store import MiniAppStore
-from blacki.user_files.service import StoredUserFile, UserFileService
+from blacki.surfaces.miniapp.store import MiniAppStore
 
 from .conftest import (
     archive_row,
@@ -397,7 +397,7 @@ async def test_files_targets_tracker_cards_and_exception(
     )
     svc_mock.list_files.return_value = [file_item]
     monkeypatch.setattr(
-        "blacki.user_files.service.get_user_file_service", lambda: svc_mock
+        "blacki.features.user_files.service.get_user_file_service", lambda: svc_mock
     )  # noqa: E501
     assert (await resolve(source_ctx, "files.list", {}))["rows"][0]["id"] == "f123"
     svc_mock.list_files.side_effect = RuntimeError("down")

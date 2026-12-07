@@ -16,13 +16,13 @@ from unittest.mock import create_autospec
 import aiosqlite
 import pytest
 
-import blacki.miniapp.service as svc_module
+import blacki.surfaces.miniapp.service as svc_module
 from blacki.container import AppContainer
-from blacki.health.config import GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION
-from blacki.health.storage import HealthConnection, SqliteGoogleHealthStorage
-from blacki.miniapp.service import MiniAppService
-from blacki.miniapp.sources import MiniAppUser, SourceContext
-from blacki.miniapp.store import MiniAppStore
+from blacki.features.health.config import GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION
+from blacki.features.health.storage import HealthConnection, SqliteGoogleHealthStorage
+from blacki.surfaces.miniapp.service import MiniAppService
+from blacki.surfaces.miniapp.sources import MiniAppUser, SourceContext
+from blacki.surfaces.miniapp.store import MiniAppStore
 
 
 @pytest.fixture

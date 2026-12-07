@@ -12,8 +12,8 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 from websockets.exceptions import ConnectionClosed
 
-from blacki.browser_takeover.config import BrowserTakeoverConfig
-from blacki.browser_takeover.routes import (
+from blacki.features.browser_takeover.config import BrowserTakeoverConfig
+from blacki.features.browser_takeover.routes import (
     COOKIE_NAME,
     _safe_server_message,
     _valid_client_message,
@@ -84,11 +84,14 @@ class _FakeUpstream:
 
 def test_page_is_hidden_when_disabled_and_serves_controls_when_enabled() -> None:
     with patch(
-        "blacki.browser_takeover.routes.get_browser_takeover_service", return_value=None
+        "blacki.features.browser_takeover.routes.get_browser_takeover_service",
+        return_value=None,
     ):
         assert _client().get("/browser-takeover").status_code == 404
 
-    with patch("blacki.browser_takeover.routes._service", return_value=_service()):
+    with patch(
+        "blacki.features.browser_takeover.routes._service", return_value=_service()
+    ):
         response = _client().get("/browser-takeover")
     assert response.status_code == 200
     for snippet in (
@@ -107,7 +110,9 @@ def test_page_is_hidden_when_disabled_and_serves_controls_when_enabled() -> None
 def test_redeem_and_complete_enforce_origin_and_cookies() -> None:
     service = _service()
     client = _client(cookie="browser-cookie")
-    with patch("blacki.browser_takeover.routes._service", return_value=service):
+    with patch(
+        "blacki.features.browser_takeover.routes._service", return_value=service
+    ):
         assert (
             client.post(
                 "/browser-takeover/redeem",
@@ -158,7 +163,9 @@ def test_redeem_rejects_invalid_payloads(
 ) -> None:
     service = _service()
     service.redeem.return_value = None
-    with patch("blacki.browser_takeover.routes._service", return_value=service):
+    with patch(
+        "blacki.features.browser_takeover.routes._service", return_value=service
+    ):
         response = _client().post("/browser-takeover/redeem", **kwargs)  # type: ignore[arg-type]
     assert response.status_code == 404
     if expect_redeem_called:
@@ -333,7 +340,7 @@ def test_websocket_rejects_unauthorized_requests(
 ) -> None:
     service = _service() if enabled else None
     with (
-        patch("blacki.browser_takeover.routes._service", return_value=service),
+        patch("blacki.features.browser_takeover.routes._service", return_value=service),
         pytest.raises(WebSocketDisconnect) as caught,
         _client().websocket_connect("/browser-takeover/ws", headers=headers),
     ):
@@ -349,8 +356,10 @@ def test_websocket_proxies_sanitized_stream_and_valid_input() -> None:
         ['{"type":"console","text":"secret"}', '{"type":"status","connected":true}']
     )
     with (
-        patch("blacki.browser_takeover.routes._service", return_value=service),
-        patch("blacki.browser_takeover.routes.connect", return_value=upstream) as dial,
+        patch("blacki.features.browser_takeover.routes._service", return_value=service),
+        patch(
+            "blacki.features.browser_takeover.routes.connect", return_value=upstream
+        ) as dial,
         _client(cookie="browser-cookie").websocket_connect(
             "/browser-takeover/ws", headers=_ORIGIN
         ) as ws,
@@ -373,8 +382,10 @@ def test_websocket_proxies_sanitized_stream_and_valid_input() -> None:
         '{"type":"input_keyboard","eventType":"keyDown","key":"x","code":"KeyX"}'
     )
     with (
-        patch("blacki.browser_takeover.routes._service", return_value=service),
-        patch("blacki.browser_takeover.routes.connect", return_value=interactive),
+        patch("blacki.features.browser_takeover.routes._service", return_value=service),
+        patch(
+            "blacki.features.browser_takeover.routes.connect", return_value=interactive
+        ),
         _client(cookie="browser-cookie").websocket_connect(
             "/browser-takeover/ws", headers=_ORIGIN
         ) as ws,
@@ -399,8 +410,8 @@ def test_websocket_handles_upstream_errors(
 ) -> None:
     service = _service(authorized=True)
     with (
-        patch("blacki.browser_takeover.routes._service", return_value=service),
-        patch("blacki.browser_takeover.routes.connect", side_effect=error),
+        patch("blacki.features.browser_takeover.routes._service", return_value=service),
+        patch("blacki.features.browser_takeover.routes.connect", side_effect=error),
         _client(cookie="browser-cookie").websocket_connect(
             "/browser-takeover/ws", headers=_ORIGIN
         ) as ws,

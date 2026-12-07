@@ -1,0 +1,1 @@
+"""Vertical assistant capabilities."""

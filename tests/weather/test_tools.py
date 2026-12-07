@@ -6,8 +6,8 @@ from unittest.mock import MagicMock, create_autospec, patch
 import httpx
 import pytest
 
-import blacki.tools.weather as wt
-from blacki.tools.weather import (
+import blacki.features.weather.tools as wt
+from blacki.features.weather.tools import (
     GEOCODING_API_URL,
     WEATHER_API_URL,
     _geocode_location,
@@ -125,7 +125,7 @@ async def test_geocode_location_errors(mock_client: Any) -> None:
     assert await _geocode_location("London", mock_client) is None
 
 
-@patch("blacki.tools.weather._get_shared_client")
+@patch("blacki.features.weather.tools._get_shared_client")
 async def test_get_current_weather_success(
     mock_get_shared: Any, mock_client: Any, tool_context: Any
 ) -> None:
@@ -155,7 +155,7 @@ async def test_get_current_weather_success(
     assert res["current_weather"]["condition"] == "Overcast"
 
 
-@patch("blacki.tools.weather._get_shared_client")
+@patch("blacki.features.weather.tools._get_shared_client")
 async def test_get_weather_forecast_success(
     mock_get_shared: Any, mock_client: Any, tool_context: Any
 ) -> None:
@@ -192,7 +192,7 @@ async def test_get_weather_forecast_success(
         (get_weather_forecast, "Failed to fetch weather forecast"),
     ],
 )
-@patch("blacki.tools.weather._get_shared_client")
+@patch("blacki.features.weather.tools._get_shared_client")
 async def test_weather_error_paths(
     mock_get_shared: Any,
     mock_client: Any,

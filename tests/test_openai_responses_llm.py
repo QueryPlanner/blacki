@@ -19,15 +19,7 @@ from google.adk.models.llm_response import LlmResponse
 from google.genai import types
 from openai import AsyncOpenAI
 
-from blacki.models.openai_items import StoredItem, item_metadata, stored_item
-from blacki.models.openai_request import OpenAIRequestError
-from blacki.models.openai_responses import (
-    DEFAULT_BASE_URL,
-    SESSION_LABEL_KEY,
-    OpenAIResponsesLlm,
-)
-from blacki.observability.lifecycle import attach_cost_metadata, begin_cost_capture
-from blacki.utils.exceptions import (
+from blacki.core.exceptions import (
     ProviderAuthenticationError,
     ProviderError,
     ProviderPermissionError,
@@ -35,6 +27,14 @@ from blacki.utils.exceptions import (
     ProviderRequestError,
     ProviderServerError,
 )
+from blacki.models.openai.items import StoredItem, item_metadata, stored_item
+from blacki.models.openai.request import OpenAIRequestError
+from blacki.models.openai.responses import (
+    DEFAULT_BASE_URL,
+    SESSION_LABEL_KEY,
+    OpenAIResponsesLlm,
+)
+from blacki.runtime.lifecycle import attach_cost_metadata, begin_cost_capture
 
 MODEL = "gpt-6.1-terra"
 DATED_MODEL = "gpt-6.1-terra-2026-06-01"
@@ -47,7 +47,7 @@ REASONING_SUMMARY = "Checking the meal log first."
 MESSAGE_TEXT = "You logged two meals."
 TOOL_OUTPUT = '{"meals": []}'
 ADAPTER_PROMPT = "Handle the requests as specified in the System Instruction."
-LOGGER_NAME = "blacki.models.openai_responses"
+LOGGER_NAME = "blacki.models.openai.responses"
 
 REASONING_ITEM: dict[str, Any] = {
     "id": "rs_0a1b2c3d",

@@ -17,13 +17,13 @@ from google.adk.sessions.base_session_service import BaseSessionService
 from google.adk.sessions.database_session_service import DatabaseSessionService
 from google.genai import types
 
-from ..models.catalog import get_model
-from ..models.inference import InferenceProfile, inference_profile_context
-from ..models.openai_items import is_commentary
-from ..models.openai_responses import OpenAIResponsesLlm
-from ..utils.config import ServerEnv
-from ..wiki import wiki_configured
-from ..wiki.tools import wiki_origin
+from blacki.core.config import ServerEnv
+from blacki.features.wiki import wiki_configured
+from blacki.features.wiki.tools import wiki_origin
+from blacki.models.catalog import get_model
+from blacki.models.inference import InferenceProfile, inference_profile_context
+from blacki.models.openai.items import is_commentary
+from blacki.models.openai.responses import OpenAIResponsesLlm
 
 logger = logging.getLogger(__name__)
 

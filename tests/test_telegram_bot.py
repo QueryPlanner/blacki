@@ -15,35 +15,41 @@ import httpx
 import pytest
 from google.genai import types
 
+from blacki.features.reminders.storage import Reminder
+from blacki.features.user_files.service import IngestResult, StoredUserFile
 from blacki.models.catalog import supported_model_ids
 from blacki.models.inference import InferenceProfile
-from blacki.reminders.storage import Reminder
 from blacki.runtime.adk import (
     AdkRuntime,
     EmptyModelResponseError,
     SessionLocator,
 )
-from blacki.telegram import TelegramConfig
-from blacki.telegram.album_buffer import _BufferedAlbum
-from blacki.telegram.api import TelegramApiClient, TelegramApiError
-from blacki.telegram.bot import TelegramBot, TelegramSessionIdentity
-from blacki.telegram.formatting import (
+from blacki.surfaces.telegram import TelegramConfig
+from blacki.surfaces.telegram.album_buffer import _BufferedAlbum
+from blacki.surfaces.telegram.api import TelegramApiClient, TelegramApiError
+from blacki.surfaces.telegram.bot import TelegramBot, TelegramSessionIdentity
+from blacki.surfaces.telegram.formatting import (
     escape_markdown_plain,
     format_for_telegram,
     get_open_markdown_entities,
 )
-from blacki.telegram.streaming import (
+from blacki.surfaces.telegram.streaming import (
     TELEGRAM_MESSAGE_LIMIT,
     _find_chunk_boundary,
     split_long_message,
 )
-from blacki.telegram.transcription import (
+from blacki.surfaces.telegram.transcription import (
     MAX_CLOUDFLARE_WHISPER_AUDIO_BYTES,
     CloudflareWhisperError,
     CloudflareWhisperTranscriber,
 )
-from blacki.telegram.types import BotCommand, ChatType, Message, ParseMode, Update
-from blacki.user_files.service import IngestResult, StoredUserFile
+from blacki.surfaces.telegram.types import (
+    BotCommand,
+    ChatType,
+    Message,
+    ParseMode,
+    Update,
+)
 
 _DEFAULT_DATE = "2024-01-01T00:00:00Z"
 
@@ -1095,7 +1101,8 @@ class TestTelegramBotEdgeCases:
         bot._handle_update = slow_handle  # type: ignore[method-assign]
         cleanup = AsyncMock()
         with patch(
-            "blacki.telegram.bot.clear_telegram_progress_for_conversation", new=cleanup
+            "blacki.surfaces.telegram.bot.clear_telegram_progress_for_conversation",
+            new=cleanup,
         ):
             t1 = asyncio.create_task(bot._safe_handle_update(upd))
             await asyncio.sleep(0.01)
@@ -1345,7 +1352,7 @@ class TestHandleVoiceUpload:
         transcribe_err: Exception | None,
         expected: str,
     ) -> None:
-        import blacki.telegram.bot as bot_module
+        import blacki.surfaces.telegram.bot as bot_module
 
         monkeypatch.setattr(bot_module, "MAX_CLOUDFLARE_WHISPER_AUDIO_BYTES", 4)
         bot, transcriber, api = self._bot_with_transcriber()
@@ -1382,7 +1389,9 @@ class TestHandlePhotoUpload:
     ) -> None:
         image_bytes = _jpeg_bytes(b"telegram-jpeg")
         bot, rt, api = _make_bot(downloaded=image_bytes)
-        with patch("blacki.sandbox.manager.get_sandbox_manager") as get_manager:
+        with patch(
+            "blacki.features.sandbox.manager.get_sandbox_manager"
+        ) as get_manager:
             get_manager.return_value.config.enabled = False
             await bot._handle_photo_upload(
                 chat_id=123,
@@ -1416,11 +1425,13 @@ class TestHandlePhotoUpload:
         )
         with (
             patch(
-                "blacki.user_files.user_files_enabled",
+                "blacki.features.user_files.user_files_enabled",
                 return_value=r2_mode != "disabled",
             ),
-            patch("blacki.user_files.get_user_file_service", return_value=service),
-            patch("blacki.sandbox.manager.get_sandbox_manager") as get_manager,
+            patch(
+                "blacki.features.user_files.get_user_file_service", return_value=service
+            ),
+            patch("blacki.features.sandbox.manager.get_sandbox_manager") as get_manager,
         ):
             await bot._handle_photo_upload(
                 chat_id=123,
@@ -1510,13 +1521,16 @@ class TestHandleFileUpload:
         )
         disabled_mgr, _ = _sandbox_manager(enabled=False)
         with patch(
-            "blacki.sandbox.manager.get_sandbox_manager", return_value=disabled_mgr
+            "blacki.features.sandbox.manager.get_sandbox_manager",
+            return_value=disabled_mgr,
         ):
             await bot._handle_file_upload(123, None, "doc123", "test.txt", None)
         assert "Sandbox is not enabled" in api.send_message.call_args.kwargs["text"]
 
         mgr, sandbox = _sandbox_manager()
-        with patch("blacki.sandbox.manager.get_sandbox_manager", return_value=mgr):
+        with patch(
+            "blacki.features.sandbox.manager.get_sandbox_manager", return_value=mgr
+        ):
             await bot._handle_file_upload(
                 123, None, "doc123", "../../etc/passwd", "Check"
             )
@@ -1541,13 +1555,17 @@ class TestHandleFileUpload:
     async def test_file_upload_error_paths(self) -> None:
         bot, _, api = _make_bot(file_path=None)
         mgr, _ = _sandbox_manager()
-        with patch("blacki.sandbox.manager.get_sandbox_manager", return_value=mgr):
+        with patch(
+            "blacki.features.sandbox.manager.get_sandbox_manager", return_value=mgr
+        ):
             await bot._handle_file_upload(123, None, "doc123", "test.txt", None)
         assert "failed to process" in api.send_message.call_args.kwargs["text"]
 
         bot2, _, api2 = _make_bot(file_path="documents/test.txt", downloaded=b"data")
         err_mgr, _ = _sandbox_manager(sandbox_error="creation error")
-        with patch("blacki.sandbox.manager.get_sandbox_manager", return_value=err_mgr):
+        with patch(
+            "blacki.features.sandbox.manager.get_sandbox_manager", return_value=err_mgr
+        ):
             await bot2._handle_file_upload(123, None, "doc123", "test.txt", None)
         assert "failed to process" in api2.send_message.call_args.kwargs["text"]
 
@@ -1555,7 +1573,9 @@ class TestHandleFileUpload:
         image_bytes = _jpeg_bytes()
         bot, rt, api = _make_bot(file_path="documents/photo", downloaded=image_bytes)
         mgr, sandbox = _sandbox_manager()
-        with patch("blacki.sandbox.manager.get_sandbox_manager", return_value=mgr):
+        with patch(
+            "blacki.features.sandbox.manager.get_sandbox_manager", return_value=mgr
+        ):
             await bot._handle_update(
                 _update(
                     _msg(
@@ -1744,9 +1764,9 @@ async def test_attachment_ingest_and_materialization_paths() -> None:
     service.ingest = AsyncMock(return_value=IngestResult(stored, "stored"))
     mgr, sandbox = _sandbox_manager()
     with (
-        patch("blacki.user_files.user_files_enabled", return_value=True),
-        patch("blacki.user_files.get_user_file_service", return_value=service),
-        patch("blacki.sandbox.manager.get_sandbox_manager", return_value=mgr),
+        patch("blacki.features.user_files.user_files_enabled", return_value=True),
+        patch("blacki.features.user_files.get_user_file_service", return_value=service),
+        patch("blacki.features.sandbox.manager.get_sandbox_manager", return_value=mgr),
     ):
         ingest, path, error = await bot2._store_and_materialize_attachment(
             state={"user_id": "chat"},
@@ -1762,12 +1782,12 @@ async def test_attachment_ingest_and_materialization_paths() -> None:
     sandbox.files.write_file.assert_awaited_once_with(path, b"data")
 
     with (
-        patch("blacki.user_files.user_files_enabled", return_value=True),
+        patch("blacki.features.user_files.user_files_enabled", return_value=True),
         patch(
-            "blacki.user_files.get_user_file_service",
+            "blacki.features.user_files.get_user_file_service",
             side_effect=ValueError("missing credentials"),
         ),
-        patch("blacki.sandbox.manager.get_sandbox_manager", return_value=mgr),
+        patch("blacki.features.sandbox.manager.get_sandbox_manager", return_value=mgr),
     ):
         ingest, path, error = await bot2._store_and_materialize_attachment(
             state={"user_id": "chat"},
@@ -1783,8 +1803,11 @@ async def test_attachment_ingest_and_materialization_paths() -> None:
 
     disabled_mgr, _ = _sandbox_manager(enabled=False)
     with (
-        patch("blacki.user_files.user_files_enabled", return_value=False),
-        patch("blacki.sandbox.manager.get_sandbox_manager", return_value=disabled_mgr),
+        patch("blacki.features.user_files.user_files_enabled", return_value=False),
+        patch(
+            "blacki.features.sandbox.manager.get_sandbox_manager",
+            return_value=disabled_mgr,
+        ),
     ):
         ingest, path, error = await bot2._store_and_materialize_attachment(
             state={"user_id": "chat"},
@@ -1848,10 +1871,12 @@ async def test_native_photo_and_file_r2_fallback_paths() -> None:
 
     service = MagicMock(ingest=AsyncMock(side_effect=blocked))
     with (
-        patch("blacki.user_files.user_files_enabled", return_value=True),
-        patch("blacki.user_files.get_user_file_service", return_value=service),
-        patch("blacki.telegram.bot._NATIVE_IMAGE_STORAGE_TIMEOUT_SECONDS", 0.01),
-        patch("blacki.sandbox.manager.get_sandbox_manager") as get_manager,
+        patch("blacki.features.user_files.user_files_enabled", return_value=True),
+        patch("blacki.features.user_files.get_user_file_service", return_value=service),
+        patch(
+            "blacki.surfaces.telegram.bot._NATIVE_IMAGE_STORAGE_TIMEOUT_SECONDS", 0.01
+        ),
+        patch("blacki.features.sandbox.manager.get_sandbox_manager") as get_manager,
     ):
         await bot3._handle_photo_upload(
             chat_id=1,
@@ -1898,8 +1923,8 @@ async def test_native_photo_and_file_r2_fallback_paths() -> None:
         return_value=(IngestResult(stored, "stored", "warning"), None, "down")
     )
     with (
-        patch("blacki.user_files.user_files_enabled", return_value=True),
-        patch("blacki.sandbox.manager.get_sandbox_manager"),
+        patch("blacki.features.user_files.user_files_enabled", return_value=True),
+        patch("blacki.features.sandbox.manager.get_sandbox_manager"),
     ):
         await bot5._handle_file_upload(
             1, None, "file", "report.pdf", None, sender_user_id=7
@@ -1923,7 +1948,7 @@ async def test_file_rejects_declared_empty_and_actual_oversize_bytes(
 ) -> None:
     bot, rt, api = _make_bot(file_path="file.bin", downloaded=downloaded)
     mgr, _ = _sandbox_manager()
-    with patch("blacki.sandbox.manager.get_sandbox_manager", return_value=mgr):
+    with patch("blacki.features.sandbox.manager.get_sandbox_manager", return_value=mgr):
         await bot._handle_file_upload(
             1, None, "file", "file.bin", None, file_size=declared_size
         )

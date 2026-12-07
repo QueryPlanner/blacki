@@ -17,7 +17,7 @@ from blacki.container import (
     set_container,
     set_container_from_connection,
 )
-from blacki.miniapp.store import MiniAppStore
+from blacki.surfaces.miniapp.store import MiniAppStore
 
 
 @pytest.fixture(autouse=True)

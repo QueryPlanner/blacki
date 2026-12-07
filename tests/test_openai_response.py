@@ -10,14 +10,14 @@ import pytest
 from google.adk.models.llm_response import LlmResponse
 from google.genai import types
 
-from blacki.models.openai_items import StoredItem, is_commentary, stored_item
-from blacki.models.openai_response import (
+from blacki.models.openai.items import StoredItem, is_commentary, stored_item
+from blacki.models.openai.response import (
     OpenAIResponseError,
     OpenAIStreamAccumulator,
     response_to_llm_response,
 )
 
-LOGGER_NAME = "blacki.models.openai_response"
+LOGGER_NAME = "blacki.models.openai.response"
 REQUESTED_MODEL = "gpt-6.1-terra"
 DATED_MODEL = "gpt-6.1-terra-2026-06-01"
 ENCRYPTED = "ENC_fixture_reasoning_blob_must_not_be_logged"

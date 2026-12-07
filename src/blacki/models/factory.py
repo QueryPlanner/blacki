@@ -6,10 +6,10 @@ import logging
 import os
 from typing import Final
 
-from blacki.utils.exceptions import ConfigurationError
+from blacki.core.exceptions import ConfigurationError
 
 from .catalog import get_model, supported_model_ids
-from .openai_responses import OpenAIResponsesLlm
+from .openai.responses import OpenAIResponsesLlm
 
 logger = logging.getLogger("blacki.agent")
 

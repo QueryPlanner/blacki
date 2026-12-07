@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from blacki.miniapp.auth import (
+from blacki.surfaces.miniapp.auth import (
     MAX_SESSIONS,
     InitDataError,
     SessionStore,

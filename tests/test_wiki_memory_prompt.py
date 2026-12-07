@@ -6,8 +6,8 @@ from typing import cast
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.models.llm_request import LlmRequest
 
-from blacki.wiki.storage import WikiStore
-from blacki.wiki.tools import (
+from blacki.features.wiki.storage import WikiStore
+from blacki.features.wiki.tools import (
     WikiMemoryPlugin,
     WikiTurn,
     wiki_read,

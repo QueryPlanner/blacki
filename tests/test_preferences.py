@@ -6,7 +6,10 @@ import asyncio
 import aiosqlite
 import pytest
 
-from blacki.utils.preferences import PreferenceConflictError, SqlitePreferencesStorage
+from blacki.core.storage.preferences import (
+    PreferenceConflictError,
+    SqlitePreferencesStorage,
+)
 
 
 @pytest.fixture
@@ -235,7 +238,7 @@ class TestGetPreferencesStorage:
             reset_container_for_tests,
             set_container_from_connection,
         )
-        from blacki.utils.preferences import get_preferences_storage
+        from blacki.core.storage.preferences import get_preferences_storage
 
         set_container_from_connection(conn, lock)
 
@@ -252,7 +255,7 @@ class TestGetPreferencesStorage:
             reset_container_for_tests,
             set_container_from_connection,
         )
-        from blacki.utils.preferences import get_preferences_storage
+        from blacki.core.storage.preferences import get_preferences_storage
 
         container = set_container_from_connection(conn, lock)
         await container.preferences_storage.initialize()

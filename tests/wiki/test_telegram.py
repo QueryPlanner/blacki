@@ -13,17 +13,17 @@ from google.genai import types
 from blacki import container
 from blacki.agent import create_agent, create_app
 from blacki.container import AppContainer
-from blacki.reminders import scheduler
-from blacki.reminders.storage import SqliteReminderStorage
+from blacki.features.reminders import scheduler
+from blacki.features.reminders.storage import SqliteReminderStorage
+from blacki.features.wiki.storage import WikiStore
+from blacki.features.wiki.tools import TOOL_NAMES, WikiTurn
 from blacki.runtime.adk import AdkRuntime, SessionLocator
-from blacki.telegram import TelegramConfig
-from blacki.telegram.album_buffer import _BufferedAlbum
-from blacki.telegram.api import TelegramApiClient
-from blacki.telegram.bot import TelegramBot
-from blacki.telegram.transcription import CloudflareWhisperTranscriber
-from blacki.telegram.types import ChatType, PhotoSize, Update, Voice
-from blacki.wiki.storage import WikiStore
-from blacki.wiki.tools import TOOL_NAMES, WikiTurn
+from blacki.surfaces.telegram import TelegramConfig
+from blacki.surfaces.telegram.album_buffer import _BufferedAlbum
+from blacki.surfaces.telegram.api import TelegramApiClient
+from blacki.surfaces.telegram.bot import TelegramBot
+from blacki.surfaces.telegram.transcription import CloudflareWhisperTranscriber
+from blacki.surfaces.telegram.types import ChatType, PhotoSize, Update, Voice
 
 from .conftest import OWNER, PATH
 

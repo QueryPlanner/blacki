@@ -14,8 +14,8 @@ import sounddevice as sd  # type: ignore
 from dotenv import load_dotenv
 
 from blacki.container import close_container, init_container
+from blacki.core.config import ServerEnv, initialize_environment
 from blacki.runtime.adk import SessionLocator, create_adk_runtime
-from blacki.utils.config import ServerEnv, initialize_environment
 
 # Audio Recording Settings
 SAMPLE_RATE = 16000

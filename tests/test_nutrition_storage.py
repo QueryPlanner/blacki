@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 import aiosqlite
 import pytest
 
-from blacki.health.storage import SqliteGoogleHealthStorage
+from blacki.features.health.storage import SqliteGoogleHealthStorage
 
 USER_ID = "telegram-chat-1"
 OWNER_ID = "telegram-chat-1"

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 import aiosqlite
 import pytest
 
-from blacki.storage.base import SqlStorage
+from blacki.core.storage.base import SqlStorage
 
 
 class ConcreteStorage(SqlStorage):

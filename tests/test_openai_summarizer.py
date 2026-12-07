@@ -19,10 +19,10 @@ from google.adk.models.llm_response import LlmResponse
 from google.genai import types
 from pydantic import Field
 
-from blacki.models.openai_items import item_metadata
-from blacki.models.openai_summarizer import OpenAIEventsSummarizer
+from blacki.models.openai.items import item_metadata
+from blacki.models.openai.summarizer import OpenAIEventsSummarizer
 
-LOGGER_NAME = "blacki.models.openai_summarizer"
+LOGGER_NAME = "blacki.models.openai.summarizer"
 REASONING_SUMMARY = "Thinking about the lunch log."
 SUMMARY_TEXT = "The user logged lunch."
 OPEN_QUESTION = "No open questions."

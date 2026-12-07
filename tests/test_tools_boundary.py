@@ -1,4 +1,4 @@
-"""Tests for the narrow import boundary of blacki.tools."""
+"""Tests for narrow import boundaries of tool registration and Telegram progress."""
 
 import os
 import subprocess
@@ -8,9 +8,13 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.parametrize("module", ["blacki.tools", "blacki.telegram.progress"])
-def test_importing_tools_does_not_import_runtime_or_domain_barrels(module: str) -> None:
-    """The tool package must not eagerly load application runtime modules."""
+@pytest.mark.parametrize(
+    "module", ["blacki.runtime.registry", "blacki.surfaces.telegram.progress"]
+)
+def test_importing_boundary_modules_does_not_load_runtime_or_feature_barrels(
+    module: str,
+) -> None:
+    """Registry and progress helpers must not eagerly load entrypoints or features."""
     source_root = Path(__file__).parents[1] / "src"
     child_environment = os.environ.copy()
     existing_pythonpath = child_environment.get("PYTHONPATH")
@@ -20,29 +24,32 @@ def test_importing_tools_does_not_import_runtime_or_domain_barrels(module: str) 
         else f"{source_root}{os.pathsep}{existing_pythonpath}"
     )
     script = f"""
-import sys
-
 import importlib
+import sys
 
 importlib.import_module({module!r})
 
 for prefix in (
     "blacki.agent",
     "blacki.server",
-    "blacki.telegram",
-    "blacki.calories",
-    "blacki.gmail",
-    "blacki.health",
-    "blacki.memory",
-    "blacki.reminders",
-    "blacki.sandbox",
-    "blacki.user_files",
+    "blacki.surfaces.telegram",
+    "blacki.features.meals",
+    "blacki.features.gmail",
+    "blacki.features.health",
+    "blacki.features.reminders",
+    "blacki.features.sandbox",
+    "blacki.features.user_files",
+    "blacki.features.wiki",
+    "blacki.features.workouts",
 ):
-    if prefix == "blacki.telegram" and {module!r} == "blacki.telegram.progress":
+    if (
+        prefix == "blacki.surfaces.telegram"
+        and {module!r} == "blacki.surfaces.telegram.progress"
+    ):
         continue
     assert not any(
-        module == prefix or module.startswith(prefix + ".")
-        for module in sys.modules
+        loaded == prefix or loaded.startswith(prefix + ".")
+        for loaded in sys.modules
     ), prefix
 """
 

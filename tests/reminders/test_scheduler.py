@@ -6,14 +6,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-import blacki.reminders.scheduler as scheduler_module
-from blacki.reminders.scheduler import (
+import blacki.features.reminders.scheduler as scheduler_module
+from blacki.features.reminders.scheduler import (
     ReminderScheduler,
     _is_stale_reminder,
     _parse_stored_trigger_time,
     get_scheduler,
 )
-from blacki.reminders.storage import Reminder
+from blacki.features.reminders.storage import Reminder
 
 NOON = datetime(2026, 4, 18, 12, 0, 0, tzinfo=UTC)
 
@@ -46,7 +46,9 @@ def mock_storage() -> MagicMock:
 
 @pytest.fixture
 def scheduler(mock_storage: MagicMock) -> ReminderScheduler:
-    with patch("blacki.reminders.scheduler.get_storage", return_value=mock_storage):
+    with patch(
+        "blacki.features.reminders.scheduler.get_storage", return_value=mock_storage
+    ):
         sched = ReminderScheduler()
         sched.storage = mock_storage
         return sched
@@ -147,7 +149,7 @@ class TestReminderScheduler:
         cb = AsyncMock()
         scheduler.set_callback(cb)
         mock_storage.get_due_reminders.return_value = reminders
-        with patch("blacki.reminders.scheduler.now_utc", return_value=NOON):
+        with patch("blacki.features.reminders.scheduler.now_utc", return_value=NOON):
             await scheduler._check_and_send_reminders()
         assert cb.call_count == expect_cb
         assert mock_storage.mark_sent.call_count == expect_sent
@@ -192,7 +194,9 @@ def test_is_stale_reminder(trigger: str, now_min: int, expected: bool) -> None:
 def test_get_scheduler_singleton() -> None:
     scheduler_module._scheduler = None
     try:
-        with patch("blacki.reminders.scheduler.get_storage", return_value=MagicMock()):
+        with patch(
+            "blacki.features.reminders.scheduler.get_storage", return_value=MagicMock()
+        ):
             assert get_scheduler() is get_scheduler()
     finally:
         scheduler_module._scheduler = None

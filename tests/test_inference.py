@@ -33,8 +33,8 @@ from blacki.models.inference import (
     parse_inference_profile,
     update_inference_profile,
 )
-from blacki.models.openai_items import item_metadata
-from blacki.models.openai_responses import SESSION_LABEL_KEY
+from blacki.models.openai.items import item_metadata
+from blacki.models.openai.responses import SESSION_LABEL_KEY
 
 _MODEL = "gpt-6-luna"
 _TEST_LABEL_SECRET = b"t" * 32

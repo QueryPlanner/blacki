@@ -4,8 +4,8 @@ from typing import Any
 
 import pytest
 
-from blacki.telegram.formatting import MARKDOWN_SPECIAL_CHARS
-from blacki.telegram.progress import describe_tool
+from blacki.surfaces.telegram.formatting import MARKDOWN_SPECIAL_CHARS
+from blacki.surfaces.telegram.progress import describe_tool
 
 
 def validate_markdown_v2(text: str) -> None:

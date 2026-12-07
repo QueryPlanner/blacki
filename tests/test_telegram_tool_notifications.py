@@ -13,10 +13,10 @@ from google.adk.tools import ToolContext
 from google.adk.tools.base_tool import BaseTool
 from google.genai.types import Content, FunctionCall, Part
 
-import blacki.telegram.progress_callbacks as callbacks_module
-from blacki.telegram import TelegramConfig
-from blacki.telegram.api import TelegramApiClient, TelegramApiError
-from blacki.telegram.progress_callbacks import (
+import blacki.surfaces.telegram.progress_callbacks as callbacks_module
+from blacki.surfaces.telegram import TelegramConfig
+from blacki.surfaces.telegram.api import TelegramApiClient, TelegramApiError
+from blacki.surfaces.telegram.progress_callbacks import (
     block_telegram_tool_retry,
     clear_telegram_tool_failure,
     notify_telegram_after_agent,
@@ -27,7 +27,7 @@ from blacki.telegram.progress_callbacks import (
     telegram_live_tool_progress_enabled,
 )
 
-_CLIENT_PATCH = "blacki.telegram.progress_callbacks.TelegramApiClient"
+_CLIENT_PATCH = "blacki.surfaces.telegram.progress_callbacks.TelegramApiClient"
 
 
 @pytest.fixture(autouse=True)
@@ -469,7 +469,7 @@ async def test_before_tool_blank_token_short_circuits(
 ) -> None:
     configure_telegram(monkeypatch)
     with patch(
-        "blacki.telegram.progress_callbacks.telegram_live_tool_progress_enabled",
+        "blacki.surfaces.telegram.progress_callbacks.telegram_live_tool_progress_enabled",
         return_value=True,
     ):
         monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "")
@@ -562,7 +562,7 @@ async def test_after_agent_blank_token_short_circuits(
         callbacks_module._LiveStatusSession(message_id=99)
     )
     with patch(
-        "blacki.telegram.progress_callbacks.telegram_live_tool_progress_enabled",
+        "blacki.surfaces.telegram.progress_callbacks.telegram_live_tool_progress_enabled",
         return_value=True,
     ):
         monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "")

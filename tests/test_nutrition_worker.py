@@ -12,24 +12,24 @@ import aiosqlite
 import pytest
 from cryptography.fernet import Fernet
 
-from blacki.health.client import (
+from blacki.features.health.client import (
     GoogleHealthApiError,
     GoogleHealthAuthError,
     GoogleHealthOperation,
     GoogleTokenResponse,
 )
-from blacki.health.config import (
+from blacki.features.health.config import (
     GOOGLE_HEALTH_READ_SCOPES,
     GOOGLE_HEALTH_SCOPES,
     GoogleHealthConfig,
 )
-from blacki.health.nutrition_worker import (
+from blacki.features.health.nutrition_worker import (
     NutritionExportWorker,
     _desired_revision_state,
     _nutrition_log_matches,
     _safe_error_code,
 )
-from blacki.health.storage import SqliteGoogleHealthStorage
+from blacki.features.health.storage import SqliteGoogleHealthStorage
 
 USER_ID = "telegram-chat-1"
 HEALTH_USER_ID = "health-user-1"

@@ -58,30 +58,45 @@ application plugins.
 
 ## Application composition
 
-The application dependency direction is:
+The application dependency direction is strictly top-down across six packages:
 
 ```text
-server -> agent -> tools
-              -> prompts and plugins
-              -> models
-              -> observability
-server -> runtime.adk -> ADK sessions and runners
+server.py / agent.py
+        │
+        ▼
+    surfaces/    (dashboard, miniapp, telegram)
+        │
+        ▼
+    runtime/     (adk, lifecycle, prompts, registry, skills)
+        │
+        ▼
+    features/    (browser_takeover, declarative_db, gmail, health, meals,
+                  reminders, sandbox, search, speech, user_files, weather,
+                  wiki, workouts)
+        │
+        ▼
+     models/     (capabilities, catalog, costs, factory, inference, openai/)
+        │
+        ▼
+      core/      (config, crypto, dates, exceptions, identity, paths,
+                  timezone, validation, observability/, storage/)
 ```
 
 `agent.py` is the ADK composition and discovery entry point. It selects tool
-lists from `tools/registry.py`, selects models through `models/factory.py`, and
-assembles the prompt and observability plugins. `models/inference.py` owns
+lists from `runtime/registry.py`, selects models through `models/factory.py`,
+and assembles the prompt and lifecycle plugins. `models/inference.py` owns
 request-scoped model settings. `models/capabilities.py` answers `/thinking`
-from the static model catalog in `models/catalog.py`.
+from the static model catalog in `models/catalog.py`. `models/costs.py` records
+OpenAI usage to the ledger in `core/observability/ledger.py`.
 
 `runtime/adk.py` owns the shared ADK runner, session versioning, confirmation
-handling, and Telegram-facing turn orchestration. `prompts/instructions.py`
-defines the fixed root instructions and appends the application date and
-timezone after the other prompt context. Before the timezone, private Telegram
-turns with wiki access include up to 5,000 characters of the owner's
-`memory.md`. The first model call loads the page. Tool calls and retries reuse
-that copy for the turn, and the next Telegram turn loads the latest saved page.
-Use `wiki_read` before editing the page with `wiki_write`.
+handling, and Telegram-facing turn orchestration. `runtime/prompts.py` defines
+the fixed root instructions and appends the application date and timezone after
+the other prompt context. Before the timezone, private Telegram turns with wiki
+access include up to 5,000 characters of the owner's `memory.md`. The first
+model call loads the page. Tool calls and retries reuse that copy for the turn,
+and the next Telegram turn loads the latest saved page. Use `wiki_read` before
+editing the page with `wiki_write`.
 
 The private history tool `search_past_sessions` can search by query, list
 sessions across Telegram topics, or read a session's stored transcript in

@@ -10,8 +10,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from opensandbox.exceptions import SandboxException
 
-from blacki.sandbox.config import sandbox_enabled
-from blacki.tools.sandbox import (
+from blacki.features.sandbox.config import sandbox_enabled
+from blacki.features.sandbox.tools import (
     _format_command_output,
     _is_image_file,
     sandbox_list_files,
@@ -51,7 +51,9 @@ def _patch_sandbox(sandbox: Any = None, *, error: str | None = None) -> Any:
     manager.get_or_create_sandbox = AsyncMock(
         return_value={"sandbox": sandbox, "error": error}
     )
-    with patch("blacki.tools.sandbox.get_sandbox_manager", return_value=manager):
+    with patch(
+        "blacki.features.sandbox.tools.get_sandbox_manager", return_value=manager
+    ):
         yield sandbox
 
 
@@ -63,7 +65,7 @@ def _patch_telegram_send(sandbox: Any) -> Any:
     with (
         _patch_sandbox(sandbox),
         patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "test-token"}),
-        patch("blacki.telegram.api.TelegramApiClient") as mock_api_cls,
+        patch("blacki.surfaces.telegram.api.TelegramApiClient") as mock_api_cls,
     ):
         mock_api_cls.return_value.__aenter__ = AsyncMock(return_value=mock_api)
         mock_api_cls.return_value.__aexit__ = AsyncMock()
@@ -131,7 +133,7 @@ def test_is_image_file(filename: str, expected: bool) -> None:
 @pytest.mark.parametrize("enabled", [True, False])
 def test_sandbox_enabled(enabled: bool) -> None:
     with patch(
-        "blacki.sandbox.config.load_sandbox_config",
+        "blacki.features.sandbox.config.load_sandbox_config",
         return_value=MagicMock(enabled=enabled),
     ):
         assert sandbox_enabled() is enabled

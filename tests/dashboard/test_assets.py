@@ -6,9 +6,9 @@ import json
 from pathlib import Path
 
 ROOT = Path(__file__).parents[2]
-TEMPLATE = ROOT / "src/blacki/dashboard/templates/index.html"
-SCRIPT = ROOT / "src/blacki/dashboard/static/dashboard.js"
-STYLESHEET = ROOT / "src/blacki/dashboard/static/dashboard.css"
+TEMPLATE = ROOT / "src/blacki/surfaces/dashboard/templates/index.html"
+SCRIPT = ROOT / "src/blacki/surfaces/dashboard/static/dashboard.js"
+STYLESHEET = ROOT / "src/blacki/surfaces/dashboard/static/dashboard.css"
 
 
 def test_dashboard_assets_and_security_contracts() -> None:

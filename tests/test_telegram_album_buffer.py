@@ -6,8 +6,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from blacki.telegram.album_buffer import AlbumBuffer, _BufferedAlbum
-from blacki.telegram.types import ChatType, Message
+from blacki.surfaces.telegram.album_buffer import AlbumBuffer, _BufferedAlbum
+from blacki.surfaces.telegram.types import ChatType, Message
 
 
 @pytest.fixture
@@ -140,7 +140,10 @@ async def test_add_message_cleans_up_on_watchdog_schedule_failure(
         raise RuntimeError("event loop is shutting down")
 
     with (
-        patch("blacki.telegram.album_buffer.asyncio.create_task", side_effect=_fail),
+        patch(
+            "blacki.surfaces.telegram.album_buffer.asyncio.create_task",
+            side_effect=_fail,
+        ),
         pytest.raises(RuntimeError, match="event loop is shutting down"),
     ):
         await buffer.add_message(_album_message(1, "schedule-fail"), 1)
@@ -152,7 +155,7 @@ async def test_max_wait_and_flush_branches(
 ) -> None:
     album = _buffered("max-wait-flush")
     buffer._buffers[(123, None, "max-wait-flush")] = album
-    with patch("blacki.telegram.album_buffer._ALBUM_MAX_WAIT_SECONDS", 0.01):
+    with patch("blacki.surfaces.telegram.album_buffer._ALBUM_MAX_WAIT_SECONDS", 0.01):
         await buffer._max_wait(album)
     assert album.processed is True
     assert (123, None, "max-wait-flush") not in buffer._buffers
@@ -162,7 +165,7 @@ async def test_max_wait_and_flush_branches(
     buffer._flush(none_handles)
     assert none_handles.processed is True
 
-    with patch("blacki.telegram.album_buffer._MAX_COMPLETED_ALBUMS", 1):
+    with patch("blacki.surfaces.telegram.album_buffer._MAX_COMPLETED_ALBUMS", 1):
         for group_id in ("evict-1", "evict-2"):
             item = _buffered(group_id, messages=[_album_message(1, group_id)])
             buffer._buffers[(123, None, group_id)] = item

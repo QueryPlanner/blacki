@@ -7,10 +7,11 @@ from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 import pytest
 
 from blacki.container import AppContainer
-from blacki.declarative_db.storage import SqliteDeclarativeDbStorage
-from blacki.miniapp.catalog import AGENT_HOME_PAGE
-from blacki.miniapp.lang import LangError, parse
-from blacki.miniapp.service import (
+from blacki.features.declarative_db.storage import SqliteDeclarativeDbStorage
+from blacki.features.user_files.service import UserFileService
+from blacki.surfaces.miniapp.catalog import AGENT_HOME_PAGE
+from blacki.surfaces.miniapp.lang import LangError, parse
+from blacki.surfaces.miniapp.service import (
     ActionError,
     MiniAppService,
     _param_text,
@@ -22,8 +23,7 @@ from blacki.miniapp.service import (
     hooks,
     reset_miniapp_service,
 )
-from blacki.miniapp.sources import MiniAppUser, SourceParam
-from blacki.user_files.service import UserFileService
+from blacki.surfaces.miniapp.sources import MiniAppUser, SourceParam
 
 from .conftest import seed_meal, seed_template
 
@@ -60,7 +60,9 @@ async def _vers(service: MiniAppService, user: MiniAppUser) -> dict[str, int]:
 
 def test_singletons_and_helpers(app_container: AppContainer) -> None:
     reset_miniapp_service()
-    with patch("blacki.miniapp.service.get_container", return_value=app_container):
+    with patch(
+        "blacki.surfaces.miniapp.service.get_container", return_value=app_container
+    ):
         assert get_miniapp_service() is get_miniapp_service()
     reset_miniapp_service()
 
@@ -266,7 +268,9 @@ async def test_run_action_meals_files_and_workouts(
 
     meal_mock = MagicMock()
     meal_mock.mutate = AsyncMock(return_value=(50, "synced"))
-    with patch("blacki.calories.service.get_meal_service", return_value=meal_mock):
+    with patch(
+        "blacki.features.meals.service.get_meal_service", return_value=meal_mock
+    ):
         full = {"name": "Big Salad", "kcal": 300, "protein": 15, "carbs": 25, "fat": 8}
         r = await service.run_action(
             user, _act("meal.edit", "food", id=50, changes=full)
@@ -286,7 +290,8 @@ async def test_run_action_meals_files_and_workouts(
 
     file_mock = create_autospec(UserFileService, spec_set=True)
     with patch(
-        "blacki.user_files.service.get_user_file_service", return_value=file_mock
+        "blacki.features.user_files.service.get_user_file_service",
+        return_value=file_mock,
     ):  # noqa: E501
         for err, ret, match in (
             (RuntimeError("R2 unavailable"), None, "R2 unavailable"),
@@ -304,14 +309,14 @@ async def test_run_action_meals_files_and_workouts(
     w = _act("workout.save", "training", exercise="Bench", sets=[{"kg": 80, "reps": 8}])
     with (
         patch(
-            "blacki.tools.workouts.log_training_for_user",
+            "blacki.features.workouts.tools.log_training_for_user",
             return_value={"status": "error", "message": "Failed"},
         ),  # noqa: E501
         pytest.raises(ActionError, match="Failed"),
     ):
         await service.run_action(user, w)
     with patch(
-        "blacki.tools.workouts.log_training_for_user",
+        "blacki.features.workouts.tools.log_training_for_user",
         return_value={"status": "success"},
     ):  # noqa: E501
         assert (await service.run_action(user, w))["status"] == "ok"

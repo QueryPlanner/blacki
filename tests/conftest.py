@@ -411,7 +411,7 @@ def mock_load_dotenv() -> Generator[MagicMock]:
     Yields:
         Mock object for load_dotenv function.
     """
-    with patch("blacki.utils.config.load_dotenv") as mock:
+    with patch("blacki.core.config.load_dotenv") as mock:
         yield mock
 
 

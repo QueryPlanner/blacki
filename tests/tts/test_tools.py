@@ -13,9 +13,8 @@ import pytest
 from conftest import MockState, MockToolContext
 from google.adk.tools import ToolContext
 
-import blacki.tools.speech as tts_module
-from blacki.telegram.api import TelegramApiClient
-from blacki.tools.speech import (
+import blacki.features.speech.tools as tts_module
+from blacki.features.speech.tools import (
     DEFAULT_KOKORO_VOICE,
     KOKORO_AUDIO_MIME_TYPE,
     MAX_TTS_AUDIO_BYTES,
@@ -26,6 +25,7 @@ from blacki.tools.speech import (
     create_list_speech_voices_tool,
     create_send_text_to_speech_tool,
 )
+from blacki.surfaces.telegram.api import TelegramApiClient
 
 
 def _audio_response(content: bytes = b"ID3-audio") -> httpx.Response:

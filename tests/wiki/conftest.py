@@ -12,7 +12,7 @@ from google.adk.agents.invocation_context import InvocationContext
 from google.adk.sessions import InMemorySessionService, Session
 from google.adk.tools import ToolContext
 
-from blacki.wiki.storage import WikiStore
+from blacki.features.wiki.storage import WikiStore
 
 OWNER = 12
 LOCATOR = "telegram-chat-12"

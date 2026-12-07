@@ -7,10 +7,10 @@ import pytest
 
 from blacki.models.inference import InferenceProfile, ReasoningConfig, ReasoningEffort
 from blacki.runtime.adk import AdkRuntime
-from blacki.telegram import TelegramConfig
-from blacki.telegram.api import TelegramApiClient
-from blacki.telegram.bot import TelegramBot
-from blacki.telegram.types import CallbackQuery, Chat, Message, Update, User
+from blacki.surfaces.telegram import TelegramConfig
+from blacki.surfaces.telegram.api import TelegramApiClient
+from blacki.surfaces.telegram.bot import TelegramBot
+from blacki.surfaces.telegram.types import CallbackQuery, Chat, Message, Update, User
 
 
 @pytest.fixture
@@ -83,17 +83,18 @@ async def test_load_chat_profile_falls_back_to_environment(
     monkeypatch.setenv("ROOT_AGENT_REASONING_EFFORT", "max")
     if storage_fails:
         with patch(
-            "blacki.telegram.bot.get_preferences_storage",
+            "blacki.surfaces.telegram.bot.get_preferences_storage",
             side_effect=RuntimeError("storage unavailable"),
         ):
             profile = await bot._load_chat_profile(123)
     else:
         with (
             patch(
-                "blacki.telegram.bot.get_preferences_storage", return_value=AsyncMock()
+                "blacki.surfaces.telegram.bot.get_preferences_storage",
+                return_value=AsyncMock(),
             ),
             patch(
-                "blacki.telegram.bot.load_inference_profile",
+                "blacki.surfaces.telegram.bot.load_inference_profile",
                 AsyncMock(return_value=None),
             ),
         ):

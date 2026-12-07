@@ -21,22 +21,22 @@ from google.adk.tools import FunctionTool, ToolContext
 from google.genai import types
 
 from blacki.container import AppContainer, reset_container_for_tests, set_container
-from blacki.health.config import GOOGLE_HEALTH_NUTRITION_SCOPES
-from blacki.models.openai_request import build_responses_request
-from blacki.observability.lifecycle import LoggingCallbacks
-from blacki.telegram.progress import describe_tool
-from blacki.telegram.progress_callbacks import (
-    block_telegram_tool_retry,
-    recover_telegram_tool_error,
-)
-from blacki.tools.calories import log_meal
-from blacki.tools.meals import (
+from blacki.features.health.config import GOOGLE_HEALTH_NUTRITION_SCOPES
+from blacki.features.meals.actions import log_meal
+from blacki.features.meals.tools import (
     MEAL_ACTIONS,
     DescribeActionTool,
     MealsTool,
     create_meal_tools,
 )
-from blacki.tools.registry import ToolConfig, build_tools
+from blacki.models.openai.request import build_responses_request
+from blacki.runtime.lifecycle import LoggingCallbacks
+from blacki.runtime.registry import ToolConfig, build_tools
+from blacki.surfaces.telegram.progress import describe_tool
+from blacki.surfaces.telegram.progress_callbacks import (
+    block_telegram_tool_retry,
+    recover_telegram_tool_error,
+)
 
 USER = "telegram-chat-42"
 

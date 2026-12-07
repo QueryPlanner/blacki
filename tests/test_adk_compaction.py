@@ -18,8 +18,8 @@ from openai import AsyncOpenAI
 
 from blacki import app
 from blacki.agent import create_app
-from blacki.models.openai_responses import DEFAULT_BASE_URL, OpenAIResponsesLlm
-from blacki.models.openai_summarizer import OpenAIEventsSummarizer
+from blacki.models.openai.responses import DEFAULT_BASE_URL, OpenAIResponsesLlm
+from blacki.models.openai.summarizer import OpenAIEventsSummarizer
 
 SUMMARY_TEXT = "Summary: the user logged lunch."
 

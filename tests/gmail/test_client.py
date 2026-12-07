@@ -14,9 +14,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
-from blacki.gmail import client as gc
-from blacki.gmail import errors as ge
-from blacki.gmail.config import GMAIL_SCOPE
+from blacki.features.gmail import client as gc
+from blacki.features.gmail import errors as ge
+from blacki.features.gmail.config import GMAIL_SCOPE
 
 from .conftest import (
     TOKEN_URL,
@@ -670,7 +670,9 @@ async def test_credential_refresh_and_code_exchange_error_mapping(
 
     mode = "ok"
     owned_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    with patch("blacki.gmail.client.httpx.AsyncClient", return_value=owned_client):
+    with patch(
+        "blacki.features.gmail.client.httpx.AsyncClient", return_value=owned_client
+    ):
         result = await gc.exchange_code_for_tokens(code="code", config=make_config())
     expected_access = "access"
     assert result["access_token"] == expected_access and owned_client.is_closed is True
@@ -925,7 +927,7 @@ def test_attachment_data_decoder_and_mime_traversal_limits() -> None:
         with pytest.raises(exc_type):
             gc._decode_attachment_data(bad_val, max_bytes=4)
     with (
-        patch("blacki.gmail.client.base64.b64decode", return_value=b""),
+        patch("blacki.features.gmail.client.base64.b64decode", return_value=b""),
         pytest.raises(ge.GmailMalformedResponseError),
     ):
         gc._decode_attachment_data("AA", max_bytes=4)

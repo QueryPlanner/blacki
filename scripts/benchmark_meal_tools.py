@@ -17,13 +17,13 @@ from google.adk.tools import BaseTool, FunctionTool
 from google.genai import types
 
 from blacki.container import AppContainer, reset_container_for_tests, set_container
-from blacki.models.openai_request import build_responses_request
-from blacki.prompts.instructions import (
+from blacki.features.meals.tools import MEAL_ACTIONS, create_meal_tools
+from blacki.models.openai.request import build_responses_request
+from blacki.runtime.prompts import (
     TemporalContextPlugin,
     return_instruction_root,
 )
-from blacki.tools.meals import MEAL_ACTIONS, create_meal_tools
-from blacki.tools.registry import ToolConfig, build_tools
+from blacki.runtime.registry import ToolConfig, build_tools
 
 # Keep the tokenizer out of Blacki's runtime dependencies. Run with
 # uv run --with tiktoken==0.12.0 python scripts/benchmark_meal_tools.py

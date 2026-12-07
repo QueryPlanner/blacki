@@ -7,8 +7,12 @@ from typing import Any
 import aiosqlite
 import pytest
 
-from blacki.calories.storage import CalorieEntry, SqliteCalorieStorage, get_storage
 from blacki.container import reset_container_for_tests, set_container_from_connection
+from blacki.features.meals.storage import (
+    CalorieEntry,
+    SqliteCalorieStorage,
+    get_storage,
+)
 
 
 @pytest.fixture

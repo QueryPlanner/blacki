@@ -10,7 +10,7 @@ from google.adk.agents.invocation_context import InvocationContext
 from google.adk.sessions import InMemorySessionService
 from google.adk.tools import ToolContext
 
-from blacki.tools.search import create_web_search_tool
+from blacki.features.search.tools import create_web_search_tool
 
 
 @pytest.fixture
@@ -31,8 +31,8 @@ async def search_transport(
     transport = httpx.MockTransport(lambda request: httpx.Response(500))
     async with httpx.AsyncClient(transport=transport) as client:
         with (
-            patch("blacki.tools.search._exa_search_client", client),
-            patch("blacki.tools.brave_search._brave_search_client", client),
+            patch("blacki.features.search.tools._exa_search_client", client),
+            patch("blacki.features.search.brave._brave_search_client", client),
         ):
             yield transport
 

@@ -4,7 +4,7 @@ from typing import cast
 
 import pytest
 
-from blacki.utils.exceptions import (
+from blacki.core.exceptions import (
     ConfigurationError,
     InvalidTokenFormatError,
     MissingAPIKeyError,

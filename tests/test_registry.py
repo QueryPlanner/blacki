@@ -8,8 +8,8 @@ import pytest
 from cryptography.fernet import Fernet
 from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
 
-from blacki.gmail.config import GmailConfig
-from blacki.tools.registry import (
+from blacki.features.gmail.config import GmailConfig
+from blacki.runtime.registry import (
     ToolConfig,
     _build_calorie_tools,
     _build_declarative_db_tools,
@@ -20,7 +20,7 @@ from blacki.tools.registry import (
     build_tool_config_from_env,
     build_tools,
 )
-from blacki.tools.skills import McpSkillToolset
+from blacki.runtime.skills import McpSkillToolset
 
 _SKILLS_DIR = Path(__file__).parent.parent / "src" / "blacki" / "skills"
 
@@ -135,7 +135,9 @@ def test_gmail_and_miniapp_skills_are_root_only() -> None:
     cfg = ToolConfig(
         skills_dir=_SKILLS_DIR, weather_enabled=False, gmail_config=_gmail_config()
     )
-    with patch("blacki.tools.gmail.create_gmail_toolset", autospec=True) as create:
+    with patch(
+        "blacki.features.gmail.tools.create_gmail_toolset", autospec=True
+    ) as create:
         create.return_value = create_autospec(McpToolset, spec_set=True, instance=True)
         root = build_tools(cfg, include_user_scoped_tools=True)
         worker = build_tools(cfg, include_user_scoped_tools=False)
@@ -151,10 +153,10 @@ def test_gmail_and_miniapp_skills_are_root_only() -> None:
 
 
 def test_degraded_optional_tools_fail_closed(caplog: pytest.LogCaptureFixture) -> None:
-    from blacki.gmail import GmailCredentialError
+    from blacki.features.gmail import GmailCredentialError
 
     with patch(
-        "blacki.tools.user_files.create_user_file_tools",
+        "blacki.features.user_files.tools.create_user_file_tools",
         side_effect=ValueError("invalid R2 settings"),
     ):
         tools = build_tools(
@@ -175,7 +177,7 @@ def test_degraded_optional_tools_fail_closed(caplog: pytest.LogCaptureFixture) -
         skills_dir=_SKILLS_DIR, weather_enabled=False, gmail_config=_gmail_config()
     )
     with patch(
-        "blacki.tools.gmail.create_gmail_toolset",
+        "blacki.features.gmail.tools.create_gmail_toolset",
         side_effect=GmailCredentialError("authenticate first"),
     ):
         g_tools = build_tools(gmail_cfg, include_user_scoped_tools=True)
@@ -186,9 +188,9 @@ def test_degraded_optional_tools_fail_closed(caplog: pytest.LogCaptureFixture) -
     assert "Gmail API disabled" in caplog.text
 
     with (
-        patch("blacki.tools.skills.load_skill_from_dir", return_value=None),
+        patch("blacki.runtime.skills.load_skill_from_dir", return_value=None),
         patch(
-            "blacki.tools.gmail.create_gmail_toolset",
+            "blacki.features.gmail.tools.create_gmail_toolset",
             return_value=create_autospec(McpToolset, spec_set=True, instance=True),
         ) as create,
     ):
@@ -196,7 +198,7 @@ def test_degraded_optional_tools_fail_closed(caplog: pytest.LogCaptureFixture) -
     assert not any(isinstance(t, McpSkillToolset) for t in no_skill)
     create.assert_called_once()
 
-    with patch.dict("sys.modules", {"blacki.tools.search": None}):
+    with patch.dict("sys.modules", {"blacki.features.search.tools": None}):
         assert build_tools(ToolConfig(exa_api_key="k", weather_enabled=False)) == []
 
 

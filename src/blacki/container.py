@@ -12,17 +12,17 @@ from typing import TYPE_CHECKING, Self, TypeVar, cast
 if TYPE_CHECKING:
     import aiosqlite
 
-    from blacki.calories.storage import SqliteCalorieStorage
-    from blacki.declarative_db.storage import SqliteDeclarativeDbStorage
-    from blacki.gmail.storage import SqliteGmailStorage
-    from blacki.health.nutrition_worker import NutritionExportWorker
-    from blacki.health.storage import SqliteGoogleHealthStorage
-    from blacki.miniapp.store import MiniAppStore
-    from blacki.reminders.storage import SqliteReminderStorage
-    from blacki.telegram.access import TelegramAccessStorage
-    from blacki.user_files.storage import SqliteUserFileStorage
-    from blacki.utils.preferences import SqlitePreferencesStorage
-    from blacki.workouts.storage import SqliteWorkoutStorage
+    from blacki.core.storage.preferences import SqlitePreferencesStorage
+    from blacki.features.declarative_db.storage import SqliteDeclarativeDbStorage
+    from blacki.features.gmail.storage import SqliteGmailStorage
+    from blacki.features.health.nutrition_worker import NutritionExportWorker
+    from blacki.features.health.storage import SqliteGoogleHealthStorage
+    from blacki.features.meals.storage import SqliteCalorieStorage
+    from blacki.features.reminders.storage import SqliteReminderStorage
+    from blacki.features.user_files.storage import SqliteUserFileStorage
+    from blacki.features.workouts.storage import SqliteWorkoutStorage
+    from blacki.surfaces.miniapp.store import MiniAppStore
+    from blacki.surfaces.telegram.access import TelegramAccessStorage
 
 logger = logging.getLogger(__name__)
 _S = TypeVar("_S")
@@ -124,7 +124,7 @@ class AppContainer:
     @classmethod
     async def create(cls, sqlite_path: str | Path) -> Self:
         """Create and initialize the container with a SQLite database."""
-        from blacki.storage.sqlite import create_connection
+        from blacki.core.storage.sqlite import create_connection
 
         return cls(conn=await create_connection(sqlite_path))
 
@@ -173,31 +173,31 @@ class AppContainer:
 
     @property
     def reminder_storage(self) -> SqliteReminderStorage:
-        from blacki.reminders.storage import SqliteReminderStorage
+        from blacki.features.reminders.storage import SqliteReminderStorage
 
         return self._get_or_create("_reminder_storage", SqliteReminderStorage)
 
     @property
     def calorie_storage(self) -> SqliteCalorieStorage:
-        from blacki.calories.storage import SqliteCalorieStorage
+        from blacki.features.meals.storage import SqliteCalorieStorage
 
         return self._get_or_create("_calorie_storage", SqliteCalorieStorage)
 
     @property
     def workout_storage(self) -> SqliteWorkoutStorage:
-        from blacki.workouts.storage import SqliteWorkoutStorage
+        from blacki.features.workouts.storage import SqliteWorkoutStorage
 
         return self._get_or_create("_workout_storage", SqliteWorkoutStorage)
 
     @property
     def preferences_storage(self) -> SqlitePreferencesStorage:
-        from blacki.utils.preferences import SqlitePreferencesStorage
+        from blacki.core.storage.preferences import SqlitePreferencesStorage
 
         return self._get_or_create("_preferences_storage", SqlitePreferencesStorage)
 
     @property
     def declarative_db_storage(self) -> SqliteDeclarativeDbStorage:
-        from blacki.declarative_db.storage import SqliteDeclarativeDbStorage
+        from blacki.features.declarative_db.storage import SqliteDeclarativeDbStorage
 
         return self._get_or_create(
             "_declarative_db_storage", SqliteDeclarativeDbStorage
@@ -205,30 +205,30 @@ class AppContainer:
 
     @property
     def google_health_storage(self) -> SqliteGoogleHealthStorage:
-        from blacki.health.storage import SqliteGoogleHealthStorage
+        from blacki.features.health.storage import SqliteGoogleHealthStorage
 
         return self._get_or_create("_google_health_storage", SqliteGoogleHealthStorage)
 
     @property
     def gmail_storage(self) -> SqliteGmailStorage:
-        from blacki.gmail.storage import SqliteGmailStorage
+        from blacki.features.gmail.storage import SqliteGmailStorage
 
         return self._get_or_create("_gmail_storage", SqliteGmailStorage)
 
     @property
     def user_file_storage(self) -> SqliteUserFileStorage:
-        from blacki.user_files.storage import SqliteUserFileStorage
+        from blacki.features.user_files.storage import SqliteUserFileStorage
 
         return self._get_or_create("_user_file_storage", SqliteUserFileStorage)
 
     @property
     def telegram_access_storage(self) -> TelegramAccessStorage:
-        from blacki.telegram.access import TelegramAccessStorage
+        from blacki.surfaces.telegram.access import TelegramAccessStorage
 
         return self._get_or_create("_telegram_access_storage", TelegramAccessStorage)
 
     @property
     def miniapp_store(self) -> MiniAppStore:
-        from blacki.miniapp.store import MiniAppStore
+        from blacki.surfaces.miniapp.store import MiniAppStore
 
         return self._get_or_create("_miniapp_store", MiniAppStore)

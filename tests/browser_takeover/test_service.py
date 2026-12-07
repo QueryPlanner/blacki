@@ -8,8 +8,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from opensandbox.models.execd import RunCommandOpts
 
-from blacki.browser_takeover.config import BrowserTakeoverConfig
-from blacki.browser_takeover.service import (
+from blacki.features.browser_takeover.config import BrowserTakeoverConfig
+from blacki.features.browser_takeover.service import (
     BrowserTakeoverError,
     BrowserTakeoverLease,
     BrowserTakeoverService,
@@ -82,7 +82,8 @@ async def _create(
         )
     )
     with patch(
-        "blacki.browser_takeover.service.get_sandbox_manager", return_value=manager
+        "blacki.features.browser_takeover.service.get_sandbox_manager",
+        return_value=manager,
     ):
         lease = await service.create(
             login_url="https://accounts.example.test/login", state=state
@@ -140,7 +141,7 @@ async def test_expired_session_cleanup_wakes_waiter_and_stops_stream(
 ) -> None:
     now = [100.0]
     monkeypatch.setattr(
-        "blacki.browser_takeover.service.time.monotonic", lambda: now[0]
+        "blacki.features.browser_takeover.service.time.monotonic", lambda: now[0]
     )
     service = BrowserTakeoverService(config)
     lease, sandbox = await _create(service, state)
@@ -174,7 +175,9 @@ async def test_wait_timeout_and_close_all_wake_waiter(
     service = BrowserTakeoverService(config)
     lease, _ = await _create(service, state)
     with monkeypatch.context() as ctx:
-        ctx.setattr("blacki.browser_takeover.service.time.monotonic", lambda: 10e9)
+        ctx.setattr(
+            "blacki.features.browser_takeover.service.time.monotonic", lambda: 10e9
+        )
         assert await service.wait(lease) is False
         lease2, _ = await _create(service, state)
     waiter = asyncio.create_task(service.wait(lease2))
@@ -251,7 +254,7 @@ async def test_create_start_failures_release_owner_reservation(
     )
     with (
         patch(
-            "blacki.browser_takeover.service.get_sandbox_manager",
+            "blacki.features.browser_takeover.service.get_sandbox_manager",
             return_value=SimpleNamespace(get_or_create_sandbox=mock_fn),
         ),
         pytest.raises(exc_type, match=match),
@@ -291,7 +294,7 @@ async def test_only_one_takeover_can_start_or_run_per_conversation(
         return {"sandbox": sandbox, "error": None}
 
     with patch(
-        "blacki.browser_takeover.service.get_sandbox_manager",
+        "blacki.features.browser_takeover.service.get_sandbox_manager",
         return_value=SimpleNamespace(get_or_create_sandbox=get_or_create_sandbox),
     ):
         first = asyncio.create_task(

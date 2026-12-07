@@ -28,10 +28,10 @@ def mock_dependencies() -> Generator[MagicMock]:
     """Mock external dependencies to prevent side effects during import."""
     with (
         patch("google.adk.cli.fast_api.get_fast_api_app") as mock_get_app,
-        patch("blacki.utils.initialize_environment") as mock_init_env,
-        patch("blacki.observability.setup.configure_otel_resource"),
-        patch("blacki.observability.setup.setup_logging"),
-        patch("blacki.observability.setup.setup_tracing"),
+        patch("blacki.core.config.initialize_environment") as mock_init_env,
+        patch("blacki.core.observability.setup.configure_otel_resource"),
+        patch("blacki.core.observability.setup.setup_logging"),
+        patch("blacki.core.observability.setup.setup_tracing"),
     ):
         mock_env = MagicMock(
             session_uri=None,
@@ -91,15 +91,15 @@ def _patch_lifespan(
         patch.object(srv.validation, "validate_configuration", **validate_kwargs),
         patch.object(srv.logger, "warning", new=mocks["log_warning"]),
         patch(
-            "blacki.tools.brave_search.close_shared_brave_search_client",
+            "blacki.features.search.brave.close_shared_brave_search_client",
             new=mocks["close_brave"],
         ),
         patch(
-            "blacki.tools.search.close_shared_exa_search_client",
+            "blacki.features.search.tools.close_shared_exa_search_client",
             new=mocks["close_exa"],
         ),
         patch(
-            "blacki.telegram.progress_callbacks.close_shared_notify_client",
+            "blacki.surfaces.telegram.progress_callbacks.close_shared_notify_client",
             new=mocks["close_notify"],
         ),
         patch.object(srv, "_tracer_provider", tracer_provider),
@@ -148,17 +148,17 @@ def test_server_configures_observability_in_order(
     )
     with (
         patch("google.adk.cli.fast_api.get_fast_api_app", return_value=FastAPI()),
-        patch("blacki.utils.initialize_environment", return_value=mock_env),
+        patch("blacki.core.config.initialize_environment", return_value=mock_env),
         patch(
-            "blacki.observability.setup.configure_otel_resource",
+            "blacki.core.observability.setup.configure_otel_resource",
             side_effect=lambda **_: calls.append("resource"),
         ),
         patch(
-            "blacki.observability.setup.setup_logging",
+            "blacki.core.observability.setup.setup_logging",
             side_effect=lambda **_: calls.append("logging"),
         ),
         patch(
-            "blacki.observability.setup.setup_tracing",
+            "blacki.core.observability.setup.setup_tracing",
             side_effect=lambda: calls.append("tracing"),
         ),
     ):
@@ -242,7 +242,7 @@ async def test_start_telegram_bot_starts_polling_and_tolerates_scheduler_failure
         ) as create_runtime,
         patch("blacki.agent.create_agent", return_value=telegram_agent) as create_agent,
         patch("blacki.agent.create_app", return_value=telegram_app) as create_app,
-        patch("blacki.telegram.bot.TelegramBot", return_value=bot),
+        patch("blacki.surfaces.telegram.bot.TelegramBot", return_value=bot),
         patch.object(server, "_start_reminder_scheduler", new=start_scheduler),
     ):
         await server._start_telegram_bot()
@@ -262,7 +262,7 @@ async def test_start_telegram_bot_propagates_polling_failure(server: Any) -> Non
     bot = MagicMock(start_polling=AsyncMock(side_effect=RuntimeError("polling failed")))
     with (
         patch.object(server, "create_adk_runtime", return_value=MagicMock()),
-        patch("blacki.telegram.bot.TelegramBot", return_value=bot),
+        patch("blacki.surfaces.telegram.bot.TelegramBot", return_value=bot),
         pytest.raises(RuntimeError, match="polling failed"),
     ):
         await server._start_telegram_bot()
@@ -275,13 +275,13 @@ async def test_reminder_scheduler_start_and_stop_states(server: Any) -> None:
     scheduler = MagicMock(start=AsyncMock())
     server._container = MagicMock()
     server._telegram_bot = None
-    with patch("blacki.reminders.get_scheduler", return_value=scheduler):
+    with patch("blacki.features.reminders.get_scheduler", return_value=scheduler):
         await server._start_reminder_scheduler()
     scheduler.set_callback.assert_not_called()
 
     telegram_bot = MagicMock()
     server._telegram_bot = telegram_bot
-    with patch("blacki.reminders.get_scheduler", return_value=scheduler):
+    with patch("blacki.features.reminders.get_scheduler", return_value=scheduler):
         await server._start_reminder_scheduler()
     scheduler.set_callback.assert_called_once_with(
         telegram_bot.handle_scheduled_reminder
@@ -291,7 +291,7 @@ async def test_reminder_scheduler_start_and_stop_states(server: Any) -> None:
     idle = MagicMock(_running=False, stop=AsyncMock())
     running = MagicMock(_running=True, stop=AsyncMock())
     with patch(
-        "blacki.reminders.get_scheduler",
+        "blacki.features.reminders.get_scheduler",
         side_effect=[idle, running, RuntimeError("no"), ValueError("stop failed")],
     ):
         for _ in range(4):
@@ -362,8 +362,8 @@ async def test_liveness_and_readiness_states(server: Any) -> None:
 async def test_google_health_callback_lifecycle_and_errors(
     server: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
-    from blacki.health.client import GoogleHealthApiError
-    from blacki.health.service import GoogleHealthOAuthError, OAuthCompletion
+    from blacki.features.health.client import GoogleHealthApiError
+    from blacki.features.health.service import GoogleHealthOAuthError, OAuthCompletion
 
     server._google_health_service = None
     res = await server.google_health_callback(state="state", code="code")
@@ -434,7 +434,7 @@ async def test_google_health_callback_lifecycle_and_errors(
 async def test_gmail_start_stop_and_callbacks(
     server: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
-    from blacki.gmail import (
+    from blacki.features.gmail import (
         GmailApiError,
         GmailConfig,
         GmailConfigurationError,
@@ -449,10 +449,10 @@ async def test_gmail_start_stop_and_callbacks(
     server._container = None
     await server._start_gmail()
     server._container = MagicMock()
-    with patch("blacki.gmail.GmailConfig.from_environment", return_value=None):
+    with patch("blacki.features.gmail.GmailConfig.from_environment", return_value=None):
         await server._start_gmail()
     with patch(
-        "blacki.gmail.GmailConfig.from_environment",
+        "blacki.features.gmail.GmailConfig.from_environment",
         side_effect=GmailConfigurationError("configuration secret"),
     ):
         await server._start_gmail()
@@ -466,8 +466,10 @@ async def test_gmail_start_stop_and_callbacks(
     )
     service = MagicMock(close=AsyncMock())
     with (
-        patch("blacki.gmail.GmailConfig.from_environment", return_value=config),
-        patch("blacki.gmail.GmailOAuthService", return_value=service) as ctor,
+        patch(
+            "blacki.features.gmail.GmailConfig.from_environment", return_value=config
+        ),
+        patch("blacki.features.gmail.GmailOAuthService", return_value=service) as ctor,
     ):
         await server._start_gmail()
     ctor.assert_called_once_with(config, server._container.gmail_storage)
@@ -529,9 +531,12 @@ async def test_gmail_start_stop_and_callbacks(
 
 
 async def test_google_health_start_stop_and_rollback(server: Any) -> None:
-    from blacki.health.config import GoogleHealthConfig, GoogleHealthConfigurationError
-    from blacki.health.nutrition_worker import NutritionExportWorker
-    from blacki.health.scheduler import GoogleHealthScheduler
+    from blacki.features.health.config import (
+        GoogleHealthConfig,
+        GoogleHealthConfigurationError,
+    )
+    from blacki.features.health.nutrition_worker import NutritionExportWorker
+    from blacki.features.health.scheduler import GoogleHealthScheduler
 
     server._container = None
     await server._start_google_health()
@@ -542,7 +547,8 @@ async def test_google_health_start_stop_and_rollback(server: Any) -> None:
         {"side_effect": GoogleHealthConfigurationError("bad config")},
     ):
         with patch(
-            "blacki.health.config.GoogleHealthConfig.from_environment", **kwargs
+            "blacki.features.health.config.GoogleHealthConfig.from_environment",
+            **kwargs,
         ):
             await server._start_google_health()
         assert server._google_health_service is None
@@ -555,7 +561,7 @@ async def test_google_health_start_stop_and_rollback(server: Any) -> None:
     )
     with (
         patch(
-            "blacki.health.config.GoogleHealthConfig.from_environment",
+            "blacki.features.health.config.GoogleHealthConfig.from_environment",
             return_value=config,
         ),
         patch.object(GoogleHealthScheduler, "start", new=AsyncMock()),
@@ -568,7 +574,7 @@ async def test_google_health_start_stop_and_rollback(server: Any) -> None:
 
     with (
         patch(
-            "blacki.health.config.GoogleHealthConfig.from_environment",
+            "blacki.features.health.config.GoogleHealthConfig.from_environment",
             return_value=config,
         ),
         patch.object(
@@ -582,7 +588,7 @@ async def test_google_health_start_stop_and_rollback(server: Any) -> None:
 
     with (
         patch(
-            "blacki.health.config.GoogleHealthConfig.from_environment",
+            "blacki.features.health.config.GoogleHealthConfig.from_environment",
             return_value=config,
         ),
         patch.object(GoogleHealthScheduler, "start", new=AsyncMock()),
@@ -650,11 +656,11 @@ async def test_google_health_backfill_tasks(
     run_user = AsyncMock(return_value=None)
     with (
         patch(
-            "blacki.health.nutrition_backfill.NutritionBackfillCoordinator.run_all_eligible",
+            "blacki.features.health.nutrition_backfill.NutritionBackfillCoordinator.run_all_eligible",
             new=run_all,
         ),
         patch(
-            "blacki.health.nutrition_backfill.NutritionBackfillCoordinator.run_user",
+            "blacki.features.health.nutrition_backfill.NutritionBackfillCoordinator.run_user",
             new=run_user,
         ),
     ):
@@ -666,7 +672,7 @@ async def test_google_health_backfill_tasks(
 
     with (
         patch(
-            "blacki.health.nutrition_backfill.NutritionBackfillCoordinator.run_all_eligible",
+            "blacki.features.health.nutrition_backfill.NutritionBackfillCoordinator.run_all_eligible",
             new=AsyncMock(side_effect=RuntimeError("backfill failure")),
         ),
         caplog.at_level("ERROR", logger="blacki.server"),
@@ -676,7 +682,7 @@ async def test_google_health_backfill_tasks(
     assert "Google Health nutrition backfill task failed" in caplog.text
 
     with patch(
-        "blacki.health.nutrition_backfill.NutritionBackfillCoordinator.run_all_eligible",
+        "blacki.features.health.nutrition_backfill.NutritionBackfillCoordinator.run_all_eligible",
         new=AsyncMock(side_effect=asyncio.CancelledError),
     ):
         srv._schedule_google_health_backfill()
@@ -721,7 +727,7 @@ async def test_start_miniapp_skips_invalid_configuration(
 async def test_start_miniapp_serves_own_port_and_attaches_running_bot(
     miniapp_server: Any, monkeypatch: pytest.MonkeyPatch, telegram_running: bool
 ) -> None:
-    from blacki.telegram.bot import TelegramBot
+    from blacki.surfaces.telegram.bot import TelegramBot
 
     monkeypatch.setenv("MINIAPP_PORT", "8091")
     monkeypatch.setenv("MINIAPP_PUBLIC_URL", "https://app.example.test")
@@ -753,7 +759,7 @@ async def test_start_miniapp_port_in_use_keeps_main_loop_alive(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    from blacki.telegram.bot import TelegramBot
+    from blacki.surfaces.telegram.bot import TelegramBot
 
     occupied = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     occupied.bind(("127.0.0.1", 0))

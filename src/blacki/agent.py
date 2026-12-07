@@ -26,16 +26,17 @@ from .models.inference import (
     inference_profile_from_environment,
     load_inference_profile,
 )
-from .models.openai_items import without_openai_metadata
-from .models.openai_responses import SESSION_LABEL_KEY, OpenAIResponsesLlm
-from .models.openai_summarizer import OpenAIEventsSummarizer
-from .observability.lifecycle import LoggingCallbacks
-from .prompts.instructions import (
+from .models.openai.items import without_openai_metadata
+from .models.openai.responses import SESSION_LABEL_KEY, OpenAIResponsesLlm
+from .models.openai.summarizer import OpenAIEventsSummarizer
+from .runtime.lifecycle import LoggingCallbacks
+from .runtime.prompts import (
     TemporalContextPlugin,
     return_description_root,
     return_instruction_root,
 )
-from .telegram.progress_callbacks import (
+from .runtime.registry import build_tool_config_from_env, build_tools
+from .surfaces.telegram.progress_callbacks import (
     block_telegram_tool_retry,
     clear_telegram_tool_failure,
     notify_telegram_after_agent,
@@ -44,7 +45,6 @@ from .telegram.progress_callbacks import (
     recover_telegram_tool_error,
     telegram_live_tool_progress_enabled,
 )
-from .tools.registry import build_tool_config_from_env, build_tools
 
 if TYPE_CHECKING:
     from google.adk.agents.callback_context import CallbackContext
@@ -137,7 +137,7 @@ class TelegramModelOverridePlugin(BasePlugin):
             chat_id = callback_context.session.state.get("telegram_chat_id")
 
         if chat_id:
-            from .utils.preferences import get_preferences_storage
+            from .core.storage.preferences import get_preferences_storage
 
             try:
                 storage = get_preferences_storage()
@@ -260,8 +260,8 @@ def create_agent(*, include_user_scoped_tools: bool = False) -> LlmAgent:
         include_user_scoped_tools=include_user_scoped_tools,
     )
     if include_user_scoped_tools:
-        from blacki.wiki import wiki_configured
-        from blacki.wiki.tools import WikiToolset
+        from blacki.features.wiki import wiki_configured
+        from blacki.features.wiki.tools import WikiToolset
 
         if wiki_configured():
             agent_tools.append(WikiToolset())
@@ -311,11 +311,15 @@ def create_app(agent: LlmAgent | None = None) -> App:
     if agent is None:
         agent = create_agent()
 
-    from blacki.declarative_db.plugin import DeclarativeDbPlugin
-    from blacki.sandbox.config import sandbox_enabled
-    from blacki.sandbox.images import SandboxMultimodalToolResultsPlugin
-    from blacki.user_files import UserFilesPromptPlugin, user_files_enabled
-    from blacki.wiki.tools import WikiMemoryPlugin, WikiPolicyPlugin, WikiToolset
+    from blacki.features.declarative_db.plugin import DeclarativeDbPlugin
+    from blacki.features.sandbox.config import sandbox_enabled
+    from blacki.features.sandbox.images import SandboxMultimodalToolResultsPlugin
+    from blacki.features.user_files import UserFilesPromptPlugin, user_files_enabled
+    from blacki.features.wiki.tools import (
+        WikiMemoryPlugin,
+        WikiPolicyPlugin,
+        WikiToolset,
+    )
 
     wiki_tools_enabled = any(isinstance(tool, WikiToolset) for tool in agent.tools)
     openai_root = agent.model if isinstance(agent.model, OpenAIResponsesLlm) else None

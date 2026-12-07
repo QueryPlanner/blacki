@@ -11,8 +11,8 @@ import pytest
 from google.adk.models.llm_request import LlmRequest
 from google.genai import types
 
-from blacki.models.openai_items import item_metadata
-from blacki.models.openai_request import (
+from blacki.models.openai.items import item_metadata
+from blacki.models.openai.request import (
     OpenAIRequestError,
     ResponsesRequest,
     _system_instruction_text,
@@ -21,7 +21,7 @@ from blacki.models.openai_request import (
 )
 
 LUNA, TERRA, SOL, ASTRA = "gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra"
-LOGGER = "blacki.models.openai_request"
+LOGGER = "blacki.models.openai.request"
 MISSING_OUTPUT = '{"error":"Missing tool response."}'
 REASONING_ITEM: dict[str, Any] = {
     "type": "reasoning",

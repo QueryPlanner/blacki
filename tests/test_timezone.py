@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from blacki.utils.timezone import (
+from blacki.core.timezone import (
     format_stored_instant_for_display,
     get_app_timezone,
     naive_local_now,

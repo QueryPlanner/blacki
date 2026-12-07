@@ -16,18 +16,18 @@ from google.adk.sessions import InMemorySessionService
 from openai import AsyncOpenAI
 
 from blacki.agent import TelegramModelOverridePlugin
+from blacki.core.storage.preferences import SqlitePreferencesStorage
 from blacki.models.inference import (
     INFERENCE_PROFILE_PREFERENCE_KEY,
     LEGACY_MODEL_PREFERENCE_KEY,
     load_inference_profile,
 )
-from blacki.models.openai_responses import DEFAULT_BASE_URL, OpenAIResponsesLlm
+from blacki.models.openai.responses import DEFAULT_BASE_URL, OpenAIResponsesLlm
 from blacki.runtime.adk import AdkRuntime, SessionLocator
-from blacki.telegram import TelegramConfig
-from blacki.telegram.api import TelegramApiClient
-from blacki.telegram.bot import TelegramBot
-from blacki.telegram.types import CallbackQuery, Chat, Message, Update, User
-from blacki.utils.preferences import SqlitePreferencesStorage
+from blacki.surfaces.telegram import TelegramConfig
+from blacki.surfaces.telegram.api import TelegramApiClient
+from blacki.surfaces.telegram.bot import TelegramBot
+from blacki.surfaces.telegram.types import CallbackQuery, Chat, Message, Update, User
 
 DEPLOYMENT_MODEL = "gpt-6.1-terra"
 NEW_MODEL = "gpt-6.2-astra"
@@ -164,10 +164,11 @@ async def command_harness(
         storage = SqlitePreferencesStorage(conn, asyncio.Lock())
         await storage.initialize()
         monkeypatch.setattr(
-            "blacki.telegram.bot.get_preferences_storage", lambda: storage
+            "blacki.surfaces.telegram.bot.get_preferences_storage", lambda: storage
         )
         monkeypatch.setattr(
-            "blacki.telegram.settings_menu.get_preferences_storage", lambda: storage
+            "blacki.surfaces.telegram.settings_menu.get_preferences_storage",
+            lambda: storage,
         )
         yield bot, storage, records
         await bot._settings_menu.aclose()

@@ -12,8 +12,8 @@ import pytest
 from conftest import MockState, MockToolContext
 from google.adk.tools import FunctionTool, ToolContext
 
-import blacki.tools.search as exa
-from blacki.tools.search import (
+import blacki.features.search.tools as exa
+from blacki.features.search.tools import (
     EXA_SEARCH_API_URL,
     _get_shared_exa_search_client,
     exa_search,
@@ -121,7 +121,7 @@ class TestExaSearch:
             )
         )
         with patch(
-            "blacki.tools.search._get_shared_exa_search_client",
+            "blacki.features.search.tools._get_shared_exa_search_client",
             new=AsyncMock(return_value=client),
         ):
             result = await exa_search("  current AI news  ", 3, _ctx())
@@ -169,7 +169,7 @@ class TestExaSearch:
         monkeypatch.setenv("EXA_API_KEY", "test-key")
         client = _client(_response(200, {"searchType": 7, "results": []}))
         with patch(
-            "blacki.tools.search._get_shared_exa_search_client",
+            "blacki.features.search.tools._get_shared_exa_search_client",
             new=AsyncMock(return_value=client),
         ):
             res = await exa_search("query", requested, _ctx())
@@ -192,7 +192,7 @@ class TestExaSearch:
         monkeypatch.setenv("EXA_API_KEY", "test-key")
         client = _client(_response(status_code, {"error": "provider detail"}))
         with patch(
-            "blacki.tools.search._get_shared_exa_search_client",
+            "blacki.features.search.tools._get_shared_exa_search_client",
             new=AsyncMock(return_value=client),
         ):
             res = await exa_search("query", 5, _ctx())
@@ -209,7 +209,7 @@ class TestExaSearch:
         monkeypatch.setenv("EXA_API_KEY", sensitive_value)
         with (
             patch(
-                "blacki.tools.search._get_shared_exa_search_client",
+                "blacki.features.search.tools._get_shared_exa_search_client",
                 new=AsyncMock(
                     return_value=_client(_response(500, {"error": sensitive_value}))
                 ),
@@ -224,7 +224,7 @@ class TestExaSearch:
         )
 
         with patch(
-            "blacki.tools.search._get_shared_exa_search_client",
+            "blacki.features.search.tools._get_shared_exa_search_client",
             new=AsyncMock(
                 return_value=_client(side_effect=httpx.TimeoutException("timed out"))
             ),
@@ -236,7 +236,7 @@ class TestExaSearch:
             200, content=b"not-json", request=httpx.Request("POST", EXA_SEARCH_API_URL)
         )
         with patch(
-            "blacki.tools.search._get_shared_exa_search_client",
+            "blacki.features.search.tools._get_shared_exa_search_client",
             new=AsyncMock(return_value=_client(bad_json)),
         ):
             rb = await exa_search("query", 5, _ctx())
@@ -249,7 +249,7 @@ class TestExaSearch:
         monkeypatch.setenv("EXA_API_KEY", "test-key")
         client = _client(_response(200, payload))
         with patch(
-            "blacki.tools.search._get_shared_exa_search_client",
+            "blacki.features.search.tools._get_shared_exa_search_client",
             new=AsyncMock(return_value=client),
         ):
             res = await exa_search("query", 5, _ctx())

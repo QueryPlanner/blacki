@@ -7,8 +7,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from blacki.telegram.api import TelegramApiClient, TelegramApiError
-from blacki.telegram.types import (
+from blacki.surfaces.telegram.api import TelegramApiClient, TelegramApiError
+from blacki.surfaces.telegram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,

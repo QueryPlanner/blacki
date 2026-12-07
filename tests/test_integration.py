@@ -19,7 +19,7 @@ from blacki.agent import (
     AUTO_COMPACTION_TOKEN_THRESHOLD,
 )
 from blacki.models.factory import build_model
-from blacki.models.openai_responses import OpenAIResponsesLlm
+from blacki.models.openai.responses import OpenAIResponsesLlm
 
 
 class AgentConfigLike(Protocol):

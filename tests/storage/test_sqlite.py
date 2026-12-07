@@ -3,7 +3,7 @@
 
 from pathlib import Path
 
-from blacki.storage.sqlite import create_connection
+from blacki.core.storage.sqlite import create_connection
 
 
 class TestCreateConnection:

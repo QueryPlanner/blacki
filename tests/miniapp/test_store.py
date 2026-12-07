@@ -4,8 +4,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from blacki.miniapp.catalog import BUILTIN_PAGES
-from blacki.miniapp.store import (
+from blacki.surfaces.miniapp.catalog import BUILTIN_PAGES
+from blacki.surfaces.miniapp.store import (
     CARD_TTL_DAYS,
     MAX_AGENT_PAGES,
     MAX_VERSIONS,

@@ -8,16 +8,16 @@ from unittest.mock import AsyncMock, create_autospec, patch
 
 import pytest
 
-from blacki.storage.sqlite import create_connection
-from blacki.telegram import TelegramConfig
-from blacki.telegram.access import (
+from blacki.core.storage.sqlite import create_connection
+from blacki.surfaces.telegram import TelegramConfig
+from blacki.surfaces.telegram.access import (
     TelegramAccessStorage,
     TelegramIdentity,
     get_telegram_access_storage,
 )
-from blacki.telegram.api import TelegramApiClient, TelegramApiError
-from blacki.telegram.bot import TelegramBot
-from blacki.telegram.types import Update
+from blacki.surfaces.telegram.api import TelegramApiClient, TelegramApiError
+from blacki.surfaces.telegram.bot import TelegramBot
+from blacki.surfaces.telegram.types import Update
 
 
 @pytest.fixture
@@ -169,7 +169,7 @@ async def test_open_mode_identity_recording_and_fallbacks(
 
     bot.access_storage = None
     with patch(
-        "blacki.telegram.bot.get_telegram_access_storage",
+        "blacki.surfaces.telegram.bot.get_telegram_access_storage",
         side_effect=RuntimeError("storage is not initialized"),
     ):
         assert await bot._authorize_update(_update("normal message")) is True

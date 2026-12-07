@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from blacki.wiki.history import list_history, read_history, search_history
+from blacki.features.wiki.history import list_history, read_history, search_history
 
 OWNER_CHAT = "telegram-chat-12"
 
