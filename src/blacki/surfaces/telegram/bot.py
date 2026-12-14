@@ -30,7 +30,7 @@ from blacki.features.reminders.context import reminder_turn
 from blacki.features.reminders.storage import Reminder
 from blacki.features.wiki.pages import MEMORY_PATH, Page
 from blacki.features.wiki.storage import WikiStore
-from blacki.features.wiki.tools import WikiTurn, wiki_turn
+from blacki.features.wiki.tools import WikiTurn, obsidian_read, wiki_turn
 from blacki.models.inference import (
     InferenceProfile,
     inference_profile_from_environment,
@@ -1005,11 +1005,16 @@ class TelegramBot:
         locator = self._build_session_identity(
             chat_id=str(message.chat.id), message_thread_id=message.message_thread_id
         )
-        return self._private_wiki_turn(
+        turn = self._private_wiki_turn(
             message.chat.id,
             locator,
             message_id=None if _is_forwarded(message) else message.message_id,
         )
+        if turn is not None:
+            turn.obsidian_requested = bool(
+                re.search(r"\bobsidian(?:_read)?\b", message.text or "", re.IGNORECASE)
+            )
+        return turn
 
     def _private_wiki_turn(
         self,
@@ -1512,6 +1517,23 @@ class TelegramBot:
         """Handle a command message."""
         chat_id = message.chat.id
         thread_id = message.message_thread_id
+        if command.strip() == "/obsidian":
+            turn = self._wiki_message_turn(message)
+            if turn is None or turn.obsidian() is None:
+                return
+            with wiki_turn(turn):
+                result = await obsidian_read()
+            reply = "Obsidian unavailable. Check /memory on and the MCP server."
+            if result["status"] == "ok":
+                count = len(result["data"]["items"])
+                reply = f"Obsidian connected. Notes on the first page: {count}."
+            await self.api.send_message(
+                chat_id=chat_id,
+                text=reply,
+                message_thread_id=thread_id,
+                parse_mode=None,
+            )
+            return
         if command.split(maxsplit=1)[0] == "/memory":
             await self._handle_memory_command(message, command)
             return

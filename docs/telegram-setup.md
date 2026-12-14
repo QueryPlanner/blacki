@@ -350,3 +350,21 @@ your private chat history. Otherwise, Blacki sends the saved reminder text.
 Original chat transcripts and session events keep their normal retention.
 Wiki tool calls and results are stored with them, but they are not searchable
 through past-session search.
+
+### Obsidian
+
+With the [optional reader](base-infra/environment-variables.md#optional-obsidian-reader)
+configured, send `/obsidian` in the owner's private chat. Blacki asks the MCP
+server to list notes and replies with the first page's count. This check skips
+the model and keeps note names out of the reply and session history.
+
+To use the reader, mention **Obsidian** in each typed request, for example
+“Search Obsidian for my travel plans” or “List headings in my Obsidian note
+Trips.md”. Blacki can list, search and read notes, including one section at a
+time. Note content returned to the model can appear in private session history
+and operator traces. Avoid requesting sensitive notes.
+
+Forwarded messages, reminders, groups and other accounts cannot use the reader.
+The host serving the vault must be awake and connected. An unavailable server
+does not block ordinary chats. The built-in wiki still handles memory and edits.
+There is no automatic sync or import. Pausing memory also pauses Obsidian.

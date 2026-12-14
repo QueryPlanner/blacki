@@ -206,6 +206,23 @@ to disable it for the deployment. Users can pause it with `/memory off`. The wik
 `tools.db` or the configured `SQLITE_PATH`. Past session search reads the
 Telegram ADK SQLite database. [Telegram setup](../telegram-setup.md#private-wiki)
 
+### Optional Obsidian reader
+
+Configure these three secrets together in the GitHub `production` environment
+or inject them into the agent process locally. Leave them unset to omit the
+integration. The agent must be able to reach the private HTTPS endpoint over
+Tailscale. Use a read-only server credential where available.
+
+| Variable | Purpose |
+| --- | --- |
+| `OBSIDIAN_MCP_OWNER_ID` | Numeric Telegram user ID of the one permitted owner |
+| `OBSIDIAN_MCP_URL` | Streamable HTTP URL such as `https://mac.example.ts.net/mcp` |
+| `OBSIDIAN_MCP_TOKEN` | Bearer token, without the `Bearer` prefix |
+
+The endpoint must provide `wiki_read` returning one JSON text block with
+`items` for lists, searches and outlines, or `text` for note windows.
+[Check the connection in Telegram](../telegram-setup.md#obsidian).
+
 ## OpenSandbox
 
 | Variable | Default | Purpose |
