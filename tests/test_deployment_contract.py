@@ -526,17 +526,8 @@ def test_production_deployment_serializes_host_bind_secret() -> None:
     assert 'HOST_BIND_IP="$DEPLOY_HOST_BIND_IP"' in deploy_script
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "TELEGRAM_ACCESS_CODE",
-        "OBSIDIAN_MCP_OWNER_ID",
-        "OBSIDIAN_MCP_URL",
-        "OBSIDIAN_MCP_TOKEN",
-    ],
-)
-def test_production_deployment_serializes_telegram_secrets(name: str) -> None:
-    """Both the workflow and Compose writer must pass through each secret."""
+def test_production_deployment_serializes_telegram_access_code() -> None:
+    """The Telegram access-control secret must reach the remote Compose environment."""
     workflow = _load_yaml(".github/workflows/docker-publish.yml")
     deploy_step = next(
         step
@@ -548,8 +539,10 @@ def test_production_deployment_serializes_telegram_secrets(name: str) -> None:
     writer_end = deploy_script.index("printf '%s' \"$GH_TOKEN\"")
     writer_names = deploy_script[writer_start:writer_end].split()
 
-    assert deploy_step["env"][name] == "${{ secrets." + name + " }}"
-    assert name in writer_names
+    assert deploy_step["env"]["TELEGRAM_ACCESS_CODE"] == (
+        "${{ secrets.TELEGRAM_ACCESS_CODE }}"
+    )
+    assert "TELEGRAM_ACCESS_CODE" in writer_names
 
 
 def test_production_deployment_shell_is_valid_bash() -> None:

@@ -351,20 +351,69 @@ Original chat transcripts and session events keep their normal retention.
 Wiki tool calls and results are stored with them, but they are not searchable
 through past-session search.
 
-### Obsidian
+### Owner-only MCP connections
 
-With the [optional reader](base-infra/environment-variables.md#optional-obsidian-reader)
-configured, send `/obsidian` in the owner's private chat. Blacki asks the MCP
-server to list notes and replies with the first page's count. This check skips
-the model and keeps note names out of the reply and session history.
+One Telegram account can manage private MCP servers. The bot checks the
+numeric sender and private chat ID against a separate operator record.
+An access code, an existing wiki or being the first person to message the bot
+does not grant this permission. Other users get no MCP menu, response or
+tools. Groups, forwarded messages and scheduled turns cannot use MCP.
 
-To use the reader, mention **Obsidian** in each typed request, for example
-“Search Obsidian for my travel plans” or “List headings in my Obsidian note
-Trips.md”. Blacki can list, search and read notes, including one section at a
-time. Note content returned to the model can appear in private session history
-and operator traces. Avoid requesting sensitive notes.
+| Private chat command | What happens |
+| --- | --- |
+| `/mcp` | Show saved connections and the number of tools enabled for each. |
+| `/mcp add research https://host.example.ts.net/mcp` | Register a new server with no tools enabled. |
+| `/mcp tools research` | Discover tools and show which are enabled. |
+| `/mcp enable research lookup` | Approve that specific tool after discovery. |
+| `/mcp disable research lookup` | Revoke the tool locally, even while the server is offline. |
+| `/mcp disconnect research` | Stop using the connection and retain its settings. |
+| `/mcp connect research` | Resume access to the previously approved tools. |
+| `/mcp test research` | Check live connectivity. |
 
-Forwarded messages, reminders, groups and other accounts cannot use the reader.
-The host serving the vault must be awake and connected. An unavailable server
-does not block ordinary chats. The built-in wiki still handles memory and edits.
-There is no automatic sync or import. Pausing memory also pauses Obsidian.
+Connect and disconnect change a saved switch. Use test to verify network
+access. Name the server in each typed request, for example “Use research to
+look up this paper”. The assistant can inspect approved schemas and call
+enabled tools with JSON arguments. Only enable tools you trust. Some can
+change external data. Disconnecting blocks new calls and cannot undo a
+request that already reached a server. Pausing memory also pauses MCP reads
+and tool calls.
+
+Only use trusted Streamable HTTP servers. Supported addresses are HTTPS
+machine names under `.ts.net` or a direct Tailscale IPv4 address with an
+explicit port over HTTP, both with path `/mcp`. The latter requires a working
+Tailscale route and a listener restricted to the private tunnel. Restrict
+access on each server separately. Never enter credentials in Telegram.
+Blacki sends no bearer token and follows no redirects.
+
+#### Obsidian
+
+Register the read-only wiki server as `obsidian` and enable only `wiki_read`.
+The integration filters out all other tools for this name. Send `/obsidian`
+or `/mcp test obsidian` to check the first page's note count without sending
+titles to the model. Ask “Search Obsidian for travel plans” or “List headings
+in my Obsidian note Trips.md” to use the separate `obsidian_read` tool.
+Note contents requested this way can enter the model, private session history
+and operator traces. The built-in wiki still handles memory and edits.
+There is no automatic import or sync.
+
+#### One-time host setup
+
+The operator creates a private `mcp.db` beside `wiki.db` on the persistent
+volume. The default location inside the agent container is `/app/src/.adk`.
+Use the verified owner's numeric Telegram ID. For example, from the project
+directory with the agent running, replace the example ID before running this
+once. Provisioning refuses to replace an existing file.
+
+```sh
+docker compose exec -T agent python - <<'PY'
+from pathlib import Path
+from blacki.features.mcp.registry import Registry
+
+Registry(Path("/app/src/.adk/mcp.db"), 123456789).provision()
+PY
+```
+
+The database stores the owner, aliases, URLs, connection state and enabled
+tool names. Keep its permissions private. Without it the bot ignores MCP
+commands and continues to use the existing wiki. No MCP environment variables
+or new GitHub secrets are required.
