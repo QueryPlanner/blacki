@@ -922,7 +922,7 @@ class TestTelegramBotLifecycle:
         assert "Fatal Telegram API error" in caplog.text
 
     @pytest.mark.parametrize("status", [400, 429])
-    async def test_polling_limits_retries_for_other_api_errors(
+    async def test_polling_survives_repeated_api_errors(
         self, caplog: Any, status: int
     ) -> None:
         bot, _, api = _make_bot()
@@ -933,10 +933,13 @@ class TestTelegramBotLifecycle:
             ]
         )
         bot._running = True
-        with patch("asyncio.sleep", AsyncMock()):
+        with (
+            patch("asyncio.sleep", autospec=True),
+            pytest.raises(asyncio.CancelledError),
+        ):
             await bot._polling_loop()
-        assert api.get_updates.await_count == 5
-        assert "Too many consecutive Telegram API errors" in caplog.text
+        assert api.get_updates.await_count == 6
+        assert "Telegram polling still failing" in caplog.text
 
     async def test_polling_recovers_after_prolonged_telegram_outage(
         self, caplog: pytest.LogCaptureFixture
@@ -984,7 +987,47 @@ class TestTelegramBotLifecycle:
         )
         assert "Telegram polling recovered after 14 consecutive errors" in caplog.text
 
-    async def test_polling_stops_after_consecutive_unexpected_errors(
+    async def test_polling_respects_telegram_retry_after_and_recovers(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        bot, _, _ = _make_bot(attach_api=False)
+        offsets = []
+
+        def receive(request: httpx.Request) -> httpx.Response:
+            offsets.append(json.loads(request.content)["offset"])
+            if len(offsets) == 1:
+                return httpx.Response(
+                    200, json={"ok": True, "result": [{"update_id": 7}]}
+                )
+            if len(offsets) <= 7:
+                return httpx.Response(
+                    429,
+                    json={
+                        "ok": False,
+                        "error_code": 429,
+                        "parameters": {"retry_after": 91},
+                    },
+                )
+            if len(offsets) == 8:
+                return httpx.Response(200, json={"ok": True, "result": []})
+            return httpx.Response(401)
+
+        bot.api._client = httpx.AsyncClient(transport=httpx.MockTransport(receive))
+        bot._running = True
+        try:
+            with (
+                patch("asyncio.sleep", autospec=True) as sleep,
+                caplog.at_level(logging.INFO),
+            ):
+                await bot._polling_loop()
+        finally:
+            await bot.stop()
+        assert offsets == [0] + [8] * 8
+        assert [c.args[0] for c in sleep.await_args_list] == [91] * 6
+        assert "Telegram polling recovered after 6" in caplog.text
+
+    async def test_polling_recovers_after_consecutive_unexpected_errors(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         bot, _, api = _make_bot()
@@ -993,14 +1036,19 @@ class TestTelegramBotLifecycle:
             TelegramApiError("bad gateway", error_code=502),
             *[RuntimeError("unexpected") for _ in range(4)],
             httpx.ReadTimeout("poll timed out"),
-            *[RuntimeError("unexpected") for _ in range(5)],
+            *[RuntimeError("private-url") for _ in range(5)],
+            asyncio.CancelledError(),
         ]
         api.get_updates = AsyncMock(side_effect=errors)
         bot._running = True
-        with patch("asyncio.sleep", AsyncMock()):
+        with (
+            patch("asyncio.sleep", autospec=True),
+            pytest.raises(asyncio.CancelledError),
+        ):
             await bot._polling_loop()
         assert api.get_updates.await_count == len(errors)
-        assert "Too many consecutive errors" in caplog.text
+        assert "Telegram polling still failing" in caplog.text
+        assert "private-url" not in caplog.text
 
 
 class TestTelegramBotEdgeCases:
