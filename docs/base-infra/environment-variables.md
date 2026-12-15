@@ -69,8 +69,32 @@ ALLOW_ORIGINS=["http://127.0.0.1","http://127.0.0.1:8080"]
     OPENAI_API_KEY=replace-me
     ```
 
-    Blacki calls OpenAI's Responses API directly with this key. Set
-    `ROOT_AGENT_MODEL` to one of these catalog ids:
+    **Workload identity** can replace both API keys. Configure an
+    [OIDC provider](https://developers.openai.com/api/docs/guides/workload-identity-federation/)
+    with an exact issuer, audience and subject. Map it to a project service
+    account restricted to Responses write access. Set the repository variables
+    `OPENAI_IDENTITY_PROVIDER_ID` and `OPENAI_SERVICE_ACCOUNT_ID` to its IDs.
+    Either variable suppresses both key values during deployment. Partial
+    configuration stops startup. Remove admin keys and custom OpenAI headers.
+
+    The host must refresh a signed JWT in
+    `~/.local/share/blacki-oidc/issued/token` before expiry. Keep any signing key
+    outside that directory and outside the checkout. Use owner-only permissions
+    with UID 1000. For example, publish a five-minute assertion every minute
+    by renaming a completed private file into place. Only the issued directory
+    is mounted read-only. For manual Compose deployments set `OPENAI_OIDC_SOURCE`
+    to its absolute path. Outside Compose, set `OPENAI_SUBJECT_TOKEN_FILE`
+    to the projected JWT path (default `/run/blacki-oidc/token`).
+
+    The SDK caches short-lived OpenAI access in memory. It rereads the JWT on
+    renewal. Blacki retries one rejected Responses request after invalidating
+    that cache. It never switches to a key. Test after rotation using a new
+    process and a Luna request. The isolated startup smoke test checks neither
+    token exchange nor model access. When rotating a signing key, upload both
+    public keys before switching signers and retire the old public key after
+    old assertions expire. Disable the mapping to stop new exchanges.
+
+    Set `ROOT_AGENT_MODEL` to one of these catalog ids:
 
     | Model id | Reasoning efforts |
     | --- | --- |

@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator
 from contextlib import closing
 from pathlib import Path
 from typing import Any
+from unittest.mock import create_autospec
 
 import httpx
 import pytest
@@ -20,6 +21,7 @@ from google.genai import types
 from openai import AsyncOpenAI
 
 from blacki.core.exceptions import (
+    ConfigurationError,
     ProviderAuthenticationError,
     ProviderError,
     ProviderPermissionError,
@@ -27,6 +29,9 @@ from blacki.core.exceptions import (
     ProviderRequestError,
     ProviderServerError,
 )
+from blacki.core.openai_identity import workload_identity
+from blacki.core.validation import validate_api_keys
+from blacki.models.factory import build_model
 from blacki.models.openai.items import StoredItem, item_metadata, stored_item
 from blacki.models.openai.request import OpenAIRequestError
 from blacki.models.openai.responses import (
@@ -902,3 +907,152 @@ async def test_standby_never_loops_or_bypasses_permission_denial(
     ):
         await _collect(llm, _request())
     assert len(srv.requests) == attempts and llm._api_key == KEY
+
+
+@pytest.fixture
+def projected_token(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    token = tmp_path / "token"
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("ROOT_AGENT_MODEL", raising=False)
+    monkeypatch.setenv("OPENAI_IDENTITY_PROVIDER_ID", "provider-test")
+    monkeypatch.setenv("OPENAI_SERVICE_ACCOUNT_ID", "user-test")
+    monkeypatch.setenv("OPENAI_SUBJECT_TOKEN_FILE", str(token))
+    return token
+
+
+@pytest.mark.parametrize(
+    "missing", ["OPENAI_IDENTITY_PROVIDER_ID", "OPENAI_SERVICE_ACCOUNT_ID"]
+)
+def test_partial_identity_cannot_fall_back(
+    projected_token: Path, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", KEY)
+    monkeypatch.delenv(missing)
+    with pytest.raises(ConfigurationError, match=missing):
+        build_model()
+
+
+@pytest.mark.parametrize("conflict", ["OPENAI_CUSTOM_HEADERS", "OPENAI_ADMIN_KEY"])
+def test_reject_identity_overrides(
+    projected_token: Path, monkeypatch: pytest.MonkeyPatch, conflict: str
+) -> None:
+    monkeypatch.setenv(conflict, "override")
+    with pytest.raises(ConfigurationError, match="Remove custom"):
+        validate_api_keys()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"api_key": KEY}, {"standby_key": KEY}, {"base_url": "https://example.org"}],
+)
+def test_identity_requires_direct_endpoint_and_no_keys(
+    projected_token: Path, kwargs: dict[str, Any]
+) -> None:
+    with pytest.raises(ValueError, match="OpenAI endpoint"):
+        OpenAIResponsesLlm(model="gpt-6-luna", identity=workload_identity(), **kwargs)
+
+
+@pytest.mark.parametrize("fail_again", [True, False])
+async def test_identity_uses_cached_access_and_renews_only_rejected_request(
+    projected_token: Path, monkeypatch: pytest.MonkeyPatch, fail_again: bool
+) -> None:
+    validate_api_keys()
+    monkeypatch.setenv("OPENAI_API_KEY", "unused-primary")
+    monkeypatch.setenv("OPENAI_API_KEY_STANDBY", "unused-standby")
+    model = build_model()
+    assert isinstance(model, OpenAIResponsesLlm)
+    assert model.model == "gpt-6-luna" and not model._api_key and not model._standby_key
+    projected_token.write_text("signed-one")
+    exchanged: list[str] = []
+    delivered: list[str] = []
+
+    def exchange(self: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://auth.openai.com/oauth/token"
+        payload = json.loads(request.content)
+        assert payload["identity_provider_id"] == "provider-test"
+        assert payload["service_account_id"] == "user-test"
+        exchanged.append(payload["subject_token"])
+        return _json_reply(
+            {"access_token": f"access-{len(exchanged)}", "expires_in": 3600}
+        )
+
+    async def deliver(
+        self: httpx.AsyncHTTPTransport, request: httpx.Request
+    ) -> httpx.Response:
+        assert str(request.url) == "https://api.openai.com/v1/responses"
+        assert json.loads(request.content)["model"] == "gpt-6-luna"
+        delivered.append(request.headers["authorization"])
+        if len(delivered) == 2 or (len(delivered) == 3 and fail_again):
+            return _error_reply(
+                401, code="invalid_token", message="private-provider-text"
+            )
+        return _json_reply(
+            {**_response([MESSAGE_ITEM]), "model": "gpt-6-luna", "usage": None}
+        )
+
+    monkeypatch.setattr(
+        httpx.HTTPTransport,
+        "handle_request",
+        create_autospec(
+            httpx.HTTPTransport.handle_request, spec_set=True, side_effect=exchange
+        ),
+    )
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport,
+        "handle_async_request",
+        create_autospec(
+            httpx.AsyncHTTPTransport.handle_async_request,
+            spec_set=True,
+            side_effect=deliver,
+        ),
+    )
+    await model.verify_chat_model("gpt-6-luna")
+    fresh = projected_token.with_suffix(".next")
+    fresh.write_text("signed-two")
+    fresh.replace(projected_token)
+    if fail_again:
+        with pytest.raises(ProviderAuthenticationError, match="workload_identity"):
+            await _collect(model, _request())
+    else:
+        assert (await _collect(model, _request()))[0].content
+        await model.verify_chat_model("gpt-6-luna")
+    assert exchanged == ["signed-one", "signed-two"]
+    assert delivered == ["Bearer access-1", "Bearer access-1", "Bearer access-2"] + (
+        [] if fail_again else ["Bearer access-2"]
+    )
+    redacted = repr(model) + model.model_dump_json()
+    assert all(
+        x not in redacted for x in ("access-", "signed-", "unused-", "provider-test")
+    )
+
+
+@pytest.mark.parametrize(
+    "failure", ["missing", "empty", "denied", "transport", "invalid"]
+)
+async def test_workload_failure_is_redacted_without_key_retry(
+    projected_token: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    if failure != "missing":
+        projected_token.write_text("" if failure == "empty" else "private-assertion")
+    model = build_model()
+    assert isinstance(model, OpenAIResponsesLlm)
+    reply = create_autospec(httpx.HTTPTransport.handle_request, spec_set=True)
+    if failure == "transport":
+        reply.side_effect = httpx.ConnectError("private-assertion")
+    else:
+        reply.return_value = _json_reply(
+            {"error": "invalid_grant", "error_description": "private-assertion"},
+            400 if failure == "denied" else 200,
+        )
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", reply)
+    send = create_autospec(httpx.AsyncHTTPTransport.handle_async_request, spec_set=True)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    with pytest.raises(ProviderAuthenticationError, match="workload_identity") as error:
+        await model.verify_chat_model("gpt-6-luna")
+    assert "private-assertion" not in str(error.value) + caplog.text
+    assert reply.call_count == (0 if failure in {"missing", "empty"} else 1)
+    send.assert_not_called()

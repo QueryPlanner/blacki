@@ -523,11 +523,22 @@ def test_production_deployment_serializes_host_bind_secret() -> None:
 
     assert deploy_step["env"]["HOST_BIND_IP"] == "${{ secrets.HOST_BIND_IP }}"
     assert "HOST_BIND_IP" in writer_names
-    assert (
-        deploy_step["env"]["OPENAI_API_KEY_STANDBY"]
-        == "${{ secrets.OPENAI_API_KEY_STANDBY }}"
+    for name in ("OPENAI_IDENTITY_PROVIDER_ID", "OPENAI_SERVICE_ACCOUNT_ID"):
+        assert deploy_step["env"][name] == "${{ vars." + name + " }}"
+        assert name in writer_names
+    for name in ("OPENAI_API_KEY", "OPENAI_API_KEY_STANDBY"):
+        assert deploy_step["env"][name] == (
+            "${{ !vars.OPENAI_IDENTITY_PROVIDER_ID && !vars.OPENAI_SERVICE_ACCOUNT_ID "
+            "&& secrets." + name + " || '' }}"
+        )
+        assert name in writer_names
+    assert 'identity_dir="$HOME/.local/share/blacki-oidc/issued"' in deploy_script
+    assert deploy_script.index('! -s "$identity_dir/token"') < deploy_script.index(
+        "SMOKE_STARTED=true"
     )
-    assert "OPENAI_API_KEY_STANDBY" in writer_names
+    assert _load_yaml("compose.prod.yaml")["services"]["agent"]["volumes"] == [
+        "${OPENAI_OIDC_SOURCE:-empty-oidc}:/run/blacki-oidc:ro"
+    ]
     assert 'HOST_BIND_IP="$DEPLOY_HOST_BIND_IP"' in deploy_script
 
 

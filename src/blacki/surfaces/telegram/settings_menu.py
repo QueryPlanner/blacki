@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING
 
 from blacki.core.exceptions import ProviderError
+from blacki.core.openai_identity import openai_configured
 from blacki.core.storage.preferences import (
     PreferenceConflictError,
     get_preferences_storage,
@@ -34,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 _MODEL_USAGE = "Use /model <model-id> or /model default."
 _OPENAI_NOT_CONFIGURED = (
-    "OpenAI is not configured. Set OPENAI_API_KEY before selecting an OpenAI model."
+    "OpenAI is not configured. Configure workload identity or OPENAI_API_KEY."
 )
 _OPENAI_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}")
 
@@ -184,7 +185,7 @@ class SettingsMenu:
     ) -> tuple[str | None, InferenceProfile | None]:
         if not _OPENAI_MODEL_ID.fullmatch(selected):
             return f"Enter an OpenAI model ID. {_MODEL_USAGE}", None
-        if not os.getenv("OPENAI_API_KEY", "").strip():
+        if not openai_configured():
             return _OPENAI_NOT_CONFIGURED, None
         adapter = self._openai_model()
         if adapter is None:
@@ -207,7 +208,7 @@ class SettingsMenu:
                 )
             return (
                 f"Blacki could not verify {selected} with OpenAI. "
-                "Check the API key or try again.",
+                "Check model access or try again.",
                 None,
             )
         updates["verified_openai_model"] = selected

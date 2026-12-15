@@ -754,7 +754,11 @@ class TestTelegramBotMessageHandling:
 
     @pytest.mark.parametrize(
         ("code", "notice"),
-        [("expired_secret_key", "expired"), ("invalid_api_key", "rejected")],
+        [
+            ("expired_secret_key", "expired"),
+            ("invalid_api_key", "rejected"),
+            ("workload_identity", "renew model access"),
+        ],
     )
     async def test_provider_auth_failure_is_actionable_and_topic_scoped(
         self, code: str, notice: str, caplog: pytest.LogCaptureFixture

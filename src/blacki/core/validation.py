@@ -8,6 +8,7 @@ from .exceptions import (
     MissingAPIKeyError,
     TelegramAuthError,
 )
+from .openai_identity import openai_configured
 
 
 def validate_telegram_token(token: str | None) -> None:
@@ -21,8 +22,8 @@ def validate_telegram_token(token: str | None) -> None:
 
 
 def validate_api_keys() -> None:
-    """Validate that at least one LLM API key is configured."""
-    if not os.getenv("OPENAI_API_KEY") and not os.getenv("GOOGLE_API_KEY"):
+    """Validate that at least one model credential is configured."""
+    if not openai_configured() and not os.getenv("GOOGLE_API_KEY"):
         raise MissingAPIKeyError()
 
 
