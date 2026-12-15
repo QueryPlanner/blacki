@@ -52,7 +52,11 @@ def build_model() -> str | OpenAIResponsesLlm:
                 entry.id,
             )
         logger.info("Using OpenAI model: %s", entry.id)
-        return OpenAIResponsesLlm(model=entry.id, api_key=api_key)
+        return OpenAIResponsesLlm(
+            model=entry.id,
+            api_key=api_key,
+            standby_key=os.getenv("OPENAI_API_KEY_STANDBY", ""),
+        )
 
     if model_name.lower().startswith(_NATIVE_GEMINI_PREFIXES):
         return model_name

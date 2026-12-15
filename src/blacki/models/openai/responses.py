@@ -78,6 +78,7 @@ class OpenAIResponsesLlm(BaseLlm):
     """
 
     _api_key: str = PrivateAttr()
+    _standby_key: str = PrivateAttr()
     _base_url: str = PrivateAttr()
     _timeout_seconds: float = PrivateAttr()
     _max_retries: int = PrivateAttr()
@@ -90,6 +91,7 @@ class OpenAIResponsesLlm(BaseLlm):
         model: str,
         *,
         api_key: str,
+        standby_key: str = "",
         base_url: str = DEFAULT_BASE_URL,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         max_retries: int = DEFAULT_MAX_RETRIES,
@@ -107,6 +109,7 @@ class OpenAIResponsesLlm(BaseLlm):
             raise ValueError("OpenAI max_retries must be non-negative.")
 
         self._api_key = key
+        self._standby_key = standby_key.strip()
         self._base_url = base_url.rstrip("/")
         self._timeout_seconds = float(timeout_seconds)
         self._max_retries = int(max_retries)
@@ -191,9 +194,7 @@ class OpenAIResponsesLlm(BaseLlm):
         )
         async with self._create_client(timeout_seconds=10.0, max_retries=0) as client:
             with _provider_errors():
-                payload = await client.responses.create(
-                    **request.create_kwargs(stream=False)
-                )
+                payload = await self._send(client, request, stream=False)
                 response = response_to_llm_response(
                     payload.model_dump(exclude_none=True, mode="json"), model=model_id
                 )
@@ -250,9 +251,7 @@ class OpenAIResponsesLlm(BaseLlm):
 
         with _provider_errors():
             try:
-                return await client.responses.create(
-                    **request.create_kwargs(stream=stream)
-                )
+                return await self._send(client, request, stream=stream)
             except openai.BadRequestError as exc:
                 if not _rejects_reasoning(exc, request):
                     raise
@@ -265,9 +264,29 @@ class OpenAIResponsesLlm(BaseLlm):
             retry = build_responses_request(
                 llm_request, model=model, replay_reasoning=False
             )
-            result = await client.responses.create(**retry.create_kwargs(stream=stream))
+            result = await self._send(client, retry, stream=stream)
             self._reasoning_downgraded.add(downgrade_key)
             return result
+
+    async def _send(
+        self, client: AsyncOpenAI, request: ResponsesRequest, *, stream: bool
+    ) -> Any:
+        """Retry only a rejected request, never an agent turn or an open stream."""
+        kwargs = request.create_kwargs(stream=stream)
+        try:
+            return await client.responses.create(**kwargs)
+        except openai.AuthenticationError:
+            standby = self._standby_key
+            if not standby or standby == client.api_key:
+                raise
+        # The SDK copy shares the original client's transport and lifetime.
+        logger.warning(
+            "OpenAI rejected the primary credential. Trying the standby key."
+        )
+        result = await client.with_options(api_key=standby).responses.create(**kwargs)
+        # Promote only on success. Concurrent calls may have already switched.
+        self._api_key = standby
+        return result
 
     async def _after_final_response(self, response: LlmResponse, *, model: str) -> None:
         """Record usage and estimated cost for one final response.

@@ -101,6 +101,17 @@ def test_blank_model_is_treated_as_unset(monkeypatch: pytest.MonkeyPatch) -> Non
     assert build_model() == "gemini-2.5-flash"
 
 
+def test_factory_keeps_standby_credential_private(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "first-key")
+    monkeypatch.setenv("OPENAI_API_KEY_STANDBY", "second-key")
+    model = build_model()
+    assert isinstance(model, OpenAIResponsesLlm)
+    assert model._standby_key == "second-key"
+    assert "second-key" not in str(model.model_dump())
+
+
 def test_unset_model_defaults_to_luna_when_openai_key_is_set(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

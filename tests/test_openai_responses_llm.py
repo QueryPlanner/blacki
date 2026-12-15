@@ -227,6 +227,7 @@ def _llm(
     captures: list[tuple[float, int]] | None = None,
     max_retries: int = 0,
     model: str = MODEL,
+    standby_key: str = "",
     ledger_path: Path | None = None,
 ) -> OpenAIResponsesLlm:
     def factory(timeout: float, retries: int) -> AsyncOpenAI:
@@ -246,6 +247,7 @@ def _llm(
     return OpenAIResponsesLlm(
         model,
         api_key=KEY,
+        standby_key=standby_key,
         max_retries=max_retries,
         client_factory=factory,
         ledger_path=ledger_path,
@@ -859,3 +861,44 @@ async def test_client_closure_and_missing_usage(tmp_path: Path) -> None:
     )
     await llm._after_final_response(LlmResponse(partial=False), model=MODEL)
     assert not (tmp_path / "c.db").exists()
+
+
+@pytest.mark.parametrize("mode", ["normal", "stream", "verify"])
+async def test_same_model_standby_after_rejected_key(
+    mode: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    final = _response([MESSAGE_ITEM])
+    final["model"] = "gpt-6-luna"
+    success = (
+        _sse_reply(_stream_turn(final)) if mode == "stream" else _json_reply(final)
+    )
+    srv = _Server(_error_reply(401, code="expired_secret_key"), success)
+    llm = _llm(srv, model="gpt-6-luna", standby_key=" second-key ")
+    if mode == "verify":
+        await llm.verify_chat_model("gpt-6-luna")
+    else:
+        await _collect(llm, _request(), stream=mode == "stream")
+    assert srv.bodies[0] == srv.bodies[1]
+    assert srv.bodies[1]["model"] == "gpt-6-luna"
+    assert [req.headers["authorization"] for req in srv.requests] == [
+        f"Bearer {KEY}",
+        "Bearer second-key",
+    ]
+    assert llm._api_key == "second-key"
+    assert "second-key" not in caplog.text + repr(llm) + str(llm.model_dump())
+
+
+@pytest.mark.parametrize(
+    ("status", "standby", "attempts"),
+    [(401, KEY, 1), (401, "other", 2), (403, "other", 1)],
+)
+async def test_standby_never_loops_or_bypasses_permission_denial(
+    status: int, standby: str, attempts: int
+) -> None:
+    srv = _Server(*[_error_reply(status, code="denied") for _ in range(attempts)])
+    llm = _llm(srv, model="gpt-6-luna", standby_key=standby)
+    with pytest.raises(
+        ProviderAuthenticationError if status == 401 else ProviderPermissionError
+    ):
+        await _collect(llm, _request())
+    assert len(srv.requests) == attempts and llm._api_key == KEY
