@@ -4,6 +4,7 @@ import logging
 from typing import Any
 
 import httpx
+from pydantic import ValidationError
 
 from .types import BotCommand, Message, ParseMode, ReplyMarkup, TelegramResponse, Update
 
@@ -228,7 +229,17 @@ class TelegramApiClient:
             else self.timeout
         )
         result = await self._request("getUpdates", params, timeout=request_timeout)
-        return [Update.model_validate(u) for u in result]
+        updates = []
+        for raw in result:
+            try:
+                updates.append(Update.model_validate(raw))
+            except ValidationError:
+                # A new or malformed payload must not poison an entire poll.
+                # Keep a valid envelope ID so polling can advance past it.
+                logger.warning("Skipped malformed Telegram update")
+                if isinstance(raw, dict) and type(raw.get("update_id")) is int:
+                    updates.append(Update(update_id=raw["update_id"]))
+        return updates
 
     async def send_message(
         self,
