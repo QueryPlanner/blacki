@@ -225,8 +225,11 @@ async def test_start_telegram_bot_skips_when_unconfigured(server: Any) -> None:
 
 @pytest.mark.parametrize("scheduler_fails", [False, True])
 async def test_start_telegram_bot_starts_polling_and_tolerates_scheduler_failure(
-    server: Any, scheduler_fails: bool
+    server: Any, scheduler_fails: bool, tmp_path: Any
 ) -> None:
+    from blacki.container import AppContainer
+
+    server._container = await AppContainer.create(tmp_path / "telegram.db")
     server.env.telegram_enabled = True
     cast(Any, server.env).is_telegram_configured = True
     server.env.telegram_bot_token = "test-token"  # noqa: S105
@@ -247,6 +250,8 @@ async def test_start_telegram_bot_starts_polling_and_tolerates_scheduler_failure
     ):
         await server._start_telegram_bot()
 
+    await server._container.close()
+    server._container = None
     assert server._telegram_bot is bot
     create_agent.assert_called_once_with(include_user_scoped_tools=True)
     create_app.assert_called_once_with(telegram_agent)

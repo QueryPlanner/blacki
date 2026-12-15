@@ -45,6 +45,7 @@ from .access import TelegramAccessStorage, TelegramIdentity, get_telegram_access
 from .album_buffer import AlbumBuffer, _BufferedAlbum
 from .api import TelegramApiClient, TelegramApiError
 from .formatting import escape_markdown_plain, format_for_telegram
+from .inbox import TelegramInbox
 from .progress_callbacks import clear_telegram_progress_for_conversation
 from .settings_menu import SettingsMenu
 from .streaming import split_long_message
@@ -279,6 +280,7 @@ class TelegramBot:
         voice_transcriber: VoiceTranscriber | None = None,
         gmail_oauth_service: GmailOAuthService | None = None,
         wiki_store: WikiStore | None = None,
+        inbox: TelegramInbox | None = None,
     ) -> None:
         self.config = config
         self.runtime = runtime
@@ -286,6 +288,11 @@ class TelegramBot:
         self.gmail_oauth_service = gmail_oauth_service
         self.access_storage = access_storage
         self.wiki_store = wiki_store
+        self._inbox = inbox
+        self._bot_id = hashlib.sha256(
+            (config.telegram_bot_token or "").partition(":")[0].encode()
+        ).hexdigest()
+        self._dispatched: set[int] = set()
         self._voice_transcriber = (
             voice_transcriber or CloudflareWhisperTranscriber.from_environment()
         )
@@ -327,6 +334,8 @@ class TelegramBot:
             return
         logger.info("Starting Telegram bot polling...")
         self._running = True
+        if self._inbox is not None:
+            await self._inbox.recover(self._bot_id)
         await self._register_commands()
         self._polling_task = asyncio.create_task(self._polling_loop())
         logger.info("Telegram bot started successfully")
@@ -483,20 +492,30 @@ class TelegramBot:
         while self._running:
             retry_after = 0
             try:
+                if self._inbox is not None:
+                    for pending in await self._inbox.pending(self._bot_id):
+                        if pending.update_id not in self._dispatched:
+                            self._dispatched.add(pending.update_id)
+                            self._spawn_background(
+                                self._dispatch_pending(self._inbox, pending)
+                            )
                 updates = await self.api.get_updates(
                     offset=offset,
                     timeout=POLLING_TIMEOUT,
                     allowed_updates=["message", "callback_query"],
                 )
+                for update in updates:
+                    if self._inbox is None:
+                        self._spawn_background(self._safe_handle_update(update))
+                    else:
+                        await self._admit_update(self._inbox, update)
+                    offset = update.update_id + 1
                 if consecutive_errors:
                     logger.info(
                         "Telegram polling recovered after %d consecutive errors",
                         consecutive_errors,
                     )
                 consecutive_errors = 0
-                for update in updates:
-                    offset = update.update_id + 1
-                    self._spawn_background(self._safe_handle_update(update))
                 continue
             except asyncio.CancelledError:
                 raise
@@ -531,11 +550,52 @@ class TelegramBot:
                 )
             await asyncio.sleep(max(retry_after, min(5 * consecutive_errors, 60)))
 
+    async def _admit_update(self, inbox: TelegramInbox, update: Update) -> None:
+        try:
+            if update.message and (update.message.text or "").startswith("/start"):
+                # Login passphrases must never enter the durable inbox.
+                await self._safe_handle_update(update)
+            elif await self._authorize_update(update, admitting=True):
+                await inbox.admit(self._bot_id, update)
+        except (TelegramApiError, httpx.HTTPError) as exc:
+            # A blocked chat or expired callback can reject an access notice.
+            # Only a credential failure from getUpdates should stop polling.
+            logger.warning("Telegram access notice failed (%s)", type(exc).__name__)
+
+    async def _dispatch_pending(self, inbox: TelegramInbox, update: Update) -> None:
+        try:
+            await inbox.dispatch(
+                self._bot_id,
+                update,
+                self._handle_authorized,
+                authorize=self._can_resume,
+            )
+        finally:
+            self._dispatched.discard(update.update_id)
+
+    async def _can_resume(self, update: Update) -> bool:
+        """Never replay the login flow for a saved event."""
+        if not self.config.access_control_enabled:
+            return True
+        callback = update.callback_query
+        message = callback.message if callback else update.message
+        if message is None or message.chat.type != ChatType.PRIVATE:
+            return False
+        sender = callback.from_user if callback else message.from_user
+        return bool(
+            sender
+            and sender.id == message.chat.id
+            and await self._get_access_storage().is_authorized(
+                sender.id, self._access_code_fingerprint()
+            )
+        )
+
     async def _safe_handle_update(self, update: Update) -> None:
         """Handle update concurrently and allow cancellation."""
-        if not await self._authorize_update(update):
-            return
+        if await self._authorize_update(update):
+            await self._handle_authorized(update)
 
+    async def _handle_authorized(self, update: Update) -> None:
         if update.callback_query:
             try:
                 await self._handle_callback_query(update.callback_query)
@@ -599,7 +659,9 @@ class TelegramBot:
     def _get_access_storage(self) -> TelegramAccessStorage:
         return self.access_storage or get_telegram_access_storage()
 
-    async def _authorize_update(self, update: Update) -> bool:
+    async def _authorize_update(
+        self, update: Update, *, admitting: bool = False
+    ) -> bool:
         """Allow only authenticated private Telegram traffic into the bot."""
         callback = update.callback_query
         message = (
@@ -645,6 +707,10 @@ class TelegramBot:
                 return False
             return await self._handle_new_user_start(message, sender, storage)
         except Exception:
+            if admitting:
+                # A storage outage is not an authorization decision. Let the
+                # polling loop back off without acknowledging this update.
+                raise
             logger.exception("Telegram access control failed closed")
             return False
 
