@@ -134,7 +134,8 @@ arguments, output, and repository files.
   `type=traces` for trace queries. [OpenObserve Search API](https://openobserve.ai/docs/reference/api/search/search/)
 - In a Telegram incident, check for polling errors, `Telegram access control
   failed closed`, voice transcription errors, and `Message turn superseded`.
-  Blacki retries transport failures, HTTP 408, and HTTP 5xx. Use `Telegram
+  Blacki retries polling failures with backoff and honors Telegram's retry
+  delay. HTTP 401 and 403 from Telegram stop polling. Use `Telegram
   polling still failing` to detect a prolonged retry streak. `Telegram polling
   recovered` marks the first successful poll, including an empty result.
   Compare `service_instance_id` to tell whether recovery followed a restart.
@@ -156,7 +157,7 @@ WHERE service_name = 'blacki'
   AND instrumentation_library_name = 'blacki.telegram.bot'
   AND (
     body LIKE '%stopping polling%'
-    OR body LIKE 'Too many consecutive Telegram API errors%'
+    OR body LIKE 'Telegram polling failed%'
     OR body LIKE 'Transient Telegram API error in polling loop%'
     OR body LIKE 'Telegram API error in polling loop%'
     OR body LIKE 'Telegram transport error in polling loop%'

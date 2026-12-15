@@ -480,9 +480,8 @@ class TelegramBot:
         """Long polling loop for updates."""
         offset = 0
         consecutive_errors = 0
-        consecutive_unexpected_errors = 0
-
         while self._running:
+            retry_after = 0
             try:
                 updates = await self.api.get_updates(
                     offset=offset,
@@ -494,7 +493,7 @@ class TelegramBot:
                         "Telegram polling recovered after %d consecutive errors",
                         consecutive_errors,
                     )
-                consecutive_errors = consecutive_unexpected_errors = 0
+                consecutive_errors = 0
                 for update in updates:
                     offset = update.update_id + 1
                     self._spawn_background(self._safe_handle_update(update))
@@ -502,7 +501,6 @@ class TelegramBot:
             except asyncio.CancelledError:
                 raise
             except _POLLING_TRANSPORT_ERRORS as exc:
-                consecutive_unexpected_errors = 0
                 logger.warning(
                     "Telegram transport error in polling loop: %s", type(exc).__name__
                 )
@@ -513,33 +511,16 @@ class TelegramBot:
                         "Fatal Telegram API error (status=%s), stopping polling", status
                     )
                     return
-                if status == 408 or (status is not None and 500 <= status < 600):
-                    consecutive_unexpected_errors = 0
-                    logger.warning(
-                        "Transient Telegram API error in polling loop: HTTP %d", status
-                    )
-                else:
-                    consecutive_unexpected_errors += 1
-                    if consecutive_unexpected_errors >= _POLLING_FAILURE_THRESHOLD:
-                        logger.error(
-                            "Too many consecutive Telegram API errors (%d), "
-                            "stopping polling (status=%s)",
-                            consecutive_unexpected_errors,
-                            status,
-                        )
-                        return
-                    logger.warning(
-                        "Telegram API error in polling loop (status=%s)", status
-                    )
-            except Exception:
-                consecutive_unexpected_errors += 1
-                logger.exception("Error in polling loop")
-                if consecutive_unexpected_errors >= _POLLING_FAILURE_THRESHOLD:
-                    logger.error(
-                        "Too many consecutive errors (%d), stopping polling",
-                        consecutive_unexpected_errors,
-                    )
-                    return
+                retry_after = exc.retry_after or 0
+                logger.warning(
+                    "Telegram polling failed (status=%s, retry_after=%s)",
+                    status,
+                    retry_after,
+                )
+            except Exception as exc:
+                # Unexpected errors can include temporary local storage failures.
+                # Never include the request URL (which embeds the bot token).
+                logger.error("Error in polling loop (%s)", type(exc).__name__)
 
             consecutive_errors += 1
             if consecutive_errors == _POLLING_FAILURE_THRESHOLD:
@@ -548,7 +529,7 @@ class TelegramBot:
                     "retrying",
                     consecutive_errors,
                 )
-            await asyncio.sleep(min(5 * consecutive_errors, 60))
+            await asyncio.sleep(max(retry_after, min(5 * consecutive_errors, 60)))
 
     async def _safe_handle_update(self, update: Update) -> None:
         """Handle update concurrently and allow cancellation."""

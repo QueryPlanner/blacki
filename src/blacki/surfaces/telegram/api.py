@@ -35,13 +35,17 @@ def _omit_none(params: dict[str, Any]) -> dict[str, Any]:
 def _raise_for_error_response(response: httpx.Response) -> None:
     if response.status_code < 400:
         return
+    delay = None
     try:
-        error_msg = response.json().get("description", response.text)
-    except Exception:
+        body = response.json()
+        error_msg = body.get("description", response.text)
+        delay = body.get("parameters", {}).get("retry_after")
+    except (ValueError, AttributeError):
         error_msg = response.text
     raise TelegramApiError(
         message=f"HTTP {response.status_code}: {error_msg}",
         error_code=response.status_code,
+        retry_after=delay if type(delay) is int and delay > 0 else None,
     )
 
 
