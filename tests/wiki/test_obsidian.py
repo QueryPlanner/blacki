@@ -279,6 +279,18 @@ async def test_only_owner_can_manage_even_with_a_valid_private_identity(
     assert "obsidian — connected" in (await reply(registry, "/mcp", memory=True) or "")
 
 
+async def test_obsidian_write_request_explains_the_local_policy(
+    store: WikiStore, registry: Registry, requests: list[dict[str, Any]]
+) -> None:
+    bot, api = _bot(store)
+    before = registry.servers()
+    await _send(bot, "/mcp enable obsidian write", 1)
+    text = api.send_message.call_args.kwargs["text"]
+    assert "read-only" in text and "wiki_read" in text
+    assert "/mcp tools obsidian" in text
+    assert not requests and registry.servers() == before
+
+
 async def test_owner_controls_persist_without_the_model(
     store: WikiStore,
     registry: Registry,
@@ -289,7 +301,7 @@ async def test_owner_controls_persist_without_the_model(
         [
             ("/mcp", "obsidian — connected (1 enabled)"),
             ("/mcp tools obsidian", "wiki_read — enabled"),
-            ("/mcp enable obsidian wiki_write", "Unknown tool"),
+            ("/mcp enable obsidian wiki_write", "read-only"),
             ("/mcp disable obsidian absent", "Tool is not enabled."),
             ("/mcp test obsidian", "first page: 2"),
             ("/mcp add bad https://untrusted.example/mcp", "Check the unique"),
@@ -332,6 +344,7 @@ async def test_generic_server_approved_tools_and_revocation(
         (f"add research {SECOND}", "Added research"),
         ("tools research", "details — disabled"),
         ("test research", "Available tools: 2"),
+        ("enable research missing", "Unknown tool. Check /mcp tools research."),
         ("enable research details", "Enabled details"),
     ]:
         assert expected in (await reply(registry, "/mcp " + cmd, memory=True) or "")
