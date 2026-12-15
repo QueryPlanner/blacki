@@ -54,6 +54,11 @@ async def reply(registry: Registry, command: str, *, memory: bool) -> str | None
                 registry.change, server, connected=server.connected, tools=remaining
             )
             return f"Disabled {rest[0]} on {name}."
+        if action == "enable" and name == "obsidian" and rest[0] != "wiki_read":
+            return (
+                "Blacki’s Obsidian connection is read-only. Only wiki_read is "
+                "supported. Use /mcp tools obsidian to check its status."
+            )
         if not server.connected or not memory:
             return "MCP paused. Check /memory on and /mcp connect <name>."
         if action == "test" and name == "obsidian" and server.permits("wiki_read"):
@@ -70,7 +75,7 @@ async def reply(registry: Registry, command: str, *, memory: bool) -> str | None
             return "\n".join(lines) or "No supported tools."
         tool = rest[0]
         if tool not in catalog:
-            return "Unknown tool. Check /mcp tools <name>."
+            return f"Unknown tool. Check /mcp tools {name}."
         tools = tuple(sorted({*server.tools, tool}))
         await asyncio.to_thread(registry.change, server, connected=True, tools=tools)
         return f"Enabled {tool} on {name}."
