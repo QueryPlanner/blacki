@@ -523,6 +523,11 @@ def test_production_deployment_serializes_host_bind_secret() -> None:
 
     assert deploy_step["env"]["HOST_BIND_IP"] == "${{ secrets.HOST_BIND_IP }}"
     assert "HOST_BIND_IP" in writer_names
+    assert (
+        deploy_step["env"]["OPENAI_API_KEY_STANDBY"]
+        == "${{ secrets.OPENAI_API_KEY_STANDBY }}"
+    )
+    assert "OPENAI_API_KEY_STANDBY" in writer_names
     assert 'HOST_BIND_IP="$DEPLOY_HOST_BIND_IP"' in deploy_script
 
 

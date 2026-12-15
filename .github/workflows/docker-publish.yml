@@ -105,6 +105,7 @@ jobs:
           # App secrets for .env generation
           AGENT_NAME: ${{ secrets.AGENT_NAME }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_API_KEY_STANDBY: ${{ secrets.OPENAI_API_KEY_STANDBY }}
           ROOT_AGENT_MODEL: ${{ secrets.ROOT_AGENT_MODEL }}
           TELEGRAM_ENABLED: ${{ secrets.TELEGRAM_ENABLED }}
           TELEGRAM_ACCESS_CODE: ${{ secrets.TELEGRAM_ACCESS_CODE }}
@@ -178,6 +179,7 @@ jobs:
             HOST_BIND_IP \
             AGENT_NAME \
             OPENAI_API_KEY \
+            OPENAI_API_KEY_STANDBY \
             ROOT_AGENT_MODEL \
             TELEGRAM_ENABLED \
             TELEGRAM_ACCESS_CODE \

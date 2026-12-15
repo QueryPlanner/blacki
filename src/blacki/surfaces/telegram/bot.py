@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 import httpx
 from google.genai import types
 
+from blacki.core.exceptions import ProviderAuthenticationError
 from blacki.core.identity import telegram_chat_id_for_health_user
 from blacki.core.storage.preferences import get_preferences_storage
 from blacki.features.health.service import (
@@ -2223,6 +2224,21 @@ class TelegramBot:
                 message_text=user_message,
             )
             logger.info("Sent ADK response to chat %s", chat_id)
+        except ProviderAuthenticationError as error:
+            logger.error(
+                "Model provider rejected the configured credential", exc_info=True
+            )
+            reason = (
+                "Blacki’s model API key has expired."
+                if error.code == "expired_secret_key"
+                else "The model provider rejected Blacki’s API key."
+            )
+            await self.api.send_message(
+                chat_id=chat_id,
+                message_thread_id=message_thread_id,
+                text=f"{reason} The operator must replace it. Keep keys out of chat.",
+                parse_mode=None,
+            )
         except EmptyModelResponseError:
             logger.exception("Empty model response after retry for chat %s", chat_id)
             await self.api.send_message(
@@ -2242,6 +2258,7 @@ class TelegramBot:
                     "❌ Sorry, I encountered an error processing your message\\. "
                     "Please try again\\."
                 ),
+                message_thread_id=message_thread_id,
                 parse_mode=ParseMode.MARKDOWN_V2,
             )
 

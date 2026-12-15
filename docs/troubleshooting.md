@@ -53,6 +53,21 @@ If startup names `OPENAI_API_KEY`, `ROOT_AGENT_MODEL` is an OpenAI model and the
 key is missing. If startup reports an unsupported `openrouter/...` value, use a
 catalog id such as `gpt-6-luna`, or a plain `gemini-*` id with `GOOGLE_API_KEY`.
 
+## Telegram reports an expired model key
+
+A provider HTTP 401 can leave Telegram commands and the SQLite readiness
+probe working while model requests fail. Replace the expired
+`OPENAI_API_KEY` in the deployment secret store and redeploy. Verify a
+private Telegram reply and check the provider status in OpenObserve.
+Never send a key through Telegram or paste it into a log.
+
+Optionally configure `OPENAI_API_KEY_STANDBY` with a different key from
+the same OpenAI project and stagger the expiry dates. A rejected request
+gets one attempt with that key on the same model. On success, that
+adapter uses the standby for later calls until restart. Rotate the primary
+when you see the standby warning. A running stream, a tool action and an
+entire conversation turn are never replayed by this retry.
+
 ## Telegram token validation fails
 
 The token must be present when `TELEGRAM_ENABLED=true` and match the

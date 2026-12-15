@@ -15,6 +15,7 @@ import httpx
 import pytest
 from google.genai import types
 
+from blacki.core.exceptions import ProviderAuthenticationError
 from blacki.features.reminders.storage import Reminder
 from blacki.features.user_files.service import IngestResult, StoredUserFile
 from blacki.models.catalog import supported_model_ids
@@ -747,8 +748,27 @@ class TestTelegramBotMessageHandling:
         assert "think" not in sent and "answer" in sent
 
         rt.run_user_turn_error = RuntimeError("runner failed")
-        await bot._handle_message(123456789, None, "Hello!")
+        await bot._handle_message(123456789, 73, "Hello!")
+        assert api.send_message.call_args.kwargs["message_thread_id"] == 73
         assert "error" in api.send_message.call_args.kwargs["text"].lower()
+
+    @pytest.mark.parametrize(
+        ("code", "notice"),
+        [("expired_secret_key", "expired"), ("invalid_api_key", "rejected")],
+    )
+    async def test_provider_auth_failure_is_actionable_and_topic_scoped(
+        self, code: str, notice: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        bot, rt, api = _make_bot()
+        rt.run_user_turn_error = ProviderAuthenticationError(status=401, code=code)
+        await bot._handle_message(123, 77, "private request")
+        assert len(rt.run_user_turn_calls) == 1
+        api.send_message.assert_awaited_once()
+        sent = api.send_message.await_args.kwargs
+        assert sent["message_thread_id"] == 77 and sent["parse_mode"] is None
+        assert notice in sent["text"] and "try again" not in sent["text"].lower()
+        assert "private request" not in caplog.text + sent["text"]
+        assert code not in sent["text"]
 
     async def test_empty_model_response_retry_and_bounds(
         self, caplog: pytest.LogCaptureFixture
