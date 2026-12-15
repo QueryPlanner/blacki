@@ -104,8 +104,10 @@ jobs:
           HOST_BIND_IP: ${{ secrets.HOST_BIND_IP }}
           # App secrets for .env generation
           AGENT_NAME: ${{ secrets.AGENT_NAME }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          OPENAI_API_KEY_STANDBY: ${{ secrets.OPENAI_API_KEY_STANDBY }}
+          OPENAI_IDENTITY_PROVIDER_ID: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID }}
+          OPENAI_SERVICE_ACCOUNT_ID: ${{ vars.OPENAI_SERVICE_ACCOUNT_ID }}
+          OPENAI_API_KEY: ${{ !vars.OPENAI_IDENTITY_PROVIDER_ID && !vars.OPENAI_SERVICE_ACCOUNT_ID && secrets.OPENAI_API_KEY || '' }}
+          OPENAI_API_KEY_STANDBY: ${{ !vars.OPENAI_IDENTITY_PROVIDER_ID && !vars.OPENAI_SERVICE_ACCOUNT_ID && secrets.OPENAI_API_KEY_STANDBY || '' }}
           ROOT_AGENT_MODEL: ${{ secrets.ROOT_AGENT_MODEL }}
           TELEGRAM_ENABLED: ${{ secrets.TELEGRAM_ENABLED }}
           TELEGRAM_ACCESS_CODE: ${{ secrets.TELEGRAM_ACCESS_CODE }}
@@ -178,6 +180,8 @@ jobs:
           python3 scripts/write_compose_env.py "$LOCAL_ENV_FILE" \
             HOST_BIND_IP \
             AGENT_NAME \
+            OPENAI_IDENTITY_PROVIDER_ID \
+            OPENAI_SERVICE_ACCOUNT_ID \
             OPENAI_API_KEY \
             OPENAI_API_KEY_STANDBY \
             ROOT_AGENT_MODEL \
@@ -517,6 +521,14 @@ jobs:
             printf 'HOST_PORT="%s"\n' "$HOST_PORT"
             printf 'HOST_BIND_IP="%s"\n' "$HOST_BIND_IP"
           } >> .env.next
+          if grep -q '^OPENAI_IDENTITY_PROVIDER_ID=".' .env.next; then
+            identity_dir="$HOME/.local/share/blacki-oidc/issued"
+            if [ ! -s "$identity_dir/token" ] || [ ! -r "$identity_dir/token" ]; then
+              echo "ERROR: Missing OpenAI workload identity token."
+              exit 1
+            fi
+            printf 'OPENAI_OIDC_SOURCE="%s"\n' "$identity_dir" >> .env.next
+          fi
           chmod 600 .env.next
 
           # 5. Pull and start the exact image in an isolated smoke environment before

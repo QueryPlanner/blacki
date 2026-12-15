@@ -16,15 +16,18 @@ import logging
 import re
 from collections.abc import AsyncGenerator, Callable, Iterator, Mapping
 from contextlib import aclosing, contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any, Final
 
+import httpx
 import openai
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.genai.types import FinishReason
 from openai import AsyncOpenAI
+from openai.auth import WorkloadIdentity, WorkloadIdentityAuth
 from pydantic import PrivateAttr
 
 from blacki.core.exceptions import (
@@ -77,6 +80,7 @@ class OpenAIResponsesLlm(BaseLlm):
     back to its model id. The fallback is kept per adapter instance.
     """
 
+    _identity_auth: WorkloadIdentityAuth | None = PrivateAttr(default=None)
     _api_key: str = PrivateAttr()
     _standby_key: str = PrivateAttr()
     _base_url: str = PrivateAttr()
@@ -90,7 +94,8 @@ class OpenAIResponsesLlm(BaseLlm):
         self,
         model: str,
         *,
-        api_key: str,
+        api_key: str = "",
+        identity: WorkloadIdentity | None = None,
         standby_key: str = "",
         base_url: str = DEFAULT_BASE_URL,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
@@ -101,7 +106,14 @@ class OpenAIResponsesLlm(BaseLlm):
         super().__init__(model=model)
 
         key = api_key.strip()
-        if not key:
+        if identity is not None:
+            if key or standby_key.strip() or base_url != DEFAULT_BASE_URL:
+                raise ValueError(
+                    "Workload identity requires the OpenAI endpoint and no keys."
+                )
+            # Keep the SDK's synchronized token cache across short-lived HTTP clients.
+            self._identity_auth = WorkloadIdentityAuth(workload_identity=identity)
+        elif not key:
             raise ValueError("OpenAI API key is required.")
         if timeout_seconds <= 0:
             raise ValueError("OpenAI timeout must be positive.")
@@ -276,6 +288,14 @@ class OpenAIResponsesLlm(BaseLlm):
         try:
             return await client.responses.create(**kwargs)
         except openai.AuthenticationError:
+            if self._identity_auth is not None:
+                self._identity_auth.invalidate_token()
+                try:
+                    return await client.responses.create(**kwargs)
+                except openai.AuthenticationError:
+                    raise ProviderAuthenticationError(
+                        code="workload_identity"
+                    ) from None
             standby = self._standby_key
             if not standby or standby == client.api_key:
                 raise
@@ -304,11 +324,21 @@ class OpenAIResponsesLlm(BaseLlm):
         if self._client_factory is not None:
             return self._client_factory(timeout_seconds, max_retries)
         return AsyncOpenAI(
-            api_key=self._api_key,
+            api_key=partial(_workload_token, self._identity_auth)
+            if self._identity_auth
+            else self._api_key,
             base_url=self._base_url,
             timeout=timeout_seconds,
             max_retries=max_retries,
         )
+
+
+async def _workload_token(auth: WorkloadIdentityAuth) -> str:
+    """Fetch a cached or renewed access token without exposing OAuth payloads."""
+    try:
+        return await auth.get_token_async()
+    except (openai.OpenAIError, httpx.HTTPError, RuntimeError):
+        raise ProviderAuthenticationError(code="workload_identity") from None
 
 
 @contextmanager

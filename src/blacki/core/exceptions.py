@@ -45,14 +45,15 @@ class TelegramAuthError(ConfigurationError):
 class MissingAPIKeyError(ConfigurationError):
     """Required API key is missing.
 
-    Raised when neither OPENAI_API_KEY nor GOOGLE_API_KEY is set.
+    Raised when no API key or workload identity is configured.
     """
 
     def __init__(self) -> None:
         message = (
             "❌ No LLM API key found.\n"
             "   You must set at least one of:\n"
-            "   - OPENAI_API_KEY (recommended): Get one at https://platform.openai.com/api-keys\n"
+            "   - OPENAI_IDENTITY_PROVIDER_ID and OPENAI_SERVICE_ACCOUNT_ID for OIDC\n"
+            "   - OPENAI_API_KEY: Get one at https://platform.openai.com/api-keys\n"
             "   - GOOGLE_API_KEY: Get one at https://aistudio.google.com/apikey\n"
             "   Add your key to the .env file."
         )

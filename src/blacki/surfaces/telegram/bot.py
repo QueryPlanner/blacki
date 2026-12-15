@@ -2209,15 +2209,22 @@ class TelegramBot:
             logger.error(
                 "Model provider rejected the configured credential", exc_info=True
             )
-            reason = (
-                "Blacki’s model API key has expired."
-                if error.code == "expired_secret_key"
-                else "The model provider rejected Blacki’s API key."
-            )
+            if error.code == "workload_identity":
+                reason = (
+                    "Blacki could not renew model access. "
+                    "The operator should check token renewal and the OpenAI mapping."
+                )
+            else:
+                reason = (
+                    "Blacki’s model API key has expired."
+                    if error.code == "expired_secret_key"
+                    else "The model provider rejected Blacki’s API key."
+                )
+                reason += " The operator must replace it. Keep keys out of chat."
             await self.api.send_message(
                 chat_id=chat_id,
                 message_thread_id=message_thread_id,
-                text=f"{reason} The operator must replace it. Keep keys out of chat.",
+                text=reason,
                 parse_mode=None,
             )
         except EmptyModelResponseError:

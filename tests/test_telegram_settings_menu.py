@@ -481,7 +481,7 @@ async def test_set_model_refuses_openai_model_without_api_key(
         await menu.set_model(chat_id=123, message_thread_id=None, model_id="gpt-6-luna")
     update.assert_not_awaited()
     assert mock_api.send_message.await_args.kwargs["text"] == (
-        "OpenAI is not configured. Set OPENAI_API_KEY before selecting an OpenAI model."
+        "OpenAI is not configured. Configure workload identity or OPENAI_API_KEY."
     )
 
 
@@ -570,3 +570,12 @@ async def test_offered_effort_is_saved_for_the_selected_model(
         {"reasoning": ReasoningConfig(effort=ReasoningEffort.LOW)},
         base_profile=profile,
     )
+
+
+async def test_catalog_selection_allows_identity_without_keys(
+    menu: SettingsMenu, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_IDENTITY_PROVIDER_ID", "provider-test")
+    monkeypatch.setenv("OPENAI_SERVICE_ACCOUNT_ID", "user-test")
+    assert await menu._prepare_openai_selection(123, "gpt-6-luna", {}) == (None, None)

@@ -1,5 +1,8 @@
 services:
   agent:
+    # A directory mount follows atomic token replacements. Never mount the signer.
+    volumes:
+      - "${OPENAI_OIDC_SOURCE:-empty-oidc}:/run/blacki-oidc:ro"
     ports:
       - "${HOST_BIND_IP:-127.0.0.1}:${HOST_PORT:-8080}:8080"
       # Loopback only: Tailscale Serve proxies to 127.0.0.1, so the Mini App
@@ -13,3 +16,6 @@ services:
       # 0.0.0.0 is needed inside the container; the host publish limits reach.
       MINIAPP_HOST: "0.0.0.0"
       MINIAPP_PORT: "8090"
+
+volumes:
+  empty-oidc: {}
