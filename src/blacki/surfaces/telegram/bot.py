@@ -506,13 +506,8 @@ class TelegramBot:
                 for update in updates:
                     if self._inbox is None:
                         self._spawn_background(self._safe_handle_update(update))
-                    elif update.message and (update.message.text or "").startswith(
-                        "/start"
-                    ):
-                        # A login passphrase must never enter the durable inbox.
-                        await self._safe_handle_update(update)
-                    elif await self._authorize_update(update, admitting=True):
-                        await self._inbox.admit(self._bot_id, update)
+                    else:
+                        await self._admit_update(self._inbox, update)
                     offset = update.update_id + 1
                 if consecutive_errors:
                     logger.info(
@@ -553,6 +548,18 @@ class TelegramBot:
                     consecutive_errors,
                 )
             await asyncio.sleep(max(retry_after, min(5 * consecutive_errors, 60)))
+
+    async def _admit_update(self, inbox: TelegramInbox, update: Update) -> None:
+        try:
+            if update.message and (update.message.text or "").startswith("/start"):
+                # Login passphrases must never enter the durable inbox.
+                await self._safe_handle_update(update)
+            elif await self._authorize_update(update, admitting=True):
+                await inbox.admit(self._bot_id, update)
+        except (TelegramApiError, httpx.HTTPError) as exc:
+            # A blocked chat or expired callback can reject an access notice.
+            # Only a credential failure from getUpdates should stop polling.
+            logger.warning("Telegram access notice failed (%s)", type(exc).__name__)
 
     async def _dispatch_pending(self, inbox: TelegramInbox, update: Update) -> None:
         try:

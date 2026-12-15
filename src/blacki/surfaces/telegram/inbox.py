@@ -27,6 +27,7 @@ class TelegramInbox(SqlStorage):
                 bot_id TEXT NOT NULL, update_id INTEGER NOT NULL,
                 received INTEGER NOT NULL DEFAULT (unixepoch()),
                 state TEXT NOT NULL DEFAULT 'pending', payload TEXT,
+                failures INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(bot_id, update_id)
             )
         """)
@@ -78,7 +79,7 @@ class TelegramInbox(SqlStorage):
         )
         rows = await self._fetch_all(
             "SELECT update_id,payload FROM telegram_inbox WHERE bot_id=? "
-            "AND state='pending' ORDER BY rowid LIMIT 100",
+            "AND state='pending' ORDER BY failures, rowid LIMIT 100",
             (bot,),
         )
         result = []
@@ -100,7 +101,22 @@ class TelegramInbox(SqlStorage):
     ) -> None:
         async with self._slots:
             try:
-                if not await authorize(update):
+                try:
+                    authorized = await authorize(update)
+                except Exception:
+                    # A broken recheck must not keep newer messages behind it.
+                    # If SQLite itself is offline this write also fails, leaving
+                    # the pending row untouched until storage recovers.
+                    await self._execute_write(
+                        "UPDATE telegram_inbox SET failures=failures+1, "
+                        "state=CASE WHEN failures>=7 THEN 'failed' ELSE state END, "
+                        "payload=CASE WHEN failures>=7 THEN NULL ELSE payload END "
+                        "WHERE bot_id=? AND update_id=? AND state='pending'",
+                        (bot, update.update_id),
+                    )
+                    logger.warning("Telegram inbox authorization check failed")
+                    return
+                if not authorized:
                     await self._finish(bot, update.update_id, "denied")
                     return
                 claimed = await self._execute_write(

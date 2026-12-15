@@ -11,10 +11,11 @@ from unittest.mock import patch
 import httpx
 import pytest
 from test_telegram_access import _callback_update, _update
-from test_telegram_bot import _make_bot, _msg
+from test_telegram_bot import _make_bot, _msg, _photo_msg
 
 from blacki.core.storage.sqlite import create_connection
 from blacki.surfaces.telegram.access import TelegramAccessStorage
+from blacki.surfaces.telegram.api import TelegramApiError
 from blacki.surfaces.telegram.inbox import TelegramInbox
 from blacki.surfaces.telegram.types import Update
 
@@ -238,3 +239,101 @@ async def test_bad_payload_cannot_block_valid_neighbor(
         assert "sensitive" not in caplog.text
     finally:
         await bot.stop()
+
+
+async def test_rejected_access_notice_cannot_stop_polling(
+    inbox: TelegramInbox, caplog: pytest.LogCaptureFixture
+) -> None:
+    bot, _, api = _make_bot()
+    bot.config.telegram_access_code = "private-code"
+    bot._inbox = inbox
+    denied = _callback_update(message=_msg("denied", chat_type="group").model_dump())
+    api.answer_callback_query.side_effect = TelegramApiError(
+        "private-text", error_code=403
+    )
+    api.get_updates.side_effect = [[denied], asyncio.CancelledError()]
+    bot._running = True
+    with pytest.raises(asyncio.CancelledError):
+        await bot._polling_loop()
+    assert api.get_updates.await_args.kwargs["offset"] == 2
+    assert await inbox.pending(bot._bot_id) == []
+    assert "private-text" not in caplog.text
+    await bot.stop()
+
+
+async def test_failed_rechecks_yield_to_neighbors_and_eventually_expire(
+    inbox: TelegramInbox,
+) -> None:
+    async def unavailable(_: Update) -> bool:
+        raise RuntimeError
+
+    async def handle(_: Update) -> None:
+        pytest.fail("Must not dispatch before authorization")
+
+    await inbox.admit("bot", event(1))
+    await inbox.admit("bot", event(2))
+    await inbox.dispatch("bot", event(1), handle, authorize=unavailable)
+    assert await inbox.pending("bot") == [event(2), event(1)]
+    for _ in range(7):
+        await inbox.dispatch("bot", event(1), handle, authorize=unavailable)
+    assert await inbox._fetch_one(
+        "SELECT state,payload FROM telegram_inbox WHERE update_id=1"
+    ) == {"state": "failed", "payload": None}
+    await inbox.conn.execute("DROP TABLE telegram_inbox")
+    await inbox.dispatch("bot", event(2), handle, authorize=allowed)
+
+
+async def test_queued_album_and_callback_keep_the_original_routes(
+    inbox: TelegramInbox,
+) -> None:
+    bot, runtime, api = _make_bot()
+    for n in (10, 11):
+        photo = _photo_msg(
+            f"p{n}",
+            unique_id=f"u{n}",
+            message_id=n,
+            media_group_id="album",
+            thread_id=3,
+        )
+        await inbox.admit(bot._bot_id, Update(update_id=n, message=photo))
+    callback = _callback_update(message=_msg("private", chat_id=42).model_dump())
+    await inbox.admit(bot._bot_id, callback)
+    pending = await inbox.pending(bot._bot_id)
+    assert len(pending) == 3
+    query = pending[-1].callback_query
+    assert query and query.message and query.message.text is None
+    await asyncio.gather(*(bot._dispatch_pending(inbox, u) for u in pending))
+    api.answer_callback_query.assert_awaited_once()
+    [call] = runtime.run_user_turn_calls
+    assert call["locator"].user_id == "telegram-chat-123-thread-3"
+    assert len([p for p in call["user_parts"] if p.inline_data]) == 2
+    await bot.stop()
+
+
+async def test_superseded_turn_stays_retired_across_recovery(
+    inbox: TelegramInbox,
+) -> None:
+    bot, runtime, api = _make_bot()
+    started = asyncio.Event()
+
+    async def typing(**kwargs: Any) -> bool:
+        if not started.is_set():
+            started.set()
+            await asyncio.Event().wait()
+        return True
+
+    api.send_chat_action.side_effect = typing
+    first = event(1)
+    second = Update(update_id=2, message=_msg("newer", message_id=2, thread_id=1))
+    for update in (first, second):
+        await inbox.admit(bot._bot_id, update)
+    task = asyncio.create_task(bot._dispatch_pending(inbox, first))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await bot._dispatch_pending(inbox, second)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await inbox.recover(bot._bot_id)
+    await inbox.admit(bot._bot_id, first)
+    assert not await inbox.pending(bot._bot_id)
+    assert [c["message_text"] for c in runtime.run_user_turn_calls] == ["newer"]
+    await bot.stop()
