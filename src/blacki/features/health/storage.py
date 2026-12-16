@@ -16,7 +16,12 @@ from blacki.core.storage.base import SqlStorage
 from blacki.core.timezone import now_utc
 
 from .archive import HealthArchiveStorage
-from .config import GOOGLE_HEALTH_NUTRITION_SCOPES, safe_error_code
+from .catalog import HEALTH_STREAMS, SCOPE_PREFIX
+from .config import (
+    GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION,
+    GOOGLE_HEALTH_NUTRITION_SCOPES,
+    safe_error_code,
+)
 from .nutrition_storage import NutritionStorage
 
 _CONNECTION_COLS = (
@@ -277,14 +282,18 @@ class SqliteGoogleHealthStorage(SqlStorage):
         self,
         telegram_user_id: str,
         error_code: str = "authorization_required",
-    ) -> None:
+        *,
+        expected: HealthConnection | None = None,
+    ) -> bool:
         """Disable scheduled pulls while retaining only safe status metadata."""
         safe_error = (
             safe_error_code(error_code, "authorization_required")
             if len(error_code) <= 80
             else "authorization_required"
         )
-        async with self._lock:
+        async with self._transaction():
+            if expected is not None and not await self._same_link(expected):
+                return False
             await self._conn.execute(
                 """
                 UPDATE google_health_connections
@@ -303,6 +312,20 @@ class SqliteGoogleHealthStorage(SqlStorage):
                 """,
                 (safe_error, telegram_user_id),
             )
+
+        return True
+
+    async def _same_link(self, prior: HealthConnection) -> bool:
+        current = await self.get_connection(prior.telegram_user_id)
+        return (
+            current is not None
+            and current.status == "connected"
+            and current.generation == prior.generation
+            and current.health_user_id == prior.health_user_id
+            and current.last_synced_at == prior.last_synced_at
+            and current.archive_consent_version == prior.archive_consent_version
+            and current.scopes == prior.scopes
+        )
 
     async def claim_manual_refresh(
         self,
@@ -370,10 +393,29 @@ class SqliteGoogleHealthStorage(SqlStorage):
         *,
         start_date: str,
         end_date: str,
-    ) -> None:
-        """Replace all normalized records inside one successful sync window."""
+        sync: tuple[HealthConnection, dict[str, list[dict[str, Any]]]] | None = None,
+    ) -> bool:
+        """Publish a refresh atomically, without advancing historical imports."""
         rows = _summary_rows(telegram_user_id, summaries)
         async with self._transaction():
+            if sync is not None:
+                prior, points = sync
+                if (
+                    prior.telegram_user_id != telegram_user_id
+                    or not await self._same_link(prior)
+                ):
+                    return False
+                stamp = now_utc().isoformat()
+                if (
+                    prior.archive_consent_version
+                    >= GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION
+                ):
+                    await self._archive_recent(prior, points, stamp)
+                await self._conn.execute(
+                    "UPDATE google_health_connections SET last_synced_at = ?, "
+                    "last_sync_error = NULL WHERE telegram_user_id = ?",
+                    (stamp, telegram_user_id),
+                )
             await self._conn.execute(
                 """
                 DELETE FROM google_health_daily_summaries
@@ -391,6 +433,36 @@ class SqliteGoogleHealthStorage(SqlStorage):
                     """,
                     rows,
                 )
+
+        return True
+
+    async def _archive_recent(
+        self,
+        link: HealthConnection,
+        points: dict[str, list[dict[str, Any]]],
+        stamp: str,
+    ) -> None:
+        for spec in HEALTH_STREAMS:
+            if (
+                spec.method != "list"
+                or not points.get(spec.key)
+                or SCOPE_PREFIX + spec.scope not in link.scopes
+            ):
+                continue
+            records = [
+                {"representation": f"{spec.version}:{spec.method}", "data": item}
+                for item in points[spec.key]
+            ]
+            await self.archive.store_observations(
+                link.telegram_user_id, link.health_user_id, spec.key, records, stamp
+            )
+            # Bump only the projection revision. Import cursors, bounds and
+            # coverage belong to the independent backfill worker.
+            await self._conn.execute(
+                "UPDATE google_health_imports SET updated_at = ? "
+                "WHERE owner = ? AND generation = ? AND stream = ?",
+                (stamp, link.telegram_user_id, link.generation, spec.key),
+            )
 
     async def get_daily_summaries(
         self,
