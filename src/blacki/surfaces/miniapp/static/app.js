@@ -241,6 +241,15 @@ function showPreview(page) {
   performance.mark?.("blacki:preview");
 }
 
+function showHealthPreview(page) {
+  const week = page.data.days.rows.slice(-8, -1);
+  const count = field => week.filter(d => Number.isFinite(d[field])).length;
+  main.replaceChildren(h("div", { class: "wrap page-head preview" }, h("h1", {}, "Health"),
+    week.length > 0 && h("p", {}, `${shortDate(week[0].date)}–${shortDate(week.at(-1).date)} · Sleep ${count("asleep")}/7 · Resting heart rate ${count("resting_hr")}/7`),
+    h("p", { class: "note", role: "status" }, "Loading steps and trend comparisons…")));
+  performance.mark?.("blacki:preview");
+}
+
 function showPage(page, preserveScroll) {
   const ctx = new RenderContext({ ir: page.ir, data: page.data, kind: page.kind, pageId: page.id, api, ui });
   if (ctx.builtin && page.id === "today" && page.local_date) {
@@ -288,8 +297,9 @@ async function route(initial) {
   try {
     if (initial?.error) throw new Error(initial.error);
     if (!initial?.item) main.replaceChildren(h("div", { class: "wrap loading" }, h("p", { class: "note" }, "Loading…")));
-    const deferred = path === "page/today" && initial?.item?.deferred;
-    if (deferred) showPreview(initial.item);
+    const deferred = kind === "page" && initial?.item?.deferred;
+    if (deferred && id === "health") showHealthPreview(initial.item);
+    else if (deferred) showPreview(initial.item);
     const item = deferred || !initial?.item ? await call("GET", path) : initial.item;
     // A slow older request must never overwrite a newer tab or reload.
     if (visit !== navigation) return;

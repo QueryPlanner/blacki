@@ -153,7 +153,7 @@ class MiniAppService:
             # The device may use a different day from Blacki's food and health logs.
             meta["local_date"] = _today().isoformat()
         ctx = self._context(user, page_id)
-        if initial and page_id == "today" and await ctx.defer_activity():
+        if initial and page_id in {"today", "health"} and await ctx.defer_activity():
             # The preview has no forms, meal log or pinned cards. Only send
             # the dated recovery rows used by the read-only opening view.
             query = ir["queries"]["days"]

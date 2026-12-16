@@ -91,6 +91,12 @@ SOURCES: dict[str, SourceSpec] = {
     s.name: s
     for s in (
         _S(
+            "health.history",
+            "60 calendar days through today, with gaps left empty.",
+            {},
+            ("date", "hrv", "resting_hr", "asleep", "steps"),
+        ),
+        _S(
             "health.days",
             "One row per day: sleep, heart and steps together.",
             {"days": _ip(7, 1, 31)},
@@ -301,8 +307,9 @@ class SourceContext:
 
     async def defer_activity(self) -> bool:
         """Check the current revisions without starting either large scan."""
-        await _archive(self, "steps", "exercise", cached_only=True)
-        if self._archive_status is not None or self._archive.keys() >= _ACTIVITY:
+        streams = ("steps",) if self.page_id == "health" else ("steps", "exercise")
+        await _archive(self, *streams, cached_only=True)
+        if self._archive_status is not None or self._archive.keys() >= set(streams):
             return False
         # health.days will still return the dated sleep and heart metrics.
         self.preview_only = True
@@ -678,6 +685,18 @@ async def _health_sleep(ctx: SourceContext, params: dict[str, Any]) -> dict[str,
 
 
 async def _health_days(ctx: SourceContext, params: dict[str, Any]) -> dict[str, Any]:
+    return await _calendar_days(ctx, params["days"], history=False)
+
+
+async def _health_history(ctx: SourceContext, params: dict[str, Any]) -> dict[str, Any]:
+    return await _calendar_days(ctx, 60, history=True)
+
+
+async def _calendar_days(
+    ctx: SourceContext, days: int, *, history: bool
+) -> dict[str, Any]:
+    # Preserve a slot for every calendar date, even when a stream has gaps.
+    # Health comparisons need neither meal records nor detailed sleep stages.
     streams = (
         "daily-heart-rate-variability",
         "daily-resting-heart-rate",
@@ -686,34 +705,34 @@ async def _health_days(ctx: SourceContext, params: dict[str, Any]) -> dict[str, 
     )
     if (data := await _archive(ctx, *streams)) is None:
         return _archive_not_ready(ctx)
-    start, _ = _window(params["days"])
+    start, _ = _window(days)
     hrv = _daily_values(data[streams[0]], *_DAILY["hrv"][1:])
     rhr = _daily_values(data[streams[1]], *_DAILY["resting_hr"][1:])
     nights = {r["date"]: r for r in data["sleep"]}
     steps = {date.fromisoformat(r["date"]): r["value"] for r in data["steps"]}
     food = {}
-    if not ctx.preview_only:
+    if not history and not ctx.preview_only:
         food = {
             r["date"]: r["kcal"]
-            for r in (await _food_days(ctx, {"days": params["days"]}))["rows"]
+            for r in (await _food_days(ctx, {"days": days}))["rows"]
         }
     rows = []
-    for i in range(params["days"]):
+    for i in range(days):
         day = start + timedelta(days=i)
         iso = day.isoformat()
         night = nights.get(iso) or {}
-        rows.append(
-            {
-                "date": iso,
-                "hrv": hrv.get(day),
-                "resting_hr": rhr.get(day),
-                "asleep": night.get("asleep"),
-                "deep": night.get("deep"),
-                "rem": night.get("rem"),
-                "steps": steps.get(day),
-                "kcal_in": food.get(iso),
-            }
-        )
+        row = {
+            "date": iso,
+            "hrv": hrv.get(day),
+            "resting_hr": rhr.get(day),
+            "asleep": night.get("asleep"),
+            "steps": steps.get(day),
+        }
+        if not history:
+            row.update(
+                deep=night.get("deep"), rem=night.get("rem"), kcal_in=food.get(iso)
+            )
+        rows.append(row)
     return _ok(rows)
 
 
@@ -987,6 +1006,7 @@ async def _cards(
 
 
 RESOLVERS: dict[str, Resolver] = {
+    "health.history": _health_history,
     "health.days": _health_days,
     "health.sleep": _health_sleep,
     "health.daily": _health_daily,

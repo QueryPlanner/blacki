@@ -302,6 +302,7 @@ const PARTS = {
   },
   Link: (p, ctx) => h("a", { class: "r-link", href: `#page/${p.page}`, onclick: (e) => { e.preventDefault(); ctx.ui.navigate(p.page); } }, p.label),
   OctaveWeek: (p, ctx) => octave(ctx.rows(p.data), ctx, p.data),
+  HealthTrends: (p, ctx) => healthTrends(ctx.rows(p.data), ctx, p.data),
   SleepStages: (p, ctx) => sleepStages(ctx.rows(p.data), ctx, p.data),
   MealLog: (p, ctx) => mealLog(p, ctx),
   SetLogger: (p, ctx) => setLogger(p, ctx),
@@ -363,6 +364,78 @@ function octave(rows, ctx, q) {
   while (latest > 0 && !week[latest].asleep && week[latest].hrv == null) latest -= 1;
   pick(latest);
   return h("div", { class: "stage" }, title, keys, readout, h("p", { class: "stage-note" }, "Grey on each key is hours asleep, out of 9."));
+}
+
+function healthTrends(rows, ctx, q) {
+  // The server supplies every calendar date in order, ending with the
+  // incomplete local day. Never infer a period from the last N readings.
+  if (rows.length < 57) return dataNote(ctx, q);
+  const completed = rows.slice(0, -1);
+  const metrics = [
+    ["asleep", "Time asleep", "min", 1],
+    ["steps", "Steps", "steps", 1],
+    ["resting_hr", "Resting heart rate", "bpm", 10],
+    ["hrv", "Heart rate variability", "ms", 10],
+  ];
+  const range = (days) => {
+    const first = days[0].date, last = days.at(-1).date;
+    const start = first.slice(0, 7) === last.slice(0, 7) ? Number(first.slice(-2)) : shortDate(first);
+    const year = first.slice(0, 4) === last.slice(0, 4) ? "" : " " + first.slice(0, 4);
+    return `${start}${year}–${shortDate(last)} ${last.slice(0, 4)}`;
+  };
+  const periods = h("div", { class: "chips no-gap", role: "group", "aria-label": "Comparison length" });
+  const results = h("div", { class: "health-results", "aria-live": "polite" });
+  function show(n) {
+    for (const b of periods.children) b.setAttribute("aria-pressed", String(b.value === String(n)));
+    const recent = completed.slice(-n), prior = completed.slice(-2 * n, -n);
+    const minimum = Math.ceil(n / 2);
+    results.replaceChildren(
+      h("div", { class: "health-pair periods" },
+        h("div", {}, h("b", {}, "Recent"), range(recent)),
+        h("div", {}, h("b", {}, "Previous"), range(prior))),
+      ...metrics.map(metric => trendDetail(metric, recent, prior, minimum)),
+      h("p", { class: "note" }, `Today is excluded. Sleep uses the wake date. Changes need at least ${minimum} recorded days in each period. Tap a measure for daily readings. A dash means no reading.`));
+  }
+  for (const n of [7, 28]) periods.append(h("button", {
+    type: "button", value: String(n), onclick: () => show(n),
+  }, `${n} days`));
+  show(7);
+  return h("section", { class: "health-trends" },
+    h("div", { class: "trend-top" }, h("h3", {}, "Daily averages"), periods), results);
+}
+
+function trendDetail([field, label, unit, scale], recent, prior, minimum) {
+  const valid = v => Number.isFinite(v) && v >= 0;
+  const fmt = v => {
+    if (!valid(v)) return "–";
+    if (field === "asleep") return `${Math.floor(v / 60)}h ${v % 60}m`;
+    return v.toLocaleString("en-GB") + (field === "steps" ? "" : " " + unit);
+  };
+  function average(days) {
+    const values = days.map(d => d[field]).filter(valid);
+    const count = values.length;
+    const mean = count ? Math.round(values.reduce((sum, v) => sum + v, 0) * scale / count) / scale : null;
+    const cell = h("span", {}, h("b", {}, fmt(mean)), h("small", {}, `${count}/${days.length} days`));
+    return { cell, mean, count };
+  }
+  const a = average(recent), b = average(prior);
+  let change = a.count + b.count ? "Low coverage" : "No readings";
+  if (Math.min(a.count, b.count) >= minimum) {
+    const delta = Math.round((a.mean - b.mean) * scale) / scale;
+    change = delta === 0 ? "No change" : `${delta > 0 ? "+" : "−"}${Math.abs(delta).toLocaleString("en-GB")} ${unit}`;
+  }
+  const item = h("details", {}, h("summary", {},
+    h("span", { class: "health-label" }, h("strong", {}, label), h("span", {}, change)),
+    h("span", { class: "health-pair" }, a.cell, b.cell)));
+  // Build the daily evidence only on expansion. Pair the same weekdays.
+  item.addEventListener("toggle", () => {
+    if (!item.open || item.children.length > 1) return;
+    const cells = d => [h("th", { scope: "row" }, shortDate(d.date)), h("td", {}, fmt(d[field]))];
+    item.append(h("table", { "aria-label": `${label} by day` },
+      h("thead", {}, h("tr", {}, h("th", { colspan: 2 }, "Recent"), h("th", { colspan: 2 }, "Previous"))),
+      h("tbody", {}, recent.map((day, i) => h("tr", {}, cells(day), cells(prior[i]))).reverse())));
+  });
+  return item;
 }
 
 function sleepStages(rows, ctx, q) {
