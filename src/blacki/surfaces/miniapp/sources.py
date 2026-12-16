@@ -149,6 +149,12 @@ SOURCES: dict[str, SourceSpec] = {
             ("date", "kcal", "protein", "carbs", "fat", "entries"),
         ),
         _S(
+            "food.logged_days",
+            "The most recent days with food totals within the past 60 days.",
+            {"days": _ip(14, 1, 14)},
+            ("date", "kcal", "protein", "carbs", "fat", "entries"),
+        ),
+        _S(
             "food.meals",
             "Meals from the most recent days that have logs.",
             {"days": _ip(3, 1, 14)},
@@ -893,7 +899,7 @@ async def _all_meals(
         "SELECT id, logged_date AS date, logged_at, description AS name, "  # noqa: S608
         "calories AS kcal, protein_g AS protein, carbs_g AS carbs, "
         f"fat_g AS fat, meal_type FROM calorie_logs WHERE {clause} "
-        "AND logged_date >= ? AND logged_date <= ? ORDER BY logged_date, logged_at LIMIT 400",  # noqa: E501
+        "AND logged_date >= ? AND logged_date <= ? ORDER BY logged_date DESC, logged_at DESC LIMIT 400",  # noqa: E501
         (*owner, start.isoformat(), end.isoformat()),
     )
     for row in local:
@@ -943,6 +949,14 @@ async def _food_days(ctx: SourceContext, params: dict[str, Any]) -> dict[str, An
         for d in sorted(totals)
     ]
     return _ok(rows)
+
+
+async def _food_logged_days(
+    ctx: SourceContext, params: dict[str, Any]
+) -> dict[str, Any]:
+    """Use the meal log's lookback even when recent calendar days have gaps."""
+    summary = await _food_days(ctx, {"days": 60})
+    return _ok(summary["rows"][-params["days"] :])
 
 
 async def _food_meals(ctx: SourceContext, params: dict[str, Any]) -> dict[str, Any]:
@@ -1085,6 +1099,7 @@ RESOLVERS: dict[str, Resolver] = {
     "training.sessions": _training_sessions,
     "training.weekly": _training_weekly,
     "food.days": _food_days,
+    "food.logged_days": _food_logged_days,
     "food.meals": _food_meals,
     "files.list": _files_list,
     "targets": _targets,

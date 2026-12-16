@@ -348,6 +348,12 @@ _RAW_COMPONENTS: list[tuple[str, list[tuple[Any, ...]]]] = [
                 {"days": "nights"},
             ),  # noqa: E501
             (
+                "FoodSummary",
+                "Show the latest logged date and average calories across logged days.",
+                (_DATA,),
+                'figures = FoodSummary(Query("food.logged_days"))',
+            ),
+            (
                 "MealLog",
                 "Logged meals grouped by day, with edit and delete (delete asks first).",  # noqa: E501
                 (_i("days", 3, 1, 14),),

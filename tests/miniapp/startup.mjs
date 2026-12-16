@@ -9,7 +9,16 @@ class Element extends EventTarget {
   dataset = {};
   classList = new class extends Set { remove(value) { this.delete(value); } }();
   constructor(text = "") { super(); this.textContent = text; }
-  append(...nodes) { this.children.push(...nodes); }
+  append(...nodes) {
+    for (const node of nodes) if (node instanceof Element) node.parentElement = this;
+    this.children.push(...nodes);
+  }
+  closest(selector) {
+    for (let node = this; node; node = node.parentElement) {
+      if (selector.split(", ").includes("." + node.className)) return node;
+    }
+    return null;
+  }
   prepend(...nodes) { this.children.unshift(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
   setAttribute(key, value) { this[key] = value; }
@@ -384,7 +393,7 @@ Element.prototype.querySelector = function (selector) {
 document.querySelector = selector => selector === ".appbar"
   ? { getBoundingClientRect: () => ({ height: barHeight }) } : null;
 Element.prototype.getBoundingClientRect = function () {
-  return { top: { slider: 424, "meal-wrap": 864, ex: 652 }[this.className] };
+  return { top: { slider: 424, "meal-wrap": 864, daylog: 803, ex: 652, "r-section": 590 }[this.className] };
 };
 window.scrollBy = ({ top }) => { scrolled = top; };
 const meals = { meals: { rows: [
@@ -396,6 +405,18 @@ const foodWidgets = [
   widget("Button", { label: "Save protein", action: { a: "SaveTarget", args: { kind: "protein_g", value: { k: "var", n: "goal" } } } }),
   widget("MealLog", { data: "meals" }),
 ];
+const summary = rows => renderWidgets("food", [widget("FoodSummary", { data: "food" })], { food: { status: "ok", rows } });
+const logged = [{ date: "2026-09-20", kcal: 250, protein: 8 }, { date: "2026-10-05", kcal: 150, protein: null }];
+const figures = summary(logged);
+assert.match(figures.text, /Last logged · 5 Oct/);
+assert.match(figures.text, /Protein unreported/);
+assert.match(figures.text, /200.*Average · 2 days/);
+assert.match(summary(logged.slice(0, 1)).text, /8.*Protein that day.*1 logged day/);
+assert.match(summary([]).text, /Nothing here/);
+const missing = renderWidgets("food", foodWidgets, { meals: { rows: [meals.meals.rows[1]] } });
+assert.match(missing.text, /protein unreported/);
+await tap(byText(missing, "Correct a meal"));
+assert.match(feedback, /No editable/);
 const food = renderWidgets("food", foodWidgets, meals);
 await tap(byText(food, "Adjust goals"));
 assert.equal(scrolled, 424 - 148 - 16);
@@ -407,7 +428,7 @@ accept = true;
 await tap(byText(food, "Save protein"));
 assert.deepEqual(posted.pop().args, { kind: "protein_g", value: 145 });
 await tap(byText(food, "Correct a meal"));
-assert.equal(scrolled, 864 - 148 - 16);
+assert.equal(scrolled, 803 - 148 - 16);
 assert.equal(all(food).filter(node => node.className === "meal-edit").length, 1);
 await tap(byText(food, "Edit"));
 await tap(byText(food, "+50 kcal"));
@@ -421,10 +442,12 @@ assert.deepEqual(posted.pop(), { action: "meal.edit", page: "food", args: { id: 
 const custom = renderWidgets("food", foodWidgets, meals, "agent");
 assert.equal(byText(custom, "Correct a meal"), undefined);
 assert.equal(byText(custom, "+50 kcal"), undefined);
-const lifting = renderWidgets("training", [widget("SetLogger", { exercise: "Back squat", sets: [[55, 5]] })]);
+const lifting = renderWidgets("training", [
+  widget("Section", { title: "Lifts", children: [widget("SetLogger", { exercise: "Back squat", sets: [[55, 5]] })] }),
+]);
 barHeight = 180; // A narrower phone now wraps the top bar.
 await tap(byText(lifting, "Log a lift"));
-assert.equal(scrolled, 652 - 180 - 16);
+assert.equal(scrolled, 590 - 180 - 16);
 await tap(byText(lifting, "Bench press"));
 await tap(byText(lifting, "Done"));
 await tap(byText(lifting, "Deadlift"));

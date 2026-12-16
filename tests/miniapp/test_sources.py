@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import create_autospec, patch
@@ -327,6 +327,45 @@ async def test_food_and_meals(
     )
     ctx2 = SourceContext(user=user, container=app_container, store=miniapp_store)
     assert (await resolve(ctx2, "food.days", {"days": 1}))["rows"][0]["protein"] is None
+
+
+async def test_food_summary_uses_recent_logged_dates(
+    app_container: AppContainer, user: MiniAppUser, source_ctx: SourceContext
+) -> None:
+    dates = [(_today() - timedelta(days=n)).isoformat() for n in (60, 59, 25, 15)]
+    for day in dates:
+        await seed_meal(app_container.conn, user.chat_user_id, day, protein=None)
+    await seed_meal(app_container.conn, "someone-else", _today().isoformat())
+    assert not (await resolve(source_ctx, "food.days", {"days": 14}))["rows"]
+    recent = (await resolve(source_ctx, "food.logged_days", {"days": 14}))["rows"]
+    assert [r["date"] for r in recent] == dates[1:]
+    assert recent[-1]["protein"] is None
+    latest = (await resolve(source_ctx, "food.logged_days", {"days": 2}))["rows"]
+    meals = (await resolve(source_ctx, "food.meals", {"days": 2}))["rows"]
+    assert [r["date"] for r in latest] == [m["date"] for m in meals] == dates[-2:]
+
+
+async def test_full_meal_log_keeps_latest_day(
+    app_container: AppContainer, user: MiniAppUser, source_ctx: SourceContext
+) -> None:
+    earlier = (_today() - timedelta(days=5)).isoformat()
+    await seed_meal(app_container.conn, user.chat_user_id, earlier, kcal=12)
+    await app_container.conn.execute(
+        """
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<400)
+        INSERT INTO calorie_logs (
+            user_id, logged_date, logged_at, description, calories, meal_type
+        )
+        SELECT user_id, logged_date, logged_at, description, calories, meal_type
+        FROM calorie_logs CROSS JOIN n
+        """
+    )
+    await seed_meal(
+        app_container.conn, user.chat_user_id, _today().isoformat(), kcal=325
+    )
+    summary = await resolve(source_ctx, "food.logged_days", {"days": 1})
+    log = await resolve(source_ctx, "food.meals", {"days": 1})
+    assert summary["rows"][0]["kcal"] == log["rows"][0]["kcal"] == 325
 
 
 async def test_training_sessions_and_weekly(

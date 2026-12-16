@@ -162,7 +162,10 @@ const PARTS = {
       if (!target) return ctx.ui.toast("No editable Blacki meals in this log.");
       // The sticky bar can wrap or resize when Telegram changes the viewport.
       const barHeight = document.querySelector(".appbar")?.getBoundingClientRect().height || 0;
-      window.scrollBy({ top: target.getBoundingClientRect().top - barHeight - 16 });
+      // Keep the date of the first editable meal (possibly below read-only
+      // imports), or the target section title, visible above the controls.
+      const anchor = target.closest(".daylog, .r-section") || target;
+      window.scrollBy({ top: anchor.getBoundingClientRect().top - barHeight - 16 });
     } }, label);
     const actions = ctx.builtin && (ctx.pageId === "food"
       ? [jump("Correct a meal", ".meal-wrap"), jump("Adjust goals", ".slider")]
@@ -325,6 +328,22 @@ const PARTS = {
   OctaveWeek: (p, ctx) => octave(ctx.rows(p.data), ctx, p.data),
   HealthTrends: (p, ctx) => healthTrends(ctx.rows(p.data), ctx, p.data),
   SleepStages: (p, ctx) => sleepStages(ctx.rows(p.data), ctx, p.data),
+  FoodSummary: (p, ctx) => {
+    const rows = ctx.rows(p.data);
+    if (!rows.length) return dataNote(ctx, p.data);
+    const last = rows.at(-1);
+    const totals = rows.map(r => r.kcal).filter(Number.isFinite);
+    const average = totals.length ? Math.round(totals.reduce((a, b) => a + b) / totals.length) : null;
+    const figure = (value, unit, title, tone) => {
+      const box = figbox(tone);
+      box.append(h("b", {}, formatValue(value), value != null && h("small", {}, unit)), h("span", {}, title));
+      return box;
+    };
+    return h("div", { class: "figs" },
+      figure(last.kcal, "kcal", "Last logged · " + shortDate(last.date), "hot"),
+      figure(last.protein, "g", last.protein == null ? "Protein unreported" : "Protein that day"),
+      figure(average, "kcal", totals.length === 1 ? "1 logged day" : "Average · " + totals.length + " days", "inverse"));
+  },
   MealLog: (p, ctx) => mealLog(p, ctx),
   SetLogger: (p, ctx) => setLogger(p, ctx),
   RestTimer: (p, ctx) => restTimer(p, ctx),
@@ -484,8 +503,9 @@ function mealLog(p, ctx) {
   Object.keys(byDay).sort().reverse().forEach((day) => {
     const meals = byDay[day];
     const kcal = meals.reduce((t, m) => t + (m.kcal || 0), 0);
-    const protein = Math.round(meals.reduce((t, m) => t + (m.protein || 0), 0));
-    out.append(h("div", { class: "daylog" }, h("h3", {}, `${weekday(day)} ${shortDate(day)}`, h("span", {}, `${kcal} kcal, ${protein} g protein`)),
+    const known = meals.map(m => m.protein).filter(Number.isFinite);
+    const protein = known.length ? Math.round(known.reduce((a, b) => a + b)) + " g protein" : "protein unreported";
+    out.append(h("div", { class: "daylog" }, h("h3", {}, `${weekday(day)} ${shortDate(day)}`, h("span", {}, `${kcal} kcal, ${protein}`)),
       h("div", { class: "rows" }, meals.map((m) => mealRow(m, ctx)))));
   });
   return out;
