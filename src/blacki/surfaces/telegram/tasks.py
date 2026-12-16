@@ -8,7 +8,9 @@ from typing import Any, cast
 from blacki.core.storage.base import SqlStorage
 
 from .prices import USAGE, amount, valid_item
+from .private_skills import HELP as SKILL_HELP
 from .private_skills import manage
+from .quiet import GUIDE as QUIET_GUIDE
 from .quiet import configure
 
 
@@ -41,6 +43,30 @@ STATES = {
     "complete": ("completed", {"active"}),
     "cancel": ("cancelled", {"paused", "blocked", "active"}),
 }
+
+
+def command_guide() -> str:
+    """Share canonical command syntax without granting the model any actions."""
+    return f"""<private_telegram_commands>
+These commands are available in the owner's private Telegram chat.
+Explain or preview the exact command as text. Only a direct user command
+executes it. Never claim a preview changed anything. Use the current ID and
+version shown by the bot, or placeholders when unknown.
+
+{HELP}
+Use /task latest or "Where did we leave off?" for the last open checkpoint.
+Example: /task checkpoint 7 v3 Totals verified | Compare | Approve?
+
+{USAGE}
+
+Quiet hours hold routine price alerts only. Urgent watches and ordinary
+reminders are unaffected. Use the local start, end and IANA time zone.
+{QUIET_GUIDE}
+
+Private skills are reusable watch templates. Inspect the current version
+first, then approve that version explicitly. Using a skill only previews a watch.
+{SKILL_HELP}
+</private_telegram_commands>"""
 
 
 def label(value: str) -> bool:

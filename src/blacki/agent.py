@@ -259,8 +259,12 @@ def create_agent(*, include_user_scoped_tools: bool = False) -> LlmAgent:
         tool_config,
         include_user_scoped_tools=include_user_scoped_tools,
     )
+    instruction = return_instruction_root()
     if include_user_scoped_tools:
         from blacki.features.wiki import wiki_configured
+        from blacki.surfaces.telegram.tasks import command_guide
+
+        instruction += "\n\n" + command_guide()
         from blacki.features.wiki.tools import WikiToolset
 
         if wiki_configured():
@@ -289,7 +293,7 @@ def create_agent(*, include_user_scoped_tools: bool = False) -> LlmAgent:
         before_agent_callback=logging_callbacks.before_agent,
         after_agent_callback=after_agent_callbacks,
         model=build_model(),
-        instruction=return_instruction_root(),
+        instruction=instruction,
         tools=agent_tools,
         before_model_callback=logging_callbacks.before_model,
         after_model_callback=after_model_callbacks,

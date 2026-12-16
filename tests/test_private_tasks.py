@@ -97,3 +97,22 @@ async def test_verified_source(tasks: Tasks) -> None:
         assert "Review budget" in api.send_message.await_args.kwargs["text"]
         assert api.send_message.await_args.kwargs["message_thread_id"] == 9
     assert not rt.run_user_turn_calls
+
+
+def test_telegram_command_reference_is_scoped_and_uses_handler_syntax() -> None:
+    from blacki.agent import create_agent
+    from blacki.surfaces.telegram.prices import USAGE
+    from blacki.surfaces.telegram.private_skills import HELP as SKILLS
+    from blacki.surfaces.telegram.quiet import GUIDE
+
+    private = create_agent(include_user_scoped_tools=True)
+    public = create_agent()
+    assert isinstance(private.instruction, str)
+    assert isinstance(public.instruction, str)
+    for instructions in (HELP, USAGE, SKILLS, GUIDE):
+        assert instructions in private.instruction
+        assert instructions not in public.instruction
+    assert "routine price alerts only" in private.instruction
+    assert "Only a direct user command" in private.instruction
+    assert "approve that version" in private.instruction
+    assert "/task checkpoint 7 v3" in private.instruction
