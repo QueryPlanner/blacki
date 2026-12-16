@@ -32,6 +32,7 @@ from blacki.features.health.normalize import (
     _interval_seconds,
     daily_steps,
 )
+from blacki.features.health.step_index import local_key, ready
 
 logger = logging.getLogger(__name__)
 
@@ -262,20 +263,17 @@ class ArchiveProjections:
             if cached_only:
                 return None
 
-            records = _latest_records(db, owner, account, stream)
             # Public queries are limited to 90 days, including today.
             start = today - timedelta(days=89)
             if stream == "steps":
-                rows = [
-                    {"date": d.isoformat(), "value": n}
-                    for d, n in _steps_by_day(records).items()
-                    if start <= d <= today
-                ]
-            elif stream == "sleep":
-                # Preserve the original chronological tie-break for naps.
-                rows = _sleep_nights(reversed(list(records)), start, today)
+                rows = _step_projection(db, owner, account, start, today)
             else:
-                rows = _tcx_sessions(records, start, today)
+                records = _latest_records(db, owner, account, stream)
+                if stream == "sleep":
+                    # Preserve the original chronological tie-break for naps.
+                    rows = _sleep_nights(reversed(list(records)), start, today)
+                else:
+                    rows = _tcx_sessions(records, start, today)
 
             # Retain only compact numeric summaries and known TCX sport enums.
             # Never cache raw XML, provider payloads or arbitrary labels.
@@ -348,6 +346,41 @@ def _error(message: str) -> dict[str, Any]:
 # ---------------------------------------------------------------- archive
 
 
+def _step_projection(
+    db: sqlite3.Connection, owner: str, account: str, start: date, end: date
+) -> list[dict[str, Any]]:
+    """Use compact totals once indexing is complete for this account."""
+    if not ready(db, owner, account):
+        records = _latest_records(db, owner, account, "steps")
+        return [
+            {"date": d.isoformat(), "value": n}
+            for d, n in sorted(_steps_by_day(records).items())
+            if start <= d <= end
+        ]
+    # Rank across the whole account. A newer correction can invalidate a
+    # sample or move it out of the requested window, superseding the old day.
+    rows = db.execute(
+        """
+        WITH ranked AS (
+            SELECT local_day,platform,step_count,
+                   row_number() OVER (
+                       PARTITION BY local_key ORDER BY seen DESC,ordinal DESC
+                   ) AS position
+            FROM google_health_step_index
+            WHERE owner=? AND account=?
+        ), totals AS (
+            SELECT local_day,platform,sum(step_count) AS steps
+            FROM ranked
+            WHERE position=1 AND local_day BETWEEN ? AND ? AND step_count IS NOT NULL
+            GROUP BY local_day,platform
+        )
+        SELECT local_day,max(steps) FROM totals GROUP BY local_day ORDER BY local_day
+        """,
+        (owner, account, start.isoformat(), end.isoformat()),
+    )
+    return [{"date": day, "value": count} for day, count in rows]
+
+
 def _latest_records(
     db: sqlite3.Connection, owner: str, account: str, stream: str
 ) -> Iterator[dict[str, Any]]:
@@ -375,18 +408,15 @@ def _latest_records(
                     seen.add(native)
                     yield inner
             continue
-        key = str(
-            inner.get("name")
-            or inner.get("dataPointName")
-            or inner.get("exercise")
-            or digest
-        )
-        if stream == "steps" and key == digest and inner.get("dataSource"):
-            # A corrected sample without a provider ID should replace its
-            # earlier value only for the exact same source and interval.
-            interval = (inner.get("steps") or {}).get("interval")
-            if interval:
-                key = str((inner["dataSource"], interval))
+        if stream == "steps":
+            key = local_key(inner, digest)
+        else:
+            key = str(
+                inner.get("name")
+                or inner.get("dataPointName")
+                or inner.get("exercise")
+                or digest
+            )
         if key not in seen:
             seen.add(key)
             yield inner

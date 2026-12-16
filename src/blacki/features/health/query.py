@@ -26,6 +26,7 @@ from .archive_worker import _component_key
 from .catalog import HEALTH_STREAMS, HealthStream
 from .config import GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION
 from .normalize import _date_from_value
+from .step_index import ready
 from .storage import SqliteGoogleHealthStorage
 
 MAX_BYTES = 32768
@@ -84,8 +85,35 @@ _SCOPED_CTE = """
             PARTITION BY coalesce(provider_id, digest)
             ORDER BY last_seen DESC, rid DESC
         ) AS version FROM scoped
-    ), matched AS (
+    ), latest AS (
         SELECT *, health_day(payload) AS day FROM ranked WHERE version=1
+    ), matched AS (
+        SELECT * FROM latest WHERE (? IS NULL OR (day>=? AND day<?))
+    )
+"""
+
+# Start with indexed UTC dates, then reject candidates superseded on ANY day,
+# including corrections with no usable date. CROSS JOIN keeps the compact
+# indexes on the outside of both archive lookups. Exclude the candidate's own
+# digest before fetching another payload row, even for anonymous observations.
+_INDEXED_STEPS = """
+    WITH matched AS (
+        SELECT a.rowid AS rid, a.payload, s.provider_id, s.raw_day AS day
+        FROM google_health_step_index s CROSS JOIN google_health_archive a
+        WHERE s.owner=? AND s.account=? AND a.stream=? AND s.representation=?
+          AND s.raw_day>=? AND s.raw_day<?
+          AND a.owner=s.owner AND a.account=s.account AND a.digest=s.digest
+          AND NOT EXISTS (
+            SELECT 1
+            FROM google_health_step_index t CROSS JOIN google_health_archive b
+            WHERE t.owner=s.owner AND t.account=s.account
+              AND t.representation=s.representation
+              AND coalesce(t.provider_id,t.digest)=coalesce(s.provider_id,s.digest)
+              AND t.digest<>s.digest
+              AND b.owner=t.owner AND b.account=t.account
+              AND b.stream=a.stream AND b.digest=t.digest
+              AND (b.last_seen, b.rowid) > (a.last_seen, a.rowid)
+          )
     )
 """
 
@@ -173,17 +201,22 @@ def _read(
         conn.create_function("health_day", 1, lambda payload: _day(payload, spec))
         conn.create_function("health_number", 3, _number)
         params: list[Any] = [owner, account, spec.key, f"{spec.version}:{spec.method}"]
-        condition = " WHERE (? IS NULL OR (day>=? AND day<?))"
-        date_params = [start, start, end]
+        # The readiness check and the query must see the same archive snapshot.
+        conn.execute("BEGIN")
+        if spec.key == "steps" and ready(conn, owner, account):
+            cte = _INDEXED_STEPS
+            params.extend((start, end))
+        else:
+            cte = _SCOPED_CTE
+            params.extend((start, start, end))
         if operation == "aggregate":
             field_path = "$.data." + metric if metric else "$.data"
             query = "".join(
                 (
-                    _SCOPED_CTE,
-                    ", numbers AS (SELECT provider_id, health_number("
+                    cte,
+                    ", numbers AS MATERIALIZED (SELECT provider_id, health_number("
                     "json_extract(payload, ?), json_type(payload, ?), ?) AS value "
                     "FROM matched",
-                    condition,
                     ") SELECT count(*) AS matched, count(value) AS numeric_inputs, "
                     "coalesce(sum(provider_id IS NULL), 0) AS anonymous, "
                     "sum(value) AS sum_value, avg(value) AS avg_value, "
@@ -199,7 +232,6 @@ def _read(
                         field_path,
                         field_path,
                         int(metric in INT64_FIELDS),
-                        *date_params,
                     ],
                 ).fetchone()
             )
@@ -235,15 +267,14 @@ def _read(
             }
         query = "".join(
             (
-                _SCOPED_CTE,
+                cte,
                 " SELECT rid,payload,provider_id,day FROM matched",
-                condition,
-                " AND rid>? ORDER BY rid LIMIT ?",
+                " WHERE rid>? ORDER BY rid LIMIT ?",
             )
         )
         records: list[dict[str, Any]] = []
         used, has_more, last_id = 0, False, after
-        for row in conn.execute(query, [*params, *date_params, after, limit + 1]):
+        for row in conn.execute(query, [*params, after, limit + 1]):
             if len(records) == limit:
                 has_more = True
                 break

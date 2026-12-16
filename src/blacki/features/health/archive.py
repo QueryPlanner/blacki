@@ -20,7 +20,11 @@ from typing import Any
 from blacki.core.storage.base import SqlStorage
 from blacki.core.timezone import now_utc
 
+from .config import GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION
+from .step_index import SCHEMA, index_steps
+
 _SCHEMA_DDL = (
+    *SCHEMA,
     """CREATE TABLE IF NOT EXISTS google_health_archive (
         owner TEXT NOT NULL, account TEXT NOT NULL, stream TEXT NOT NULL,
         digest TEXT NOT NULL, payload TEXT NOT NULL,
@@ -117,7 +121,14 @@ class HealthArchiveStorage(SqlStorage):
         """Clear within the caller's connection lifecycle transaction."""
         tables = ["google_health_imports", "google_health_import_tokens"]
         if records:
-            tables.extend(["google_health_archive_bounds", "google_health_archive"])
+            tables.extend(
+                [
+                    "google_health_step_index",
+                    "google_health_step_progress",
+                    "google_health_archive_bounds",
+                    "google_health_archive",
+                ]
+            )
         for table in tables:
             await self._conn.execute(
                 f"DELETE FROM {table} WHERE owner = ?",  # noqa: S608
@@ -166,6 +177,52 @@ class HealthArchiveStorage(SqlStorage):
                 "SET last_seen = excluded.last_seen",
                 rows,
             )
+
+            if stream == "steps":
+                await index_steps(
+                    self._conn, owner, account, ((r[3], r[4], r[6]) for r in rows)
+                )
+
+    async def backfill_steps(
+        self, owner: str, account: str, generation: str, *, limit: int = 500
+    ) -> bool:
+        """Resume by digest, never exposing a partial index as a complete scan."""
+        async with self._transaction("BEGIN IMMEDIATE"):
+            link = await self._fetch_one(
+                """SELECT p.cursor,p.complete FROM google_health_connections c
+                   LEFT JOIN google_health_step_progress p
+                     ON p.owner=c.telegram_user_id AND p.account=c.health_user_id
+                   WHERE c.telegram_user_id=? AND c.health_user_id=?
+                     AND c.generation=? AND c.status='connected'
+                     AND c.archive_consent_version>=?""",
+                (owner, account, generation, GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION),
+            )
+            if not link or link["complete"]:
+                return True
+            cursor = link["cursor"] or ""
+            size = max(1, min(limit, 1000))
+            rows = await self._fetch_all(
+                """SELECT digest,payload,last_seen FROM google_health_archive
+                   WHERE owner=? AND account=? AND stream='steps' AND digest>?
+                   ORDER BY digest LIMIT ?""",
+                (owner, account, cursor, size),
+            )
+            if rows:
+                await index_steps(
+                    self._conn,
+                    owner,
+                    account,
+                    ((r["digest"], r["payload"], r["last_seen"]) for r in rows),
+                )
+                cursor = rows[-1]["digest"]
+            complete = len(rows) < size
+            await self._conn.execute(
+                """INSERT INTO google_health_step_progress VALUES(?,?,?,?)
+                   ON CONFLICT(owner,account) DO UPDATE SET
+                     cursor=excluded.cursor,complete=excluded.complete""",
+                (owner, account, cursor, complete),
+            )
+            return complete
 
     async def commit_page(
         self,

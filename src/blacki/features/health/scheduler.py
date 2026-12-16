@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -48,6 +49,15 @@ class GoogleHealthScheduler:
             coalesce=True,
             max_instances=1,
         )
+        self.scheduler.add_job(
+            self._index_steps,
+            trigger=IntervalTrigger(minutes=1),
+            next_run_time=now_utc(),
+            id="google_health_step_index",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+        )
         self.scheduler.start()
         self._running = True
         logger.info(
@@ -62,6 +72,20 @@ class GoogleHealthScheduler:
         self.scheduler.shutdown(wait=True)
         self._running = False
         logger.info("Google Health scheduler stopped")
+
+    async def _index_steps(self, *, batches: int = 40) -> None:
+        """Backfill old archives gradually, yielding the shared writer each batch."""
+        storage = self.service.storage
+        for link in await storage.list_active_connections():
+            for _ in range(batches):
+                if await storage.archive.backfill_steps(
+                    link.telegram_user_id,
+                    link.health_user_id,
+                    link.generation,
+                    limit=1000,
+                ):
+                    break
+                await asyncio.sleep(0.1)
 
     async def _sync_all(self) -> None:
         """Run a scheduled sync while keeping provider failures isolated."""
