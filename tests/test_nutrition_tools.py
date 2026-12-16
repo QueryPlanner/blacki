@@ -215,3 +215,24 @@ async def test_retry_without_running_worker_returns_counts(
 
     assert result["status"] == "success"
     assert result["requeued"] == 1
+
+
+async def test_retry_reports_blocked_export(container: AppContainer) -> None:
+    await _connect(container, GOOGLE_HEALTH_NUTRITION_SCOPES)
+    nutrition = container.google_health_storage.nutrition
+    await nutrition.enqueue(
+        meal_id=9,
+        owner_id=USER_ID,
+        telegram_user_id=USER_ID,
+        health_user_id=HEALTH_USER_ID,
+        payload=PAYLOAD,
+        operation="upsert",
+    )
+    await nutrition.revision_state(
+        (await nutrition.revisions(9))[0]["sequence"], "uncertain"
+    )
+    await nutrition.result(9, "failed", error="unverified_meal_id")
+    result = await retry_meal_sync(_context())
+    assert result["requeued"] == 0
+    assert result["google_health_sync"] == {"unverified_meal_id": 1}
+    assert "safe to retry" in result["message"]

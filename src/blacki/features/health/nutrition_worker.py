@@ -9,8 +9,14 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
-from .client import GoogleHealthApiError, GoogleHealthAuthError, GoogleHealthClient
+from .client import (
+    GoogleHealthApiError,
+    GoogleHealthAuthError,
+    GoogleHealthClient,
+    provider_meal_name,
+)
 from .config import GoogleHealthConfig, TokenEncryptionError, safe_error_code
+from .nutrition_storage import NutritionStorage
 from .storage import SqliteGoogleHealthStorage
 
 logger = logging.getLogger(__name__)
@@ -20,6 +26,18 @@ _MAX_BACKOFF_SECONDS = 3600.0
 _POLL_INTERVAL_SECONDS = 60.0
 _TOKEN_EXPIRY_SAFETY_MARGIN_SECONDS = 60.0
 _TERMINAL_REVISION_STATES = {"synced", "deleted", "failed", "cancelled"}
+# A completed Operation may still report an ambiguous server failure. Only
+# explicit Google RPC rejections (status or numeric code) prove no creation.
+_CREATE_REJECTIONS = {
+    "INVALID_ARGUMENT",
+    "provider_error_3",
+    "PERMISSION_DENIED",
+    "provider_error_7",
+    "RESOURCE_EXHAUSTED",
+    "provider_error_8",
+    "UNAUTHENTICATED",
+    "provider_error_16",
+}
 
 
 class NutritionExportWorker:
@@ -38,7 +56,7 @@ class NutritionExportWorker:
         self._running = False
         self._task: asyncio.Task[None] | None = None
         self._wake_event = asyncio.Event()
-        self._token_cache: dict[str, tuple[str, float]] = {}
+        self._token_cache: dict[tuple[str, str, str], tuple[str, float]] = {}
 
     async def start(self) -> None:
         """Start the dispatch loop: every 60s, or immediately on ``wake()``."""
@@ -102,7 +120,24 @@ class NutritionExportWorker:
         desired_operation = row["desired_operation"]
 
         nutrition = self.storage.nutrition
-        revisions = await nutrition.revisions(meal_id)
+        # A retained revision may belong to an earlier Google account. Never
+        # dispatch it, or cancel a more recent edit taken after the due snapshot.
+        prefix = f"users/{health_user_id}/dataTypes/nutrition-log/dataPoints/"
+        revisions = [
+            r
+            for r in await nutrition.revisions(meal_id)
+            if str(r["resource_name"]).startswith(prefix)
+        ]
+        if await nutrition.meal(meal_id) != row:
+            return
+        if desired_revision and not str(desired_revision).startswith(prefix):
+            await nutrition.result(
+                meal_id,
+                "failed",
+                error="unverified_meal_id",
+                expected_revision=desired_revision,
+            )
+            return
         pending, stale = _select_pending_revision(revisions, desired_revision)
         for revision in stale:
             await nutrition.revision_state(int(revision["sequence"]), "cancelled")
@@ -122,7 +157,9 @@ class NutritionExportWorker:
             or connection.status != "connected"
             or connection.encrypted_refresh_token is None
         ):
-            await self.storage.mark_reauthorization_required(telegram_user_id)
+            await nutrition.result(
+                meal_id, "authorization_required", expected_revision=desired_revision
+            )
             return
         if connection.health_user_id != health_user_id:
             await nutrition.result(
@@ -147,29 +184,46 @@ class NutritionExportWorker:
             )
         except TokenEncryptionError:
             await self.storage.mark_reauthorization_required(
-                telegram_user_id, "stored_token_invalid"
+                telegram_user_id, "stored_token_invalid", expected=connection
             )
             return
 
+        token_key = (telegram_user_id, health_user_id, connection.generation)
         try:
-            access_token = await self._get_access_token(health_user_id, refresh_token)
+            access_token = await self._get_access_token(token_key, refresh_token)
+            if pending["state"] == "queued" and not await nutrition.claim_revision(
+                int(pending["sequence"]), row, connection.generation
+            ):
+                return
             outcome, error = await self._execute_revision_op(
-                nutrition, access_token, pending
+                nutrition, access_token, pending, health_user_id
             )
         except GoogleHealthAuthError as exc:
-            self._token_cache.pop(health_user_id, None)
+            self._token_cache.pop(token_key, None)
             await self.storage.mark_reauthorization_required(
-                telegram_user_id, exc.error_code or "authorization_required"
+                telegram_user_id,
+                exc.error_code or "authorization_required",
+                expected=connection,
             )
             return
         except GoogleHealthApiError as exc:
             await self._backoff(nutrition, meal_id, attempts, desired_revision, exc)
             return
 
+        # An edit or withdrawal took over while Google rejected the old create.
+        # A withdrawal shares its local key, so the revision check alone is
+        # insufficient to protect its status from the obsolete result.
+        if outcome == "superseded":
+            return
         if outcome == "resolved":
             await nutrition.record_remote_result(int(pending["sequence"]))
             still_pending, _ = _select_pending_revision(
-                await nutrition.revisions(meal_id), desired_revision
+                [
+                    r
+                    for r in await nutrition.revisions(meal_id)
+                    if str(r["resource_name"]).startswith(prefix)
+                ],
+                desired_revision,
             )
             await nutrition.result(
                 meal_id,
@@ -191,81 +245,125 @@ class NutritionExportWorker:
         else:
             await self._backoff(nutrition, meal_id, attempts, desired_revision, error)
 
-    async def _get_access_token(self, health_user_id: str, refresh_token: str) -> str:
+    async def _get_access_token(
+        self, token_key: tuple[str, str, str], refresh_token: str
+    ) -> str:
         """Return a cached access token, refreshing only on miss or expiry."""
         now = datetime.now(UTC).timestamp()
-        cached = self._token_cache.get(health_user_id)
+        cached = self._token_cache.get(token_key)
         if cached is not None and cached[1] > now:
             return cached[0]
 
         token = await self.client.refresh_access_token(refresh_token)
         expires_in = token.expires_in if token.expires_in is not None else 0
         expires_at = now + max(0.0, expires_in - _TOKEN_EXPIRY_SAFETY_MARGIN_SECONDS)
-        self._token_cache[health_user_id] = (token.access_token, expires_at)
+        self._token_cache[token_key] = (token.access_token, expires_at)
         return token.access_token
 
     async def _execute_revision_op(
-        self, nutrition: Any, access_token: str, revision: dict[str, Any]
+        self,
+        nutrition: NutritionStorage,
+        access_token: str,
+        revision: dict[str, Any],
+        health_user_id: str,
     ) -> tuple[str, Exception | None]:
-        """Dispatch or reconcile one upsert or delete revision."""
+        """Dispatch a single revision. Only verified deletes are replayable."""
         sequence = int(revision["sequence"])
-        resource_name = str(revision["resource_name"])
-        is_upsert = str(revision["operation"]) == "upsert"
-        terminal = "synced" if is_upsert else "deleted"
+        is_upsert = revision["operation"] == "upsert"
+        resource_name = (
+            None
+            if is_upsert
+            else provider_meal_name(revision["delete_target"], health_user_id)
+        )
 
-        if str(revision["state"]) in {"uncertain", "in_flight"}:
+        async def unverified() -> tuple[str, Exception]:
+            # Uncertain creates remain barriers to every later correction.
+            # They must never become eligible for the manual retry command.
+            await nutrition.revision_state(
+                sequence, "uncertain" if is_upsert else "failed"
+            )
+            return "failed", _ProviderError("unverified_meal_id")
+
+        async def rejected(
+            error: Exception, *, retry: bool = False
+        ) -> tuple[str, Exception | None]:
+            if await nutrition.reject_revision(
+                sequence, "queued" if retry else "failed"
+            ):
+                return "superseded", None
+            return ("retry" if retry else "failed"), error
+
+        if is_upsert:
+            if revision["state"] != "queued":
+                return await unverified()
+        elif not resource_name:
+            return await unverified()
+        elif revision["state"] == "failed":
+            return "failed", _ProviderError("prior_delete_failed")
+        elif revision["state"] in {"uncertain", "in_flight"}:
             try:
-                point = await self.client.get_data_point(access_token, resource_name)
+                await self.client.get_data_point(access_token, resource_name)
             except GoogleHealthAuthError:
                 raise
             except GoogleHealthApiError as exc:
                 if exc.status_code == 404:
-                    await nutrition.revision_state(
-                        sequence, "queued" if is_upsert else "deleted"
-                    )
-                    return ("retry" if is_upsert else "resolved"), None
+                    await nutrition.revision_state(sequence, "deleted")
+                    return "resolved", None
                 if _is_transient(exc):
                     return "retry", exc
                 await nutrition.revision_state(sequence, "failed")
                 return "failed", exc
-            if not is_upsert:
-                await nutrition.revision_state(sequence, "queued")
-                return "retry", None
-            if _nutrition_log_matches(point, json.loads(revision["payload_json"])):
-                await nutrition.revision_state(sequence, "synced")
-                return "resolved", None
-            await nutrition.revision_state(sequence, "failed")
-            return "failed", _ProviderError("verification_mismatch")
+            await nutrition.revision_state(sequence, "queued")
+            return "retry", None
 
-        await nutrition.revision_state(sequence, "in_flight")
         try:
-            operation = (
-                await self.client.create_nutrition_log(
-                    access_token, resource_name, json.loads(revision["payload_json"])
+            if resource_name:
+                operation = await self.client.delete_nutrition_log(
+                    access_token, resource_name
                 )
-                if is_upsert
-                else await self.client.delete_nutrition_log(access_token, resource_name)
-            )
+            else:
+                operation = await self.client.create_nutrition_log(
+                    access_token,
+                    revision["resource_name"],
+                    json.loads(revision["payload_json"]),
+                )
         except GoogleHealthAuthError:
+            await nutrition.reject_revision(sequence, "queued")
             raise
         except GoogleHealthApiError as exc:
             if not is_upsert and exc.status_code == 404:
                 await nutrition.revision_state(sequence, "deleted")
                 return "resolved", None
+            if exc.status_code == 429:
+                return await rejected(exc, retry=True)
+            if is_upsert and exc.status_code not in {400, 403, 404, 422}:
+                return await unverified()
             if _is_transient(exc):
                 await nutrition.revision_state(sequence, "uncertain")
                 return "retry", exc
-            await nutrition.revision_state(sequence, "failed")
-            return "failed", exc
+            return await rejected(exc)
 
         if operation.successful:
-            await nutrition.revision_state(sequence, terminal)
+            if is_upsert:
+                name = provider_meal_name(
+                    (operation.response or {}).get("name"), health_user_id
+                )
+                if not name or not await nutrition.confirm_create(sequence, name):
+                    return await unverified()
+            else:
+                await nutrition.revision_state(sequence, "deleted")
             return "resolved", None
         if not operation.done:
+            if is_upsert:
+                return await unverified()
             await nutrition.revision_state(sequence, "uncertain")
             return "retry", None
-        await nutrition.revision_state(sequence, "failed")
-        return "failed", _ProviderError(operation.error_code)
+        if is_upsert and (
+            operation.response is not None
+            or operation.error_code not in _CREATE_REJECTIONS
+        ):
+            return await unverified()
+        return await rejected(_ProviderError(operation.error_code))
 
     async def _backoff(
         self,
@@ -306,6 +404,8 @@ def _select_pending_revision(
     """Pick the oldest unresolved revision, cancelling never-dispatched creates."""
     stale: list[dict[str, Any]] = []
     for revision in revisions:
+        if revision["operation"] == "delete" and revision["state"] == "failed":
+            return revision, stale
         if str(revision["state"]) in _TERMINAL_REVISION_STATES:
             continue
         if (
@@ -343,13 +443,3 @@ def _safe_error_code(error: Exception | None) -> str | None:
     return safe_error_code(
         code if isinstance(code, str) else None, type(error).__name__
     )
-
-
-def _nutrition_log_matches(point: dict[str, Any], payload: dict[str, Any]) -> bool:
-    remote = point.get("nutritionLog")
-    intended = payload.get("nutritionLog")
-    if not isinstance(remote, dict) or not isinstance(intended, dict):
-        return False
-    return remote.get("foodDisplayName") == intended.get("foodDisplayName") and (
-        remote.get("energy") or {}
-    ).get("kcal") == (intended.get("energy") or {}).get("kcal")

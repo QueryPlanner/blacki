@@ -254,6 +254,7 @@ def test_health_sync_formatters() -> None:
                     "pending": 2,
                     "synced": 3,
                     "failed": 1,
+                    "unverified_meal_id": 5,
                     "authorization_required": 4,
                 },
             ),
@@ -264,6 +265,7 @@ def test_health_sync_formatters() -> None:
         "3 synced",
         "1 failed",
         "4 awaiting authorization",
+        "5 blocked (Google meal ID unverified, no automatic retry)",
         "pending includes deletions",
     ):
         assert phrase in text

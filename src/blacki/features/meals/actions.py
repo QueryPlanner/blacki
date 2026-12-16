@@ -371,6 +371,8 @@ async def retry_meal_sync(tool_context: ToolContext) -> dict[str, Any]:
             "message": (
                 f"Queued {requeued} failed meal export(s) for retry."
                 if requeued
+                else "No failed meal exports are safe to retry."
+                if counts.get("unverified_meal_id")
                 else "There are no failed meal exports to retry."
             ),
             "google_health_sync": counts,

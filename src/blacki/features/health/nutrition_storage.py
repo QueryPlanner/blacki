@@ -89,6 +89,14 @@ class NutritionStorage(SqlStorage):
             """
         )
 
+        # Retain the immutable local key for queued corrections. Only a completed
+        # provider response may supply an ID for a future remote deletion.
+        await self._ensure_columns("nutrition_revisions", {"provider_name": "TEXT"})
+        await self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS nutrition_provider_name "
+            "ON nutrition_revisions(provider_name) WHERE provider_name IS NOT NULL"
+        )
+
     async def enqueue(
         self,
         *,
@@ -150,7 +158,11 @@ class NutritionStorage(SqlStorage):
                 """
                 INSERT INTO nutrition_revisions
                     (meal_id, resource_name, operation, payload_json, state)
-                VALUES (?, ?, ?, ?, 'queued')
+                SELECT ?, ?, ?, ?, 'queued'
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM nutrition_revisions WHERE meal_id = ?
+                    AND resource_name = ? AND operation = ? AND state != 'cancelled'
+                )
                 """,
                 (
                     meal_id,
@@ -159,6 +171,9 @@ class NutritionStorage(SqlStorage):
                     json.dumps(payload, allow_nan=False)
                     if payload is not None
                     else None,
+                    meal_id,
+                    resource_name,
+                    operation,
                 ),
             )
 
@@ -182,7 +197,15 @@ class NutritionStorage(SqlStorage):
     async def revisions(self, meal_id: int) -> list[dict[str, Any]]:
         """Return all immutable revisions, including terminal states."""
         return await self._fetch_all(
-            "SELECT * FROM nutrition_revisions WHERE meal_id = ? ORDER BY sequence",
+            """
+            SELECT r.*, (
+                SELECT u.provider_name FROM nutrition_revisions u
+                WHERE u.meal_id = r.meal_id
+                              AND u.resource_name = r.resource_name
+                  AND u.operation = 'upsert' AND u.state = 'synced'
+            ) AS delete_target
+            FROM nutrition_revisions r WHERE r.meal_id = ? ORDER BY r.sequence
+            """,
             (meal_id,),
         )
 
@@ -209,7 +232,7 @@ class NutritionStorage(SqlStorage):
     async def latest_remote_resource(
         self, meal_id: int, health_user_id: str | None = None
     ) -> str | None:
-        """Return the latest known remote create resource for one meal."""
+        """Return the local key for the last potentially dispatched create."""
         for revision in reversed(await self.revisions(meal_id)):
             resource_name = revision.get("resource_name")
             if (
@@ -236,6 +259,77 @@ class NutritionStorage(SqlStorage):
             (meal_id, health_user_id, health_user_id),
         )
         return str(row["resource_name"]) if row is not None else None
+
+    async def claim_revision(
+        self, sequence: int, row: dict[str, Any], generation: str
+    ) -> bool:
+        """Claim once, after token refresh, only while the exact link and edit stand."""
+        return bool(
+            await self._execute_write(
+                """
+            UPDATE nutrition_revisions SET state = 'in_flight'
+            WHERE sequence = ? AND meal_id = ? AND state = 'queued'
+            AND EXISTS (
+                SELECT 1 FROM nutrition_exports e JOIN google_health_connections c
+                  ON c.telegram_user_id = e.telegram_user_id
+                 AND c.health_user_id = e.health_user_id
+                WHERE e.meal_id = nutrition_revisions.meal_id
+                  AND e.telegram_user_id = ? AND e.health_user_id = ?
+                  AND e.status = 'pending' AND e.desired_revision IS ?
+                  AND c.status = 'connected' AND c.generation = ?
+            )
+            """,
+                (
+                    sequence,
+                    row["meal_id"],
+                    row["telegram_user_id"],
+                    row["health_user_id"],
+                    row["desired_revision"],
+                    generation,
+                ),
+            )
+        )
+
+    async def confirm_create(self, sequence: int, provider_name: str) -> bool:
+        """Bind the returned ID atomically. Never transfer one meal's ID to another."""
+        return bool(
+            await self._execute_write(
+                """
+            UPDATE OR IGNORE nutrition_revisions
+            SET state = 'synced', provider_name = ?
+            WHERE sequence = ? AND operation = 'upsert'
+              AND state = 'in_flight' AND provider_name IS NULL
+            """,
+                (provider_name, sequence),
+            )
+        )
+
+    async def reject_revision(self, sequence: int, state: str) -> bool:
+        """Retire a withdrawal queued during a definitively rejected create.
+
+        Only the dispatch that received the rejection has this proof. Never
+        infer it on restart from a missing ID or an old terminal state.
+        """
+        async with self._transaction():
+            superseded = await self._execute_write(
+                """
+                UPDATE nutrition_revisions SET state = 'cancelled'
+                WHERE operation = 'delete' AND state = 'queued' AND sequence > ?
+                  AND (meal_id, resource_name) IN (
+                      SELECT meal_id, resource_name FROM nutrition_revisions
+                      WHERE sequence = ? AND operation = 'upsert'
+                        AND state = 'in_flight' AND provider_name IS NULL
+                  )
+                """,
+                (sequence, sequence),
+                use_lock=False,
+            )
+            await self._conn.execute(
+                "UPDATE nutrition_revisions SET state = ? "
+                "WHERE sequence = ? AND state = 'in_flight'",
+                ("cancelled" if superseded else state, sequence),
+            )
+            return bool(superseded)
 
     async def revision_state(self, sequence: int, state: str) -> None:
         """Record provider progress for one immutable revision."""
@@ -496,7 +590,9 @@ class NutritionStorage(SqlStorage):
             """
             UPDATE nutrition_revisions
             SET state = 'cancelled'
-            WHERE meal_id = ? AND state IN ('queued', 'in_flight', 'uncertain')
+            WHERE meal_id = ? AND (state = 'queued' OR (
+                    operation = 'delete' AND state IN ('in_flight', 'uncertain')
+                ))
               AND resource_name LIKE ?
             """,
             (meal_id, f"users/{health_user_id}/dataTypes/nutrition-log/dataPoints/%"),
@@ -520,9 +616,23 @@ class NutritionStorage(SqlStorage):
         """Return durable non-cancelled export counts for one identity."""
         rows = await self._fetch_all(
             """
-            SELECT status, COUNT(*) AS count FROM nutrition_exports
+            SELECT CASE WHEN status = 'failed' AND (
+                error_code = 'unverified_meal_id' OR EXISTS (
+                    SELECT 1 FROM nutrition_revisions d
+                    WHERE d.meal_id = e.meal_id AND d.operation = 'delete'
+                      AND d.state = 'failed'
+                      AND instr(d.resource_name, 'users/'||e.health_user_id||'/') = 1
+                      AND NOT EXISTS (
+                          SELECT 1 FROM nutrition_revisions u
+                          WHERE u.meal_id = d.meal_id
+                              AND u.resource_name = d.resource_name
+                            AND u.operation = 'upsert' AND u.provider_name IS NOT NULL
+                      )
+                )
+            ) THEN 'unverified_meal_id' ELSE status END AS status, COUNT(*) AS count
+            FROM nutrition_exports e
             WHERE telegram_user_id = ? AND status != 'cancelled'
-            GROUP BY status
+            GROUP BY 1
             """,
             (user_id,),
         )
@@ -561,7 +671,9 @@ class NutritionStorage(SqlStorage):
                 UPDATE nutrition_revisions SET state = 'cancelled'
                 WHERE meal_id IN (
                     SELECT meal_id FROM nutrition_exports WHERE telegram_user_id = ?
-                ) AND state IN ('queued', 'in_flight', 'uncertain')
+                ) AND (state = 'queued' OR (
+                    operation = 'delete' AND state IN ('in_flight', 'uncertain')
+                ))
                 """,
                 (user_id,),
             )
@@ -593,11 +705,22 @@ class NutritionStorage(SqlStorage):
             for row in rows:
                 revision = await self._fetch_one(
                     """
-                    SELECT sequence FROM nutrition_revisions
-                    WHERE meal_id = ? AND resource_name = ? AND state = 'failed'
-                    ORDER BY sequence DESC LIMIT 1
+                    SELECT r.sequence FROM nutrition_revisions r
+                    WHERE r.meal_id = ? AND r.state = 'failed'
+                      AND instr(r.resource_name, 'users/' || ? || '/') = 1
+                      AND (
+                          (r.operation = 'upsert' AND r.resource_name = ?)
+                          OR (r.operation = 'delete' AND EXISTS (
+                            SELECT 1 FROM nutrition_revisions u
+                            WHERE u.meal_id = r.meal_id
+                              AND u.resource_name = r.resource_name
+                              AND u.operation = 'upsert' AND u.state = 'synced'
+                              AND u.provider_name IS NOT NULL
+                          ))
+                      )
+                    ORDER BY r.sequence LIMIT 1
                     """,
-                    (int(row["meal_id"]), row["desired_revision"]),
+                    (int(row["meal_id"]), health_user_id, row["desired_revision"]),
                 )
                 if revision is None:
                     continue
