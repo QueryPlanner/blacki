@@ -259,6 +259,43 @@ assert.match(center.main.text, /Delivery failed/);
 assert.match(center.main.text, /Delivery unconfirmed/);
 assert.match(center.main.text, /<img>Water.*08:30/);
 const all = element => [element, ...element.children.flatMap(all)];
+// Schedule labels use the reminder's clock, even when the test device is in
+// another zone. The full instructions remain inert text inside a disclosure.
+const daily = activityData.reminders[0];
+const longPrompt = "Check the morning readings. ".repeat(4) + "Extraordinary findings.\n<img src=x> End of instructions.";
+const calendar = renderControl({ ...noActivity, reminders: [
+  { ...daily, message: longPrompt },
+  { ...daily, clock: "20:30", trigger_time: "2026-12-16T15:00:00Z", message: "Evening review" },
+  { ...daily, clock: "09:30", trigger_time: "2027-01-01T04:00:00Z", recurrence_text: "Monthly on the 1st", message: "Month review" },
+  { ...daily, clock: "09:00", paused: true, recurrence_text: "Every Monday", message: "Walk" },
+  { ...daily, clock: null, recurrence_text: "Custom schedule", custom_rule: "*/15 * * * *", message: "Custom check" },
+] }, {}, {});
+const labels = all(calendar).filter(el => el.tag === "h3").map(el => el.text);
+assert.deepEqual(labels, ["Daily at 08:30", "Daily at 20:30", "Monthly on the 1st at 09:30", "Every Monday at 09:00", "Custom schedule"]);
+assert.match(calendar.text, /Evening review.*16 Dec.*20:30.*Asia\/Kolkata/);
+assert.match(calendar.text, /Month review.*1 Jan.*09:30.*Asia\/Kolkata/);
+assert.match(calendar.text, /Walk.*Paused.*Asia\/Kolkata/);
+const previews = all(calendar).filter(el => el.className === "reminder-preview");
+assert.equal(previews[0].text, "Check the morning readings. ".repeat(4).trim() + "…");
+assert.equal(previews[1].text, "Evening review");
+const disclosures = all(calendar).filter(el => el.tag === "details");
+assert.equal(disclosures.length, 2);
+assert.ok(!disclosures[0].open);
+assert.equal(disclosures[0].children[0].text, "Full instructions");
+assert.equal(disclosures[0].children[1].text, longPrompt);
+assert.equal(all(calendar).filter(el => el.tag === "img").length, 0);
+assert.equal(disclosures[1].children[0].text, "Schedule details");
+assert.match(disclosures[1].children[1].text, /\*\/15/);
+assert.ok(!all(calendar).some(el => el["aria-label"]?.includes("End of instructions")));
+const clipBoundary = renderControl({ ...noActivity, reminders: [
+  { ...daily, message: "a".repeat(120) },
+  { ...daily, message: "a".repeat(120) + " tail" },
+  { ...daily, message: "🏃".repeat(121) },
+] }, {}, {});
+assert.deepEqual(all(clipBoundary).filter(el => el.className === "reminder-preview").map(n => n.text),
+  ["a".repeat(120), "a".repeat(120) + "…", "🏃".repeat(120) + "…"]);
+const failedReminder = renderControl({ ...noActivity, failures: [{ ...activityData.failures[0], message: longPrompt }] }, {}, {});
+assert.equal(all(failedReminder).find(el => el.tag === "details").children[1].text, longPrompt);
 all(center.main).find(node => node.text === "Refresh" && node.children.length).dispatchEvent(new Event("click"));
 await tick();
 assert.equal(center.requests[1].url, "/miniapp/api/control");
@@ -322,6 +359,9 @@ time.value = "19:15";
 await tap(change);
 assert.match(questions.at(-1), /19:15 Asia\/Kolkata/);
 assert.deepEqual(posted.pop(), { target: "reminder", id: 20, version: 4, action: "time", confirmed: true, clock: "19:15" });
+const revised = renderControl({ ...noActivity, reminders: [{ ...daily, version: 5, clock: "19:15", trigger_time: "2026-12-16T13:45:00Z" }] }, controlsUI, controlsAPI);
+assert.match(revised.text, /Daily at 19:15.*16 Dec.*19:15/);
+assert.equal(byLabel(revised, "Time for <img>Water").value, "19:15");
 const paused = renderControl({ ...noActivity, reminders: [
   { id: 10, version: 7, message: "Hourly", paused: true, clock: null },
 ] }, controlsUI, { control() { throw new Error("Stale schedule"); } });
@@ -337,11 +377,16 @@ const renderWidgets = (pageId, children, data = {}, kind = "builtin") => renderP
   pageId, kind, data, ui: controlsUI, api: controlsAPI,
   ir: { vars: { goal: { value: 140 } }, root: widget("Page", { title: pageId, children }) },
 }));
-let scrolled;
+let scrolled, barHeight = 148;
 Element.prototype.querySelector = function (selector) {
   return all(this).find(node => node.className === selector.slice(1));
 };
-Element.prototype.scrollIntoView = function () { scrolled = this.className; };
+document.querySelector = selector => selector === ".appbar"
+  ? { getBoundingClientRect: () => ({ height: barHeight }) } : null;
+Element.prototype.getBoundingClientRect = function () {
+  return { top: { slider: 424, "meal-wrap": 864, ex: 652 }[this.className] };
+};
+window.scrollBy = ({ top }) => { scrolled = top; };
 const meals = { meals: { rows: [
   { id: 5, name: "Rice", date: "2026-10-05", kcal: 250, protein: 8 },
   { id: null, source: "google_health", name: "Recorded in Fitbit", date: "2026-10-05", kcal: 150 },
@@ -353,7 +398,7 @@ const foodWidgets = [
 ];
 const food = renderWidgets("food", foodWidgets, meals);
 await tap(byText(food, "Adjust goals"));
-assert.equal(scrolled, "slider");
+assert.equal(scrolled, 424 - 148 - 16);
 await tap(byLabel(food, "Increase Protein"));
 accept = false;
 await tap(byText(food, "Save protein"));
@@ -362,7 +407,7 @@ accept = true;
 await tap(byText(food, "Save protein"));
 assert.deepEqual(posted.pop().args, { kind: "protein_g", value: 145 });
 await tap(byText(food, "Correct a meal"));
-assert.equal(scrolled, "meal-wrap");
+assert.equal(scrolled, 864 - 148 - 16);
 assert.equal(all(food).filter(node => node.className === "meal-edit").length, 1);
 await tap(byText(food, "Edit"));
 await tap(byText(food, "+50 kcal"));
@@ -377,8 +422,9 @@ const custom = renderWidgets("food", foodWidgets, meals, "agent");
 assert.equal(byText(custom, "Correct a meal"), undefined);
 assert.equal(byText(custom, "+50 kcal"), undefined);
 const lifting = renderWidgets("training", [widget("SetLogger", { exercise: "Back squat", sets: [[55, 5]] })]);
+barHeight = 180; // A narrower phone now wraps the top bar.
 await tap(byText(lifting, "Log a lift"));
-assert.equal(scrolled, "ex");
+assert.equal(scrolled, 652 - 180 - 16);
 await tap(byText(lifting, "Bench press"));
 await tap(byText(lifting, "Done"));
 await tap(byText(lifting, "Deadlift"));
