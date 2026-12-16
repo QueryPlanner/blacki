@@ -7,6 +7,7 @@ import json
 import socket
 import sys
 from collections.abc import AsyncIterator, Generator
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
@@ -836,3 +837,27 @@ async def test_serve_and_stop_miniapp_edge_cases(
     with contextlib.suppress(asyncio.CancelledError):
         await hung
     assert miniapp_server._miniapp_task is None
+
+
+async def test_retention_is_independent_of_user_commands(
+    server: Any, tmp_path: Path
+) -> None:
+    from blacki.container import AppContainer
+    from blacki.core.storage.sqlite import create_connection
+    from blacki.surfaces.telegram.tasks import Owner, Tasks
+
+    conn = await create_connection(tmp_path / "retention.db")
+    try:
+        container = AppContainer(conn=conn)
+        await container.user_file_storage.initialize()
+        tasks = Tasks(conn, container.lock)
+        await tasks.initialize()
+        owner = Owner("test", 42)
+        await tasks.command(owner, "/task new Sample")
+        await tasks.command(owner, "/task complete 1 1")
+        await conn.execute("UPDATE private_tasks SET updated=0")
+        assert await tasks.read(owner, 1)
+        await server._run_retention(container)
+        assert await tasks.read(owner, 1) is None
+    finally:
+        await conn.close()

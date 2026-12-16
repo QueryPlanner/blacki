@@ -120,10 +120,10 @@ class Tasks(SqlStorage):
                 version INTEGER NOT NULL DEFAULT 1, preview INTEGER NOT NULL DEFAULT 0
             )
         """)
-        await self.cleanup()
 
     async def cleanup(self) -> None:
-        await self._conn.execute(
+        """Run the existing closed-task retention policy from maintenance only."""
+        await self._execute_write(
             "DELETE FROM private_tasks WHERE status IN "
             "('cancelled','completed','expired','exhausted') "
             "AND updated < unixepoch()-2592000"
@@ -186,7 +186,6 @@ class Tasks(SqlStorage):
         if command.partition(" ")[0] == "/watch":
             return await self.create_watch(owner, command, int(time.time()))
         async with self._transaction("BEGIN IMMEDIATE"):
-            await self.cleanup()
             if command.partition(" ")[0] == "/skill":
                 return await manage(self, owner, command)
             if command.partition(" ")[0] == "/quiet":

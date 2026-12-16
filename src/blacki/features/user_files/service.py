@@ -197,7 +197,7 @@ class UserFileService:
     ) -> IngestResult:
         now = datetime.now(UTC)
         now_iso = now.isoformat()
-        await self.storage.cleanup_expired(now_iso)
+        await self.storage.release_expired_duplicate(owner_id, digest, now_iso)
         existing = await self.storage.get_by_hash(owner_id, digest, now_iso)
         if existing is not None:
             await self.storage.touch_duplicate(
@@ -252,7 +252,6 @@ class UserFileService:
     ) -> list[StoredUserFile]:
         """List available files for one authenticated owner."""
         now_iso = datetime.now(UTC).isoformat()
-        await self.storage.cleanup_expired(now_iso)
         records = await self.storage.list_available(
             owner_id, query, max(1, min(limit, 50)), now_iso
         )
