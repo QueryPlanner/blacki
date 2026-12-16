@@ -34,6 +34,10 @@ class Reminder(BaseModel):
     private_telegram: bool | None = None
 
     @property
+    def occurrence(self) -> str:
+        return f"reminder:{self.id}:{self.trigger_time}"
+
+    @property
     def is_recurring(self) -> bool:
         """True when this reminder will be rescheduled after firing."""
         return bool(self.recurrence_rule)
@@ -64,6 +68,47 @@ class SqliteReminderStorage(SqlStorage):
         )
         await self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_reminders_user_id ON reminders (user_id)"
+        )
+
+        await self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS reminder_runs (
+                occurrence TEXT PRIMARY KEY, reminder_id INTEGER NOT NULL,
+                trigger_time TEXT NOT NULL, state TEXT NOT NULL,
+                created INTEGER NOT NULL DEFAULT (unixepoch()),
+                UNIQUE(reminder_id, trigger_time)
+            )
+        """)
+
+    async def claim(
+        self, reminder: Reminder, next_time: str | None, state: str
+    ) -> bool:
+        """Advance exactly the selected occurrence before running any tools."""
+        async with self._transaction("BEGIN IMMEDIATE"):
+            won = await self._execute_write(
+                "INSERT OR IGNORE INTO reminder_runs "
+                "(occurrence, reminder_id, trigger_time, state) "
+                "SELECT ?, id, trigger_time, ? FROM reminders "
+                "WHERE id=? AND user_id=? AND trigger_time=? AND is_sent=0",
+                (
+                    reminder.occurrence,
+                    state,
+                    reminder.id,
+                    reminder.user_id,
+                    reminder.trigger_time,
+                ),
+                use_lock=False,
+            )
+            if won and next_time:
+                await self._conn.execute(
+                    "UPDATE reminders SET trigger_time=? WHERE id=?",
+                    (next_time, reminder.id),
+                )
+            return bool(won)
+
+    async def finish_run(self, reminder: Reminder, state: str) -> None:
+        await self._execute_write(
+            "UPDATE reminder_runs SET state=? WHERE occurrence=? AND state='running'",
+            (state, reminder.occurrence),
         )
 
     async def add_reminder(self, reminder: Reminder) -> int:
@@ -98,7 +143,10 @@ class SqliteReminderStorage(SqlStorage):
         now = now_utc().isoformat(timespec="seconds")
         rows = await self._fetch_all(
             f"SELECT {_REMINDER_COLS} FROM reminders "  # noqa: S608
-            "WHERE trigger_time <= ? AND is_sent = 0 ORDER BY trigger_time ASC LIMIT ?",
+            "WHERE trigger_time <= ? AND is_sent = 0 AND NOT EXISTS "
+            "(SELECT 1 FROM reminder_runs r WHERE r.reminder_id=reminders.id "
+            "AND r.trigger_time=reminders.trigger_time) ORDER BY trigger_time "
+            "ASC LIMIT ?",
             (now, DUE_REMINDERS_FETCH_LIMIT),
         )
         return [Reminder.model_validate(r) for r in rows]
@@ -125,7 +173,15 @@ class SqliteReminderStorage(SqlStorage):
     async def get_user_reminders(
         self, user_id: str, include_sent: bool = False
     ) -> list[Reminder]:
-        sent_filter = "" if include_sent else " AND is_sent = 0"
+        sent_filter = (
+            ""
+            if include_sent
+            else (
+                " AND is_sent = 0 AND NOT EXISTS (SELECT 1 FROM reminder_runs r "
+                "WHERE r.reminder_id=reminders.id AND "
+                "r.trigger_time=reminders.trigger_time)"
+            )
+        )
         rows = await self._fetch_all(
             f"SELECT {_REMINDER_COLS} FROM reminders "  # noqa: S608
             f"WHERE user_id = ?{sent_filter} ORDER BY trigger_time ASC",
