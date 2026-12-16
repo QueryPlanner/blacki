@@ -326,6 +326,12 @@ _RAW_COMPONENTS: list[tuple[str, list[tuple[Any, ...]]]] = [
         "Widgets",
         [
             (
+                "HealthTrends",
+                "Compare 7 or 28 complete days and inspect the daily readings.",
+                (_DATA,),
+                'trends = HealthTrends(Query("health.history"))',
+            ),
+            (
                 "OctaveWeek",
                 "The last 7 days as piano keys; tap a day for its numbers.",
                 (),

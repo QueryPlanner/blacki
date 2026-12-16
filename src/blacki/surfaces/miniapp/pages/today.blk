@@ -1,5 +1,5 @@
 # Today: built-in, locked. Blacki can read this page but not edit it.
-root = Page("Your week, played back.", [week, pinned, recovery, protein, meals, moving], subtitle: "Sleep, heart and food from your archive. Tap a day to see how it went.")
+root = Page("Today", [pinned, week, recovery, protein, meals, moving])
 days = Query("health.days", {days: 14})
 food = Query("food.days", {days: 14})
 targets = Query("targets")
@@ -16,9 +16,9 @@ slept = Stat("Latest sleep", Round(Latest(days.asleep) / 60, 1), unit: "h", tone
 rhr = Stat("Resting heart rate", Latest(days.resting_hr), unit: "bpm")
 hrvBars = KeyBars(days, "date", "hrv", highlight: hrv >= Avg(days.hrv))
 
-protein = Section("Protein", [goalSlider, proteinRing, saveGoal])
-goalSlider = Slider($goal, "Daily protein goal", 60, 220, step: 5, unit: "g")
-proteinRing = Ring(Percent(food, protein >= $goal), "of logged days reached the goal")
+protein = Section("Try a protein goal", [goalSlider, proteinRing, saveGoal])
+goalSlider = Slider($goal, "Preview daily target", 60, 240, step: 5, unit: "g")
+proteinRing = Ring(Percent(food, protein >= $goal), "of logged days reached this value")
 saveGoal = Button("Save goal", @SaveTarget("protein_g", $goal))
 
 meals = Section("What you ate", [mealLog])

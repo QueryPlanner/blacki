@@ -430,7 +430,10 @@ def _param(
         return out_sets
     if kind == "query":
         name = _query_ref(ctx, expr, where)
-        query_fields[p.name] = SOURCES[ctx.queries[name]["source"]].fields
+        source = ctx.queries[name]["source"]
+        if owner == "HealthTrends" and source != "health.history":
+            ctx.bail('HealthTrends needs Query("health.history")', line)
+        query_fields[p.name] = SOURCES[source].fields
         return name
     if kind == "predicate":
         if p.of not in query_fields:
