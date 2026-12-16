@@ -16,6 +16,8 @@ from google.adk.events.event_actions import EventActions, EventCompaction
 from google.adk.models.llm_request import LlmRequest
 from google.genai import types
 
+from blacki.core.exceptions import ProviderError
+
 from ..catalog import get_model, lowest_effort_above_none
 
 logger = logging.getLogger(__name__)
@@ -48,11 +50,19 @@ class OpenAIEventsSummarizer(LlmEventSummarizer):
 
         summary_content: types.Content | None = None
         usage_metadata: types.GenerateContentResponseUsageMetadata | None = None
-        async for response in self._llm.generate_content_async(request, stream=False):
-            if response.content:
-                summary_content = response.content
-                usage_metadata = response.usage_metadata
-                break
+        try:
+            async for response in self._llm.generate_content_async(
+                request, stream=False
+            ):
+                if response.content:
+                    summary_content = response.content
+                    usage_metadata = response.usage_metadata
+                    break
+        except ProviderError:
+            # ADK also compacts after a successful reply. Keep that reply and
+            # the complete history available if the optional summary fails.
+            logger.warning("OpenAI summary unavailable, deferring compaction.")
+            return None
 
         if summary_content is None:
             return None

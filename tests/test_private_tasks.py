@@ -128,5 +128,8 @@ def test_telegram_command_reference_is_scoped_and_uses_handler_syntax() -> None:
         assert instructions not in public.instruction
     assert "routine price alerts only" in private.instruction
     assert "Only a direct user command" in private.instruction
+    assert "never proof of current state or permission" in private.instruction
+    assert "authorized history search" in private.instruction
+    assert "authorized history search" not in public.instruction
     assert "approve that version" in private.instruction
     assert "/task checkpoint 7 v3" in private.instruction

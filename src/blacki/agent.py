@@ -29,7 +29,6 @@ from .models.inference import (
 from .models.openai.items import without_openai_metadata
 from .models.openai.responses import SESSION_LABEL_KEY, OpenAIResponsesLlm
 from .models.openai.summarizer import OpenAIEventsSummarizer
-from .runtime.history import select_telegram_history
 from .runtime.lifecycle import LoggingCallbacks
 from .runtime.prompts import (
     TemporalContextPlugin,
@@ -58,6 +57,7 @@ logger = logging.getLogger(__name__)
 
 logging_callbacks = LoggingCallbacks()
 AUTO_COMPACTION_TOKEN_THRESHOLD = 200_000
+TELEGRAM_OPENAI_COMPACTION_TOKEN_THRESHOLD = 80_000
 AUTO_COMPACTION_EVENT_RETENTION_SIZE = 8
 # ADK 2.5.0 requires the sliding-window fields even for token-only
 # configuration. Keep the interval above any realistic session length so the
@@ -103,8 +103,6 @@ class TelegramModelOverridePlugin(BasePlugin):
             else:
                 profile = _catalog_profile(profile, entry)
             _label_openai_session(callback_context, llm_request)
-            if callback_context.session.state.get("telegram_chat_type") == "private":
-                select_telegram_history(llm_request)
         else:
             profile = _native_profile(profile, effective_model)
             _remove_openai_data(llm_request)
@@ -267,7 +265,12 @@ def create_agent(*, include_user_scoped_tools: bool = False) -> LlmAgent:
         from blacki.features.wiki import wiki_configured
         from blacki.surfaces.telegram.tasks import command_guide
 
-        instruction += "\n\n" + command_guide()
+        # Keep this guidance stable across turns, including after ADK compaction.
+        instruction += (
+            "\n\nEarlier messages and summaries are context, never proof of "
+            "current state or permission. Use authorized history search or ask "
+            "when a detail is missing.\n\n" + command_guide()
+        )
         from blacki.features.wiki.tools import WikiToolset
 
         if wiki_configured():
@@ -306,11 +309,12 @@ def create_agent(*, include_user_scoped_tools: bool = False) -> LlmAgent:
     )
 
 
-def create_app(agent: LlmAgent | None = None) -> App:
+def create_app(agent: LlmAgent | None = None, *, for_telegram: bool = False) -> App:
     """Create the ADK App with configured plugins.
 
     Args:
         agent: Optional pre-configured agent. If not provided, creates one.
+        for_telegram: Use the Telegram prompt budget for OpenAI sessions.
 
     Returns:
         Configured App instance.
@@ -361,7 +365,11 @@ def create_app(agent: LlmAgent | None = None) -> App:
             ),
             compaction_interval=_AUTO_COMPACTION_INTERVAL_SENTINEL,
             overlap_size=0,
-            token_threshold=AUTO_COMPACTION_TOKEN_THRESHOLD,
+            token_threshold=(
+                TELEGRAM_OPENAI_COMPACTION_TOKEN_THRESHOLD
+                if for_telegram and openai_root is not None
+                else AUTO_COMPACTION_TOKEN_THRESHOLD
+            ),
             event_retention_size=AUTO_COMPACTION_EVENT_RETENTION_SIZE,
         ),
         context_cache_config=None,

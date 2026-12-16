@@ -129,19 +129,21 @@ the owning package rather than recreating root-level modules.
    tool is enabled and selected, it synthesizes a bounded MP3 in memory and
    sends it directly to the same chat or topic through Telegram `sendAudio`.
 
-For private Telegram conversations using OpenAI, each model request keeps
-the current turn and the two preceding turns in full. Earlier turns contribute
-up to 48,000 characters of complete question and answer pairs. Tool payloads,
-images and reasoning from those older turns stay out of the request. The
-saved conversation, leading ADK summary and owner memory remain available.
-When a detail is missing, Blacki can ask or use authorized history search.
+Between summaries, private Telegram conversations with OpenAI append new
+messages to the existing conversation. Earlier tool calls, results and images
+can stay in the prompt across turns. Preserving their order and content lets
+OpenAI reuse a matching cached prefix. Changed instructions, tools or model
+settings can still interrupt reuse. A cold request can cost more.
 
-Long conversations use Google ADK's native token-based event compaction. After
-the latest prompt reaches 200,000 tokens, ADK summarizes older conversation
-events after the successful turn and retains the latest eight raw events for
-immediate context. This is prompt compaction, not a hard session reset: the
-same versioned Telegram session continues, the compaction event is persisted,
-and `/reset` remains available when a completely new conversation is desired.
+Google ADK checks the latest prompt size before model requests and after
+turns. At 80,000 tokens for Telegram with OpenAI, or 200,000 for the other
+runners, ADK can summarize older events in one batch. This is a trigger,
+so a large request can exceed it. ADK retains at least eight recent events
+and keeps tool calls with their results. The summary becomes part of the
+next prompt in the same session. The original events remain in storage.
+If the OpenAI summary request fails with a provider error, Blacki keeps the
+history and lets ADK try again later. The summary itself is a billable call.
+For missing details, Blacki can ask or use authorized history search.
 
 For a private chat with the optional Google Health connector, `/connect_health`
 creates a short-lived one-time OAuth state and sends a Google authorization URL.
