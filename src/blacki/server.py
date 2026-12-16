@@ -179,6 +179,7 @@ async def _start_telegram_bot() -> None:
         from .surfaces.telegram import TelegramConfig
         from .surfaces.telegram.bot import TelegramBot
         from .surfaces.telegram.inbox import TelegramInbox
+        from .surfaces.telegram.outbox import Outbox
 
         logger.info("Telegram configuration detected, initializing bot...")
         telegram_config = TelegramConfig.model_validate(
@@ -191,13 +192,17 @@ async def _start_telegram_bot() -> None:
         telegram_app = create_app(create_agent(include_user_scoped_tools=True))
         adk_runtime = create_adk_runtime(env, agent_app=telegram_app)
         inbox = None
+        outbox = None
         if _container is not None:
             inbox = TelegramInbox(_container.conn, _container.lock)
             await inbox.initialize()
+            outbox = Outbox(_container.conn, _container.lock)
+            await outbox.initialize()
         _telegram_bot = TelegramBot(
             telegram_config,
             adk_runtime,
             inbox=inbox,
+            outbox=outbox,
             google_health_service=_google_health_service,
             gmail_oauth_service=_gmail_oauth_service,
             wiki_store=(

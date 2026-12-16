@@ -36,8 +36,8 @@ def mock_storage() -> MagicMock:
     storage = MagicMock()
     storage.initialize = AsyncMock()
     storage.get_due_reminders = AsyncMock(return_value=[])
-    storage.mark_sent = AsyncMock()
-    storage.reschedule_reminder = AsyncMock()
+    storage.claim = AsyncMock(return_value=True)
+    storage.finish_run = AsyncMock()
     storage.add_reminder = AsyncMock(return_value=1)
     storage.get_user_reminders = AsyncMock(return_value=[])
     storage.delete_reminder = AsyncMock(return_value=True)
@@ -91,16 +91,16 @@ class TestReminderScheduler:
         one_time = _rem()
         await scheduler._send_reminder(one_time)
         cb.assert_called_once_with(one_time)
-        mock_storage.mark_sent.assert_called_once_with(1)
+        mock_storage.finish_run.assert_awaited_once_with(one_time, "handed_off")
 
         recurring = _rem(recurrence_rule="*/15 * * * *", timezone_name="UTC")
         await scheduler._send_reminder(recurring)
-        mock_storage.reschedule_reminder.assert_called_once()
+        assert mock_storage.claim.await_args.args[1] is not None
 
-        mock_storage.mark_sent.reset_mock()
+        mock_storage.finish_run.reset_mock()
         cb.side_effect = Exception("Callback error")
         await scheduler._send_reminder(one_time)
-        mock_storage.mark_sent.assert_called_once_with(1)
+        mock_storage.finish_run.assert_awaited_once_with(one_time, "failed")
 
     async def test_no_id_guards(
         self, scheduler: ReminderScheduler, mock_storage: MagicMock
@@ -112,20 +112,13 @@ class TestReminderScheduler:
         cb.assert_not_called()
 
         await scheduler._handle_stale_reminder(no_id, NOON)
-        mock_storage.mark_sent.assert_not_called()
-
-        with pytest.raises(ValueError, match="must have an ID"):
-            await scheduler._complete_reminder_delivery(no_id)
-        with pytest.raises(ValueError, match="must have an ID"):
-            await scheduler._reschedule_recurring_reminder(
-                _rem(id=None, recurrence_rule="*/15 * * * *", timezone_name="UTC")
-            )
+        mock_storage.claim.assert_not_called()
 
     async def test_check_and_send_handles_exception_and_empty(
         self, scheduler: ReminderScheduler, mock_storage: MagicMock
     ) -> None:
         await scheduler._check_and_send_reminders()
-        mock_storage.mark_sent.assert_not_called()
+        mock_storage.claim.assert_not_called()
 
         mock_storage.get_due_reminders.side_effect = Exception("DB error")
         await scheduler._check_and_send_reminders()
@@ -152,7 +145,7 @@ class TestReminderScheduler:
         with patch("blacki.features.reminders.scheduler.now_utc", return_value=NOON):
             await scheduler._check_and_send_reminders()
         assert cb.call_count == expect_cb
-        assert mock_storage.mark_sent.call_count == expect_sent
+        assert mock_storage.claim.call_count == expect_sent
 
 
 @pytest.mark.parametrize(

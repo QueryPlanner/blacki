@@ -11,7 +11,7 @@ from blacki.core.timezone import get_app_timezone, now_utc, utc_iso_seconds
 
 from .context import is_private_reminder_owner
 from .recurrence import get_next_trigger_time
-from .storage import Reminder, get_storage
+from .storage import Reminder, SqliteReminderStorage, get_storage
 
 logger = logging.getLogger(__name__)
 
@@ -22,10 +22,10 @@ MISFIRE_GRACE_PERIOD = timedelta(minutes=10)
 class ReminderScheduler:
     """Scheduler that sends due reminders via Telegram."""
 
-    def __init__(self) -> None:
+    def __init__(self, storage: SqliteReminderStorage | None = None) -> None:
         self._callback: Callable[[Reminder], Awaitable[None]] | None = None
         self.scheduler = AsyncIOScheduler(timezone=str(get_app_timezone()))
-        self.storage = get_storage()
+        self.storage = storage or get_storage()
         self._running = False
 
     def set_callback(self, callback: Callable[[Reminder], Awaitable[None]]) -> None:
@@ -110,59 +110,37 @@ class ReminderScheduler:
             logger.error("Reminder has no ID, skipping")
             return
 
-        delivered = False
-        reference_time = now_utc()
+        if not await self._claim(reminder, now_utc(), "running"):
+            return
         try:
             await self.callback(reminder)
-            delivered = True
-        except Exception:
-            logger.exception(
-                "Failed to execute callback for reminder %s (user: %s)",
-                reminder.id,
-                reminder.user_id,
-            )
-        finally:
-            await self._complete_reminder_delivery(
-                reminder, reference_time=reference_time
-            )
-
-        if delivered:
-            logger.info(f"Sent reminder {reminder.id} to user {reminder.user_id}")
+        except Exception as exc:
+            await self.storage.finish_run(reminder, "failed")
+            logger.error("Reminder handoff failed (%s)", type(exc).__name__)
+        else:
+            await self.storage.finish_run(reminder, "handed_off")
 
     async def _handle_stale_reminder(
         self, reminder: Reminder, reference_time: datetime
     ) -> None:
-        """Resolve an overdue reminder without delivering a stale notification."""
         if reminder.id is None:
             logger.error("Stale reminder has no ID, skipping")
             return
-        await self._complete_reminder_delivery(reminder, reference_time=reference_time)
+        await self._claim(reminder, reference_time, "expired")
 
-    async def _complete_reminder_delivery(
-        self, reminder: Reminder, reference_time: datetime | None = None
-    ) -> None:
-        """Finalize a delivery by marking one-shot reminders sent or rescheduling."""
-        if reminder.id is None:
-            raise ValueError("Reminder must have an ID before completion")
-        if not reminder.is_recurring:
-            await self.storage.mark_sent(reminder.id)
-            return
-        await self._reschedule_recurring_reminder(reminder, reference_time)
-
-    async def _reschedule_recurring_reminder(
-        self, reminder: Reminder, reference_time: datetime | None = None
-    ) -> None:
-        """Move a recurring reminder to the next future fire time."""
-        if reminder.id is None:
-            raise ValueError("Reminder must have an ID before rescheduling")
-        next_trigger_time = get_next_trigger_time(
-            reminder.recurrence_rule or "",
-            reminder.timezone_name or str(get_app_timezone()),
-            reference_time=reference_time or now_utc(),
-        )
-        await self.storage.reschedule_reminder(
-            reminder.id, utc_iso_seconds(next_trigger_time)
-        )
+    async def _claim(self, reminder: Reminder, now: datetime, state: str) -> bool:
+        next_time = None
+        if reminder.recurrence_rule:
+            # CronTrigger includes an exact boundary. Skip the current tick.
+            after = max(now, _parse_stored_trigger_time(reminder.trigger_time))
+            next_time = utc_iso_seconds(
+                get_next_trigger_time(
+                    reminder.recurrence_rule,
+                    reminder.timezone_name or str(get_app_timezone()),
+                    reference_time=after + timedelta(microseconds=1),
+                )
+            )
+        return await self.storage.claim(reminder, next_time, state)
 
     async def schedule_reminder(
         self,

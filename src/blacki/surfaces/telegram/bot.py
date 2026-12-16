@@ -9,6 +9,7 @@ import hmac
 import logging
 import re
 import sqlite3
+import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -46,6 +47,7 @@ from .album_buffer import AlbumBuffer, _BufferedAlbum
 from .api import TelegramApiClient, TelegramApiError
 from .formatting import escape_markdown_plain, format_for_telegram
 from .inbox import TelegramInbox
+from .outbox import Outbox
 from .progress_callbacks import clear_telegram_progress_for_conversation
 from .settings_menu import SettingsMenu
 from .streaming import split_long_message
@@ -281,6 +283,7 @@ class TelegramBot:
         gmail_oauth_service: GmailOAuthService | None = None,
         wiki_store: WikiStore | None = None,
         inbox: TelegramInbox | None = None,
+        outbox: Outbox | None = None,
     ) -> None:
         self.config = config
         self.runtime = runtime
@@ -289,6 +292,8 @@ class TelegramBot:
         self.access_storage = access_storage
         self.wiki_store = wiki_store
         self._inbox = inbox
+        self._outbox = outbox
+        self._event = ContextVar[str]("telegram_delivery", default="")
         self._bot_id = hashlib.sha256(
             (config.telegram_bot_token or "").partition(":")[0].encode()
         ).hexdigest()
@@ -336,6 +341,13 @@ class TelegramBot:
         self._running = True
         if self._inbox is not None:
             await self._inbox.recover(self._bot_id)
+        if self._outbox is not None:
+            await self._outbox.recover(self._bot_id)
+            self._spawn_background(
+                self._outbox.run(
+                    self._bot_id, self.miniapp_user_authorized, self._send_chunk
+                )
+            )
         await self._register_commands()
         self._polling_task = asyncio.create_task(self._polling_loop())
         logger.info("Telegram bot started successfully")
@@ -830,6 +842,7 @@ class TelegramBot:
         turn_lock = self._conversation_turn_locks.setdefault(
             conversation_key, asyncio.Lock()
         )
+        delivery = self._event.set(f"update:{seq}" if seq else uuid.uuid4().hex)
         try:
             if supersedes_existing and existing_task is not None:
                 await asyncio.wait([existing_task])
@@ -839,6 +852,7 @@ class TelegramBot:
             logger.info("Message turn superseded for conversation %s", conversation_key)
             raise
         finally:
+            self._event.reset(delivery)
             turn.close()
             if self._conversation_tasks.get(conversation_key) is current_task:
                 self._conversation_tasks.pop(conversation_key, None)
@@ -2270,7 +2284,8 @@ class TelegramBot:
                 state=state,
                 message_text=user_message,
             )
-            logger.info("Sent ADK response to chat %s", chat_id)
+            if self._outbox is None:
+                logger.info("Sent ADK response to chat %s", chat_id)
         except ProviderAuthenticationError as error:
             logger.error(
                 "Model provider rejected the configured credential", exc_info=True
@@ -2331,6 +2346,25 @@ class TelegramBot:
         )
         logger.info("Handling scheduled reminder %s for chat %s", reminder.id, chat_id)
 
+        marker = self._event.set(reminder.occurrence)
+        try:
+            await self._deliver_reminder(reminder, chat_id, thread_id, identity)
+        finally:
+            self._event.reset(marker)
+
+    async def _deliver_reminder(
+        self,
+        reminder: Reminder,
+        chat_id: int,
+        thread_id: int | None,
+        identity: TelegramSessionIdentity,
+    ) -> None:
+        if (
+            self._outbox is not None
+            and chat_id > 0
+            and not await self.miniapp_user_authorized(chat_id)
+        ):
+            raise PermissionError("Reminder recipient is no longer authorized")
         try:
             turn_lock = self._conversation_turn_locks.setdefault(
                 identity.conversation_key, asyncio.Lock()
@@ -2344,11 +2378,21 @@ class TelegramBot:
                     )
                     return
         except Exception:
+            if self._outbox is not None:
+                # Never issue a competing fallback after a possible handoff.
+                raise
             logger.exception(
                 "Error processing scheduled reminder %s for chat %s",
                 reminder.id,
                 chat_id,
             )
+        if self._outbox is not None:
+            await self._send_final_response(
+                chat_id=chat_id,
+                message_thread_id=thread_id,
+                response_text=f"⏰ *Reminder*\n\n{reminder.message}",
+            )
+            return
         await self.api.send_message(
             chat_id=chat_id,
             text=format_for_telegram(f"⏰ *Reminder*\n\n{reminder.message}"),
@@ -2415,33 +2459,47 @@ class TelegramBot:
         chunks = split_long_message(format_for_telegram(response_text)) or [
             "I apologize, but I couldn't generate a response\\."
         ]
+        if self._outbox is not None:
+            await self._outbox.enqueue(
+                self._bot_id,
+                self._event.get() or uuid.uuid4().hex,
+                chat_id,
+                message_thread_id,
+                chunks,
+            )
+            return
         for chunk in chunks:
-            try:
-                await self.api.send_message(
-                    chat_id=chat_id,
-                    text=chunk,
-                    parse_mode=ParseMode.MARKDOWN_V2,
-                    message_thread_id=message_thread_id,
+            await self._send_chunk(chat_id, message_thread_id, chunk)
+
+    async def _send_chunk(
+        self, chat_id: int, message_thread_id: int | None, chunk: str
+    ) -> None:
+        try:
+            await self.api.send_message(
+                chat_id=chat_id,
+                text=chunk,
+                parse_mode=ParseMode.MARKDOWN_V2,
+                message_thread_id=message_thread_id,
+            )
+        except TelegramApiError as error:
+            error_text = str(error).casefold()
+            if not (
+                error.error_code == 400
+                and (
+                    "can't parse entities" in error_text
+                    or "can't find end of" in error_text
                 )
-            except TelegramApiError as error:
-                error_text = str(error).casefold()
-                if not (
-                    error.error_code == 400
-                    and (
-                        "can't parse entities" in error_text
-                        or "can't find end of" in error_text
-                    )
-                ):
-                    raise
-                logger.warning(
-                    "Telegram rejected MarkdownV2 entities; retrying as plain text"
-                )
-                await self.api.send_message(
-                    chat_id=chat_id,
-                    text=chunk,
-                    parse_mode=None,
-                    message_thread_id=message_thread_id,
-                )
+            ):
+                raise
+            logger.warning(
+                "Telegram rejected MarkdownV2 entities; retrying as plain text"
+            )
+            await self.api.send_message(
+                chat_id=chat_id,
+                text=chunk,
+                parse_mode=None,
+                message_thread_id=message_thread_id,
+            )
 
     def _build_session_identity(
         self, *, chat_id: str, message_thread_id: int | None
