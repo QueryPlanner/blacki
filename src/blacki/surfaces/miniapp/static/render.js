@@ -111,6 +111,9 @@ async function runAction(action, ctx, button) {
   switch (action.a) {
     case "Set": ctx.set(args.var, args.value); return;
     case "Navigate": ctx.ui.navigate(args.page); return;
+    case "SaveTarget":
+      if (!(await ctx.ui.confirm("Save " + args.value + " as your Mini App " + args.kind.replaceAll("_", " ") + " target?"))) return;
+      break;
     case "AskBlacki": {
       const ok = await ctx.ui.confirm(`Send this to Blacki in Telegram?\n\n“${args.text}”`);
       if (!ok) return;
@@ -151,9 +154,20 @@ function bars(rows, { x, y, height = 180, highlight, ctx, onPick }) {
 const axis = (rows, x) => h("div", { class: "axis" }, h("span", {}, label(rows[0]?.[x])), h("span", {}, label(rows[rows.length - 1]?.[x])));
 
 const PARTS = {
-  Page: (p, ctx) => h("div", { class: "page" },
-    h("div", { class: "page-head wrap" }, h("h1", {}, p.title), p.subtitle && h("p", {}, p.subtitle)),
-    h("div", { class: "wrap page-body" }, kids(p.children, ctx))),
+  Page: (p, ctx) => {
+    const body = h("div", { class: "wrap page-body" }, kids(p.children, ctx));
+    const jump = (label, selector) => h("button", { type: "button", class: "chip-btn", onclick: () => {
+      const target = body.querySelector(selector);
+      if (target) target.scrollIntoView({ block: "start" });
+      else ctx.ui.toast("No editable Blacki meals in this log.");
+    } }, label);
+    const actions = ctx.builtin && (ctx.pageId === "food"
+      ? [jump("Correct a meal", ".meal-wrap"), jump("Adjust goals", ".slider")]
+      : ctx.pageId === "training" && [jump("Log a lift", ".ex")]);
+    return h("div", { class: "page" },
+      h("div", { class: "page-head wrap" }, h("h1", {}, p.title), p.subtitle && h("p", {}, p.subtitle),
+        actions && h("div", { class: "row-actions quick-edits" }, actions)), body);
+  },
   Section: (p, ctx) => h("section", { class: "r-section" }, h("h2", {}, p.title), kids(p.children, ctx)),
   Stack: (p, ctx) => h("div", { class: "r-stack" }, kids(p.children, ctx)),
   Grid: (p, ctx) => { const g = h("div", { class: `r-grid cols-${p.columns || 2}` }, kids(p.children, ctx)); return g; },
@@ -270,7 +284,12 @@ const PARTS = {
     const paint = () => { out.textContent = `${formatValue(Number(input.value))}${p.unit ? ` ${p.unit}` : ""}`; };
     input.addEventListener("input", () => { paint(); ctx.set(p.var, Number(input.value)); });
     paint();
-    return h("div", { class: "slider" }, h("label", {}, h("span", {}, p.label), out), input);
+    const nudge = (label, sign) => h("button", { type: "button", class: "chip-btn", "aria-label": label + " " + p.label, onclick: () => {
+      input.value = Math.min(p.max, Math.max(p.min, Number(input.value) + sign * (p.step || 1)));
+      input.dispatchEvent(new Event("input"));
+    } }, (sign < 0 ? "−" : "+") + (p.step || 1) + " " + (p.unit || ""));
+    return h("div", { class: "slider" }, h("label", {}, h("span", {}, p.label), out), input,
+      ctx.builtin && h("div", { class: "row-actions quick-edits" }, nudge("Decrease", -1), nudge("Increase", 1)));
   },
   Choice: (p, ctx) => {
     const row = h("div", { class: "chips" });
@@ -419,6 +438,8 @@ function mealRow(m, ctx) {
     if (!Object.keys(changes).length) { editor.hidden = true; return; }
     save.disabled = true;
     try {
+      const summary = [changes.kcal != null && changes.kcal + " kcal", changes.protein != null && changes.protein + " g protein"].filter(Boolean).join(", ");
+      if (!(await ctx.ui.confirm("Update “" + short + "” on " + shortDate(m.date) + " to " + summary + "?"))) return;
       const r = await ctx.api.action({ action: "meal.edit", page: ctx.pageId, args: { id: m.id, changes } });
       ctx.ui.toast(r.message);
       ctx.ui.reload();
@@ -433,7 +454,13 @@ function mealRow(m, ctx) {
       ctx.ui.reload();
     } catch (err) { ctx.ui.toast(err.message); }
   });
-  editor.append(h("label", {}, "kcal", kcal), h("label", {}, "protein g", protein), h("div", { class: "row-actions" }, save, del));
+  const adjust = (input, amount, label) => h("button", { class: "chip-btn", type: "button", onclick: () => {
+    input.value = Math.max(0, Math.min(Number(input.max), Number(input.value) + amount));
+  } }, label);
+  editor.append(h("label", {}, "kcal", kcal), h("label", {}, "protein g", protein),
+    h("div", { class: "row-actions quick-edits" }, adjust(kcal, -50, "−50 kcal"), adjust(kcal, 50, "+50 kcal"),
+      adjust(protein, -5, "−5 g protein"), adjust(protein, 5, "+5 g protein")),
+    h("div", { class: "row-actions" }, save, del));
   const toggle = h("button", { class: "chip-btn", type: "button", "aria-expanded": "false" }, "Edit");
   toggle.addEventListener("click", () => { editor.hidden = !editor.hidden; toggle.setAttribute("aria-expanded", String(!editor.hidden)); });
   return h("div", { class: "meal-wrap" }, row, h("div", { class: "row-tools" }, toggle), editor);
@@ -449,6 +476,12 @@ function setLogger(p, ctx) {
   const sets = p.sets.map(([kg, reps]) => ({ kg, reps, done: false }));
   const name = h("input", { class: "ex-name", type: "text", maxlength: 60, "aria-label": "Exercise" });
   name.value = p.exercise;
+  const presets = ctx.builtin && h("div", { class: "row-actions quick-edits" },
+    ["Back squat", "Bench press", "Deadlift", "Overhead press"].map(lift =>
+      h("button", { type: "button", class: "chip-btn", onclick: () => {
+        if (sets.some(s => s.done)) { ctx.ui.toast("Save or untick completed sets before changing lifts."); return; }
+        name.value = lift;
+      } }, lift)));
   const list = h("div");
   const paint = () => {
     list.replaceChildren(...sets.map((s, i) => {
@@ -467,13 +500,17 @@ function setLogger(p, ctx) {
     if (!ctx.builtin) { ctx.ui.toast("Saving workouts works on the Training page"); return; }
     save.disabled = true;
     try {
-      const r = await ctx.api.action({ action: "workout.save", page: ctx.pageId, args: { exercise: name.value.trim(), sets: done.map((s) => ({ kg: s.kg, reps: s.reps })) } });
+      const exercise = name.value.trim();
+      const completed = done.map(s => ({ kg: s.kg, reps: s.reps }));
+      const summary = completed.map(s => s.kg + " kg × " + s.reps).join(", ");
+      if (!(await ctx.ui.confirm("Log " + exercise + " for today? " + summary))) return;
+      const r = await ctx.api.action({ action: "workout.save", page: ctx.pageId, args: { exercise, sets: completed } });
       ctx.ui.toast(r.message);
       sets.forEach((s) => { s.done = false; });
       paint();
     } catch (err) { ctx.ui.toast(err.message); } finally { save.disabled = false; }
   });
-  return h("div", { class: "ex" }, h("div", { class: "ex-head" }, name, h("span", {}, "Sets save only when you tap Save")), list, h("div", { class: "row-actions" }, add, save));
+  return h("div", { class: "ex" }, h("div", { class: "ex-head" }, name, h("span", {}, "Sets save only when you tap Save")), presets, list, h("div", { class: "row-actions" }, add, save));
 }
 
 function restTimer(p, ctx) {

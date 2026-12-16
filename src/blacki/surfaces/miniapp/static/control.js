@@ -1,4 +1,4 @@
-// Private read-only activity. Deliberately outside the agent-authored page language.
+// Private owner controls. Deliberately outside the agent-authored page language.
 import { h } from "./render.js";
 
 function when(instant, zone) {
@@ -32,7 +32,36 @@ const section = (name, entries, empty) => h("section", {},
   h("h2", {}, name, h("span", {}, entries.length)),
   entries.length ? h("ul", {}, entries) : note(empty));
 
-function taskRow(task, ui) {
+function editButton(item, target, action, ui, api, clock) {
+  const label = { pause: "Pause", resume: "Resume", time: "Change time" }[action];
+  const title = target === "task" ? item.goal : item.message;
+  const button = h("button", { type: "button", class: "btn ghost", "aria-label": label + " " + title }, label);
+  button.addEventListener("click", async () => {
+    if (button.disabled) return;
+    const value = clock?.value;
+    if (clock && (!value || value === item.clock)) {
+      ui.toast("Choose a different time first.");
+      return;
+    }
+    button.disabled = true;
+    try {
+      const prompt = clock
+        ? "Move “" + title + "” to " + value + " " + item.timezone_name + " on the same days?" + (item.paused ? " It will stay paused." : "")
+        : label + " “" + title + "”?" + (target === "reminder" && action === "resume" ? " Missed runs will be skipped." : "");
+      if (!(await ui.confirm(prompt))) return;
+      await api.control({ target, action, id: item.id, version: item.version, confirmed: true, ...(clock && { clock: value }) });
+      ui.toast(clock ? "Time changed" : action === "pause" ? "Paused" : "Resumed");
+      ui.reload();
+    } catch (err) {
+      ui.toast(err.message || "Refresh activity to check what changed.");
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return button;
+}
+
+function taskRow(task, ui, api) {
   const { id, version, status, goal, result, step, decision, due, attempts, budget, deadline } = task;
   const watch = due != null;
   const active = status === "active";
@@ -47,19 +76,26 @@ function taskRow(task, ui) {
       ? "Next check · " + when(due) : "No further checks scheduled"),
     h("div", { class: "row-actions" },
       copyCommand("/task show " + id, ui),
-      command && copyCommand("/task " + command + " " + id + " v" + version, ui)));
+      command && editButton(task, "task", command, ui, api)));
 }
 
-function reminderRow(reminder) {
+function reminderRow(reminder, ui, api) {
+  const clock = reminder.clock && h("input", {
+    type: "time", value: reminder.clock, "aria-label": "Time for " + reminder.message,
+  });
   return line(reminder.message, note(reminder.recurrence_text || "Repeating reminder"),
-    h("p", {}, "Next · " + when(reminder.trigger_time, reminder.timezone_name)));
+    h("p", {}, reminder.paused ? "Paused" : "Next · " + when(reminder.trigger_time, reminder.timezone_name)),
+    clock && note("Local time · " + reminder.timezone_name),
+    h("div", { class: "row-actions" }, clock,
+      clock && editButton(reminder, "reminder", "time", ui, api, clock),
+      editButton(reminder, "reminder", reminder.paused ? "resume" : "pause", ui, api)));
 }
 
 function outcome(state) {
   return ["unknown", "uncertain"].includes(state) ? "Delivery unconfirmed" : "Delivery " + state;
 }
 
-export function renderControl(data, ui) {
+export function renderControl(data, ui, api) {
   const review = data.skills.map(skill => line(
     skill.kind === "app" ? "App price watch template" : "Crypto price watch template",
     note("Private skill · v" + skill.version + " · Every " + skill.minutes + " min, up to " + skill.checks + " checks"),
@@ -74,16 +110,16 @@ export function renderControl(data, ui) {
   const open = [];
   for (const task of data.tasks) {
     const group = ["blocked", "expired", "exhausted"].includes(task.status) ? problems : task.decision ? review : open;
-    group.push(taskRow(task, ui));
+    group.push(taskRow(task, ui, api));
   }
   return h("div", { class: "wrap control-view" },
     h("div", { class: "page-head" }, h("div", { class: "control-head" },
       h("h1", {}, "Agent activity"),
       h("button", { type: "button", class: "btn ghost", onclick: () => ui.reload() }, "Refresh")),
-      note("Main private chat only. Copy a command and send it in Telegram to act.")),
+      note("Main private chat only. Review skill proposals in Telegram.")),
     section("For your review", review, "No pending decisions or skill reviews."),
     section("Needs attention", problems, "No recent failures or blocked tasks."),
     section("Active and paused", open, "No open tasks or price watches."),
-    section("Recurring reminders", data.reminders.map(reminderRow), "No verified recurring reminders."),
+    section("Recurring reminders", data.reminders.map(reminder => reminderRow(reminder, ui, api)), "No verified recurring reminders."),
     note("Shows up to 30 tasks and 30 reminders, 20 pending skills and the last 20 reminder issues from the past week."));
 }

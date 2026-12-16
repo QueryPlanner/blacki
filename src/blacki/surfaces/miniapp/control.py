@@ -2,12 +2,56 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from blacki.container import AppContainer
-from blacki.surfaces.telegram.tasks import Owner
+from blacki.core.timezone import get_app_timezone
+from blacki.features.reminders.recurrence import fixed_clock
+from blacki.surfaces.telegram.tasks import HELP, STALE, Owner, Tasks
 
 from .sources import MiniAppUser
+
+
+class ControlChange(BaseModel):
+    """A direct, confirmed tap. No arbitrary commands or scope arguments."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    target: Literal["task", "reminder"]
+    action: Literal["pause", "resume", "time"]
+    id: int = Field(ge=1, le=999_999_999_999_999)
+    version: int = Field(ge=1, le=999_999_999_999_999)
+    confirmed: bool
+    clock: str | None = Field(default=None, pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+
+    @model_validator(mode="after")
+    def validate_change(self) -> Self:
+        if not self.confirmed:
+            raise ValueError("Confirm this change first")
+        if self.action == "time":
+            if self.target != "reminder" or self.clock is None:
+                raise ValueError("Choose a reminder and a time")
+        elif self.clock is not None:
+            raise ValueError("Only a time change takes a clock")
+        return self
+
+
+async def change_control(
+    container: AppContainer, user: MiniAppUser, bot_id: str, change: ControlChange
+) -> bool:
+    """Apply the same private-chat scope and state transitions as Telegram."""
+    if change.target == "reminder":
+        return await container.reminder_storage.edit_private_schedule(
+            user.chat_user_id, change.id, change.version, change.action, change.clock
+        )
+    tasks = Tasks(container.conn, container.lock)
+    result = await tasks.command(
+        Owner(bot_id, user.telegram_user_id),
+        f"/task {change.action} {change.id} v{change.version}",
+    )
+    return result not in {HELP, STALE}
 
 
 async def control_snapshot(
@@ -52,7 +96,7 @@ async def control_snapshot(
         reminders = await rows(
             """
             SELECT id,substr(message,1,160) AS message,trigger_time,
-                   recurrence_text,timezone_name
+                   recurrence_text,timezone_name,recurrence_rule,paused,version
             FROM reminders r
             WHERE user_id=? AND private_telegram=1 AND is_sent=0
               AND recurrence_rule IS NOT NULL
@@ -64,6 +108,14 @@ async def control_snapshot(
             """,
             user.chat_user_id,
         )
+        for reminder in reminders:
+            reminder["clock"] = fixed_clock(reminder.pop("recurrence_rule"))
+            reminder["timezone_name"] = reminder["timezone_name"] or str(
+                get_app_timezone()
+            )
+            reminder["paused"] = bool(reminder["paused"])
+            if reminder["paused"]:
+                reminder["trigger_time"] = None
         failures = await rows(
             """
             SELECT r.id,substr(r.message,1,160) AS message,s.trigger_time,s.state

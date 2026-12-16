@@ -232,13 +232,18 @@ def _parse_reminder_datetime(datetime_val: str | int | float) -> datetime:
 
 def _format_reminder(reminder: Reminder) -> dict[str, Any]:
     """Format a reminder for display."""
-    next_trigger_time = format_stored_instant_for_display(reminder.trigger_time)
+    next_trigger_time = (
+        None
+        if reminder.paused
+        else format_stored_instant_for_display(reminder.trigger_time)
+    )
     return {
         "id": reminder.id,
         "message": reminder.message,
         "trigger_time": next_trigger_time,
         "next_trigger_time": next_trigger_time,
         "is_sent": reminder.is_sent,
+        "paused": reminder.paused,
         "is_recurring": reminder.is_recurring,
         "schedule_type": "recurring" if reminder.is_recurring else "one_time",
         "recurrence": reminder.recurrence_text,

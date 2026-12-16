@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import logging
+from typing import Literal
+from zoneinfo import ZoneInfoNotFoundError
 
 from pydantic import BaseModel
 
 from blacki.core.storage.base import SqlStorage
-from blacki.core.timezone import now_utc
+from blacki.core.timezone import get_app_timezone, now_utc, utc_iso_seconds
+
+from .recurrence import fixed_clock, next_after_edit
 
 logger = logging.getLogger(__name__)
 
 DUE_REMINDERS_FETCH_LIMIT = 100
 _REMINDER_COLS = (
     "id, user_id, message, trigger_time, is_sent, "
-    "recurrence_rule, recurrence_text, timezone_name, created_at, private_telegram"
+    "recurrence_rule, recurrence_text, timezone_name, created_at, private_telegram, "
+    "paused, version"
 )
 
 
@@ -32,6 +37,8 @@ class Reminder(BaseModel):
     created_at: str
     # NULL identifies rows written before Telegram origin was recorded.
     private_telegram: bool | None = None
+    paused: bool = False
+    version: int = 1
 
     @property
     def occurrence(self) -> str:
@@ -61,7 +68,14 @@ class SqliteReminderStorage(SqlStorage):
                 private_telegram INTEGER
             )
         """)
-        await self._ensure_columns("reminders", {"private_telegram": "INTEGER"})
+        await self._ensure_columns(
+            "reminders",
+            {
+                "private_telegram": "INTEGER",
+                "paused": "INTEGER NOT NULL DEFAULT 0",
+                "version": "INTEGER NOT NULL DEFAULT 1",
+            },
+        )
         await self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_reminders_due "
             "ON reminders (is_sent, trigger_time)"
@@ -88,22 +102,78 @@ class SqliteReminderStorage(SqlStorage):
                 "INSERT OR IGNORE INTO reminder_runs "
                 "(occurrence, reminder_id, trigger_time, state) "
                 "SELECT ?, id, trigger_time, ? FROM reminders "
-                "WHERE id=? AND user_id=? AND trigger_time=? AND is_sent=0",
+                "WHERE id=? AND user_id=? AND trigger_time=? AND is_sent=0 "
+                "AND paused=0 AND version=?",
                 (
                     reminder.occurrence,
                     state,
                     reminder.id,
                     reminder.user_id,
                     reminder.trigger_time,
+                    reminder.version,
                 ),
                 use_lock=False,
             )
             if won and next_time:
                 await self._conn.execute(
-                    "UPDATE reminders SET trigger_time=? WHERE id=?",
+                    "UPDATE reminders SET trigger_time=?,version=version+1 WHERE id=?",
                     (next_time, reminder.id),
                 )
             return bool(won)
+
+    async def edit_private_schedule(
+        self,
+        owner: str,
+        reminder_id: int,
+        version: int,
+        action: Literal["pause", "resume", "time"],
+        clock: str | None,
+    ) -> bool:
+        """Edit only the displayed revision, never an in-flight delivery."""
+        async with self._transaction("BEGIN IMMEDIATE"):
+            row = await self._fetch_one(
+                """
+                SELECT recurrence_rule, recurrence_text, timezone_name,
+                       trigger_time, paused
+                FROM reminders r
+                WHERE id=? AND user_id=? AND private_telegram=1 AND version=?
+                  AND is_sent=0 AND recurrence_rule IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM reminder_runs s WHERE s.reminder_id=r.id
+                    AND (s.state IN ('running','queued')
+                         OR s.trigger_time=r.trigger_time)
+                  )
+                """,
+                (reminder_id, owner, version),
+            )
+            if row is None:
+                return False
+            paused = bool(row["paused"])
+            rule = str(row["recurrence_rule"])
+            description = row["recurrence_text"]
+            trigger = row["trigger_time"]
+            if action == "time":
+                displayed = fixed_clock(rule)
+                if not clock or not displayed or displayed == clock:
+                    return False
+                hour, minute = clock.split(":")
+                rule = f"{int(minute)} {int(hour)} {rule.split(' ', 2)[2]}"
+                description = f"cron: {rule}"
+            elif paused == (action == "pause"):
+                return False
+            else:
+                paused = action == "pause"
+            if action != "pause":
+                zone = row["timezone_name"] or str(get_app_timezone())
+                try:
+                    trigger = utc_iso_seconds(next_after_edit(rule, zone, now_utc()))
+                except (ValueError, ZoneInfoNotFoundError, OverflowError):
+                    return False
+            await self._conn.execute(
+                "UPDATE reminders SET paused=?,trigger_time=?,recurrence_rule=?,"
+                "recurrence_text=?, version=version+1 WHERE id=? AND version=?",
+                (paused, trigger, rule, description, reminder_id, version),
+            )
+            return True
 
     async def finish_run(self, reminder: Reminder, state: str) -> None:
         await self._execute_write(
@@ -116,8 +186,9 @@ class SqliteReminderStorage(SqlStorage):
             """
             INSERT INTO reminders (
                 user_id, message, trigger_time, is_sent, recurrence_rule,
-                recurrence_text, timezone_name, created_at, private_telegram
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                recurrence_text, timezone_name, created_at, private_telegram,
+                paused, version
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 reminder.user_id,
@@ -129,6 +200,8 @@ class SqliteReminderStorage(SqlStorage):
                 reminder.timezone_name,
                 reminder.created_at,
                 reminder.private_telegram,
+                reminder.paused,
+                reminder.version,
             ),
         )
         logger.info(
@@ -143,7 +216,7 @@ class SqliteReminderStorage(SqlStorage):
         now = now_utc().isoformat(timespec="seconds")
         rows = await self._fetch_all(
             f"SELECT {_REMINDER_COLS} FROM reminders "  # noqa: S608
-            "WHERE trigger_time <= ? AND is_sent = 0 AND NOT EXISTS "
+            "WHERE trigger_time <= ? AND is_sent = 0 AND paused = 0 AND NOT EXISTS "
             "(SELECT 1 FROM reminder_runs r WHERE r.reminder_id=reminders.id "
             "AND r.trigger_time=reminders.trigger_time) ORDER BY trigger_time "
             "ASC LIMIT ?",
@@ -161,7 +234,8 @@ class SqliteReminderStorage(SqlStorage):
         self, reminder_id: int, next_trigger_time: str
     ) -> None:
         await self._execute_write(
-            "UPDATE reminders SET trigger_time = ?, is_sent = 0 WHERE id = ?",
+            "UPDATE reminders SET trigger_time = ?, is_sent = 0, "
+            "version=version+1 WHERE id = ?",
             (next_trigger_time, reminder_id),
         )
         logger.info(
