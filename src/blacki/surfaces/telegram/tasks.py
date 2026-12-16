@@ -8,6 +8,7 @@ from typing import Any, cast
 from blacki.core.storage.base import SqlStorage
 
 from .prices import USAGE, amount, valid_item
+from .quiet import configure
 
 
 @dataclass(frozen=True)
@@ -96,6 +97,16 @@ class Tasks(SqlStorage):
         await self._conn.execute(
             "CREATE INDEX IF NOT EXISTS next_price ON price_watches(due)"
         )
+        await self._ensure_columns(
+            "price_watches", {"urgent": "INTEGER NOT NULL DEFAULT 0"}
+        )
+        await self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS quiet_hours(
+                bot TEXT NOT NULL,chat INTEGER NOT NULL,
+                start TEXT NOT NULL,end TEXT NOT NULL,zone TEXT NOT NULL,
+                PRIMARY KEY(bot,chat)
+            )
+        """)
         await self.cleanup()
 
     async def cleanup(self) -> None:
@@ -163,6 +174,8 @@ class Tasks(SqlStorage):
             return await self.create_watch(owner, command, int(time.time()))
         async with self._transaction("BEGIN IMMEDIATE"):
             await self.cleanup()
+            if command.partition(" ")[0] == "/quiet":
+                return await configure(self, owner, command)
             return await self._apply(owner, command)
 
     async def _apply(self, owner: Owner, command: str) -> str:
