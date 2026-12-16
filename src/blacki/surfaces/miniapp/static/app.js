@@ -88,7 +88,8 @@ const ui = {
 const PRIMARY = ["today", "health", "food", "training", "foryou"];
 function drawNav(current) {
   const link = (p) => h("a", { href: `#page/${p.id}`, "aria-current": p.id === current ? "page" : null }, p.title);
-  topnav.replaceChildren(...pages.map(link));
+  topnav.replaceChildren(...pages.map(link),
+    h("a", { href: "#sources", onclick: e => { e.preventDefault(); openSources(); } }, "Data sources"));
   const primary = PRIMARY.map((id) => pages.find((p) => p.id === id)).filter(Boolean);
   const moreActive = current !== "#control" && !PRIMARY.includes(current);
   const more = h("a", { href: "#more", "aria-current": moreActive ? "page" : null, onclick: (e) => { e.preventDefault(); openMore(); } }, "More");
@@ -99,6 +100,7 @@ function openMore() {
   const extra = pages.filter((p) => !PRIMARY.includes(p.id));
   sheet("More", [
     h("div", { class: "rows" }, extra.map((p) => h("a", { class: "row-item link-row", href: `#page/${p.id}`, onclick: () => closeSheet() }, h("i", { class: "key" }), h("div", {}, h("b", {}, p.title), h("small", {}, p.kind === "builtin" ? "Built in" : "Made by Blacki")), h("span", { class: "num" }, "›")))),
+    h("button", { class: "btn ghost", type: "button", onclick: openSources }, "Data sources"),
     h("button", { class: "btn", type: "button", onclick: () => { closeSheet(); openThemes(); } }, "Theme"),
   ]);
 }
@@ -114,6 +116,26 @@ function sheet(title, content) {
   return d;
 }
 function closeSheet() { if (openSheet) openSheet.close(); }
+
+async function openSources() {
+  const status = h("p", { class: "note", role: "status" }, "Checking local records…");
+  const rows = h("div", { class: "rows" });
+  const again = h("button", { class: "btn ghost", type: "button", onclick: openSources }, "Check again");
+  again.disabled = true;
+  const dialog = sheet("Data sources", [status, rows, again]);
+  try {
+    const result = await call("GET", "sources");
+    if (openSheet !== dialog) return;
+    status.textContent = `Checked ${result.checked}. Local records only. No provider was contacted.`;
+    rows.replaceChildren(...result.sources.map(source =>
+      h("div", { class: "row-item" }, h("i", { class: "key" }),
+        h("div", {}, h("b", {}, source.name), source.state, h("small", {}, source.detail)))));
+  } catch {
+    status.textContent = "Couldn’t check your data sources. Try again.";
+  } finally {
+    again.disabled = false;
+  }
+}
 
 function openThemes() {
   const note = h("p", { class: "gen" });

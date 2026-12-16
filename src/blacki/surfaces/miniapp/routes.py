@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 from .auth import InitDataError, SessionStore, verify_init_data
 from .config import LOOPBACK_HOSTS, MiniAppConfig
 from .control import control_snapshot
+from .freshness import data_sources
 from .service import ActionError, get_miniapp_service, hooks
 from .sources import MiniAppUser
 
@@ -283,6 +284,15 @@ def create_miniapp_app(config: MiniAppConfig, bot_token: str | None) -> FastAPI:
         item = await load_item(await current_user(authorization), "card", card_id)
         await current_user(authorization)
         return _json(item)
+
+    @app.get("/miniapp/api/sources")
+    async def sources(authorization: str | None = Header(default=None)) -> Response:
+        user = await current_user(authorization)
+        result = await data_sources(
+            get_miniapp_service().container, user, hooks.source_settings
+        )
+        await current_user(authorization)
+        return _json(result)
 
     @app.post("/miniapp/api/action")
     async def action(

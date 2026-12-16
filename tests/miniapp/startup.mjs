@@ -13,6 +13,9 @@ class Element extends EventTarget {
   prepend(...nodes) { this.children.unshift(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
   setAttribute(key, value) { this[key] = value; }
+  showModal() { this.open = true; }
+  close() { this.open = false; this.dispatchEvent(new Event("close")); }
+  remove() { document.body.children = document.body.children.filter(node => node !== this); }
   get text() { return this.textContent + this.children.map(c => c.text).join(" "); }
 }
 globalThis.Node = Element;
@@ -193,6 +196,41 @@ assert.equal(revoked.topnav.text + revoked.tabbar.text, "");
 const denied = await boot([response({ error: "Access denied" }, 403)]);
 assert.match(denied.main.text, /Access denied/);
 assert.equal(denied.requests.length, 1);
+
+// Source checks are explicitly opened, including on cold and failed reads.
+const pendingSources = waitForRequest();
+const sourcesView = await boot([
+  initial(page("today")),
+  response({ checked: "10:30", sources: [{ name: "Gmail", state: "On demand", detail: "Linked" }] }),
+  response({ error: "hidden provider message" }, 503),
+  pendingSources.pending,
+  response({}, 403),
+]);
+const activeSheet = () => document.body.children.at(-1);
+const clickSource = element => element.dispatchEvent(new Event("click"));
+clickSource(sourcesView.tabbar.children.find(button => button.text === "More"));
+assert.equal(sourcesView.requests.length, 1);
+const sourceButton = activeSheet().children[1].children.find(button => button.text === "Data sources");
+clickSource(sourceButton);
+assert.match(activeSheet().text, /Checking local records/);
+await tick();
+assert.deepEqual(sourcesView.requests[1], { url: "/miniapp/api/sources", auth: "Bearer first", body: undefined });
+assert.match(activeSheet().text, /Checked 10:30.*Gmail On demand Linked/);
+clickSource(activeSheet().children[1].children.at(-1));
+await tick();
+assert.match(activeSheet().text, /Couldn’t check/);
+assert.doesNotMatch(activeSheet().text, /hidden provider|Linked/);
+const desktopSource = sourcesView.topnav.children.find(item => item.text === "Data sources");
+clickSource(desktopSource);
+const closedSource = activeSheet();
+closedSource.close();
+pendingSources.resolve(response({ checked: "late", sources: [] }));
+await tick();
+assert.doesNotMatch(closedSource.text, /late/);
+clickSource(desktopSource);
+await tick();
+assert.equal(activeSheet(), undefined);
+assert.match(sourcesView.main.text, /Access expired/);
 
 // Agent activity is a private route distinct from a user's page named control.
 const { renderControl } = await import("./static/control.js");

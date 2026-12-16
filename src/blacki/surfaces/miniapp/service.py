@@ -14,6 +14,7 @@ from blacki.container import AppContainer, get_container
 
 from .catalog import AGENT_HOME_PAGE, BUILTIN_PAGES, TARGET_KINDS, reference_text
 from .compiler import CompileError, compile_program
+from .freshness import SourceSettings
 from .lang import Call, LangError, Literal, Program, Statement, parse
 from .sources import (
     SOURCES,
@@ -79,6 +80,7 @@ class Hooks:
 
     authorize: Authorizer | None = None
     send_prompt: PromptHandler | None = None
+    source_settings: SourceSettings = SourceSettings()
     control_bot_id: str | None = None
 
 
@@ -856,3 +858,4 @@ def reset_miniapp_service() -> None:
     global _service
     _service = None
     hooks.control_bot_id = None
+    hooks.source_settings = SourceSettings()
