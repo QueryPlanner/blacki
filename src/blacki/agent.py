@@ -29,6 +29,7 @@ from .models.inference import (
 from .models.openai.items import without_openai_metadata
 from .models.openai.responses import SESSION_LABEL_KEY, OpenAIResponsesLlm
 from .models.openai.summarizer import OpenAIEventsSummarizer
+from .runtime.history import select_telegram_history
 from .runtime.lifecycle import LoggingCallbacks
 from .runtime.prompts import (
     TemporalContextPlugin,
@@ -102,6 +103,8 @@ class TelegramModelOverridePlugin(BasePlugin):
             else:
                 profile = _catalog_profile(profile, entry)
             _label_openai_session(callback_context, llm_request)
+            if callback_context.session.state.get("telegram_chat_type") == "private":
+                select_telegram_history(llm_request)
         else:
             profile = _native_profile(profile, effective_model)
             _remove_openai_data(llm_request)
