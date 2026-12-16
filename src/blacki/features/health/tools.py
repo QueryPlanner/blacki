@@ -33,8 +33,8 @@ async def get_health_summary(
 
     This tool is intentionally read-only. It never calls Google directly; the
     scheduled or explicit refresh path owns provider access and persistence.
-    The archive field reports acquisition status and stored observation counts,
-    not archived values. Empty days means no normalized summaries in that date
+    Archive status includes an optional count (null means unavailable, not zero)
+    but no raw values. Empty days means no normalized summaries in that date
     window; it does not mean the full-history archive is empty. This tool cannot
     search historical archive payloads or report values from those payloads.
     Use query_health_data for those values, even while imports are in progress.
