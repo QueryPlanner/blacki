@@ -23,6 +23,7 @@ Send = Callable[[int, int | None, str], Awaitable[None]]
 
 class Outbox(SqlStorage):
     async def _create_tables(self) -> None:
+        self._stopping = False
         self.wake = asyncio.Event()
         await self._conn.execute("""
             CREATE TABLE IF NOT EXISTS telegram_outbox (
@@ -74,6 +75,7 @@ class Outbox(SqlStorage):
             )
 
     async def recover(self, bot: str) -> None:
+        self._stopping = False
         # Claims with uncertain transport outcomes must never be re-sent.
         for row in await self._fetch_all(
             "SELECT * FROM telegram_outbox WHERE bot=? AND state='sending'", (bot,)
@@ -83,8 +85,13 @@ class Outbox(SqlStorage):
             "UPDATE reminder_runs SET state='uncertain' WHERE state='running'"
         )
 
+    def stop_after_send(self) -> None:
+        """Retire the worker between claims, preserving unsent parts for restart."""
+        self._stopping = True
+        self.wake.set()
+
     async def run(self, bot: str, authorize: Authorize, send: Send) -> None:
-        while True:
+        while not self._stopping:
             self.wake.clear()
             try:
                 await self.drain(bot, authorize, send)
@@ -133,6 +140,9 @@ class Outbox(SqlStorage):
                         decision = await policy(self, row, now)
                         if decision == "hold":
                             break
+                    # Shutdown can begin while waiting for the write lock.
+                    if self._stopping:
+                        return
                     claimed = await self._execute_write(
                         "UPDATE telegram_outbox SET state='sending' WHERE bot=? AND "
                         "event=? AND state='pending' AND part=? "

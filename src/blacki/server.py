@@ -430,7 +430,9 @@ async def _stop_telegram_bot() -> None:
     if _telegram_bot:
         logger.info("Stopping Telegram bot...")
         try:
-            await _telegram_bot.stop()
+            # Leave room in Compose's 30s grace for the Mini App and storage.
+            async with asyncio.timeout(20):
+                await _telegram_bot.stop()
             logger.info("Telegram bot stopped")
         except Exception:
             logger.exception("Error stopping Telegram bot")
@@ -525,10 +527,11 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         await _stop_miniapp()
+        await _stop_reminder_scheduler()
+        # Let accepted Telegram turns finish while their tools are still open.
+        await _stop_telegram_bot()
         await _stop_google_health()
         await _stop_gmail()
-        await _stop_reminder_scheduler()
-        await _stop_telegram_bot()
 
         if _container is not None:
             from .features.user_files import reset_user_file_service

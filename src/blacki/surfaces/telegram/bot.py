@@ -84,6 +84,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger("blacki.telegram.bot")
 
 POLLING_TIMEOUT = 30
+# Compose allows 30 seconds including Mini App shutdown and client cleanup.
+_TURN_DRAIN_SECONDS = 15.0
+_DELIVERY_STOP_SECONDS = 2.0
+_SHUTDOWN = object()
 _POLLING_FAILURE_THRESHOLD = 5
 _FATAL_ERROR_CODES = {401, 403}
 _POLLING_TRANSPORT_ERRORS = (
@@ -321,6 +325,8 @@ class TelegramBot:
         self._conversation_turn_locks: dict[str, asyncio.Lock] = {}
         self._album_buffer = AlbumBuffer(on_flush=self._on_album_flushed)
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._turn_tasks: set[asyncio.Task[None]] = set()
+        self._delivery_task: asyncio.Task[None] | None = None
         self._miniapp_url: str | None = None
         self._chat_type_context: ContextVar[ChatType | None] = ContextVar(
             "telegram_chat_type", default=None
@@ -351,7 +357,7 @@ class TelegramBot:
             await self._inbox.recover(self._bot_id)
         if self._outbox is not None:
             await self._outbox.recover(self._bot_id)
-            self._spawn_background(
+            self._delivery_task = self._spawn_background(
                 self._outbox.run(
                     self._bot_id, self.miniapp_user_authorized, self._send_chunk
                 )
@@ -367,16 +373,30 @@ class TelegramBot:
 
         if self._polling_task is not None:
             self._polling_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._polling_task
+            await asyncio.gather(self._polling_task, return_exceptions=True)
 
+        # Only wait for admitted work. Menu registration and the permanent
+        # outbox loop must not cost every idle deploy the entire grace period.
+        if self._turn_tasks:
+            logger.info("Draining %d Telegram handlers", len(self._turn_tasks))
+            await asyncio.wait(self._turn_tasks, timeout=_TURN_DRAIN_SECONDS)
         await self._album_buffer.shutdown()
-
-        for task in list(self._background_tasks):
-            task.cancel()
+        if self._outbox is not None:
+            self._outbox.stop_after_send()
+        for task in self._background_tasks:
+            if task is not self._delivery_task and not task.cancelling():
+                task.cancel(_SHUTDOWN)
         if self._background_tasks:
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.gather(*self._background_tasks, return_exceptions=True)
+            # Let the inbox retire cancelled turns and a claimed delivery
+            # finish. Leave unclaimed replies for the next process.
+            _, pending = await asyncio.wait(
+                self._background_tasks, timeout=_DELIVERY_STOP_SECONDS
+            )
+            if pending:
+                logger.warning("Forcing %d Telegram workers to stop", len(pending))
+                for task in pending:
+                    task.cancel()
+                await asyncio.wait(pending, timeout=1)
 
         try:
             await self.runtime.close()
@@ -409,11 +429,19 @@ class TelegramBot:
             self._spawn_background(self._set_miniapp_menu_button(launch_url))
 
     def _spawn_background(
-        self, coro: Coroutine[Any, Any, None], *, name: str | None = None
-    ) -> None:
+        self,
+        coro: Coroutine[Any, Any, None],
+        *,
+        name: str | None = None,
+        turn: bool = False,
+    ) -> asyncio.Task[None]:
         task = asyncio.create_task(coro, name=name)
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
+        if turn:
+            self._turn_tasks.add(task)
+            task.add_done_callback(self._turn_tasks.discard)
+        return task
 
     async def _set_miniapp_menu_button(self, launch_url: str) -> None:
         try:
@@ -468,12 +496,13 @@ class TelegramBot:
                         progress_chat_id=chat_id,
                         progress_thread_id=None,
                     )
-            except asyncio.CancelledError:
-                logger.info("Mini App prompt superseded by a newer message")
+            except asyncio.CancelledError as exc:
+                if exc.args != (_SHUTDOWN,):
+                    logger.info("Mini App prompt superseded by a newer message")
             except Exception:
                 logger.exception("Mini App prompt turn failed")
 
-        self._spawn_background(run(), name="miniapp_prompt")
+        self._spawn_background(run(), name="miniapp_prompt", turn=True)
 
     async def _send_miniapp_button(self, chat_id: int) -> None:
         if not self._miniapp_url:
@@ -526,7 +555,7 @@ class TelegramBot:
                         if pending.update_id not in self._dispatched:
                             self._dispatched.add(pending.update_id)
                             self._spawn_background(
-                                self._dispatch_pending(self._inbox, pending)
+                                self._dispatch_pending(self._inbox, pending), turn=True
                             )
                 updates = await self.api.get_updates(
                     offset=offset,
@@ -535,7 +564,9 @@ class TelegramBot:
                 )
                 for update in updates:
                     if self._inbox is None:
-                        self._spawn_background(self._safe_handle_update(update))
+                        self._spawn_background(
+                            self._safe_handle_update(update), turn=True
+                        )
                     else:
                         await self._admit_update(self._inbox, update)
                     offset = update.update_id + 1
@@ -865,8 +896,13 @@ class TelegramBot:
                 await asyncio.wait([existing_task])
             async with turn_lock:
                 await turn
-        except asyncio.CancelledError:
-            logger.info("Message turn superseded for conversation %s", conversation_key)
+        except asyncio.CancelledError as exc:
+            if exc.args == (_SHUTDOWN,):
+                logger.warning("Telegram turn interrupted by shutdown")
+            else:
+                logger.info(
+                    "Message turn superseded for conversation %s", conversation_key
+                )
             raise
         finally:
             self._event.reset(delivery)
@@ -880,7 +916,7 @@ class TelegramBot:
             )
 
     def _on_album_flushed(self, album: _BufferedAlbum) -> None:
-        self._spawn_background(self._process_flushed_album(album))
+        self._spawn_background(self._process_flushed_album(album), turn=True)
 
     async def _process_flushed_album(self, album: _BufferedAlbum) -> None:
         conversation_key = self._build_conversation_key(
@@ -2306,14 +2342,46 @@ class TelegramBot:
             and state.get("temp:telegram_sender_user_id") == str(chat_id)
             else None
         )
-        with reminder_turn(private_conversation):
-            final_response = await self._run_user_turn_with_retry(
-                session_identity=session_identity,
-                message_text=message_text,
-                state=state,
-                user_parts=user_parts,
-                inference_profile=profile,
-            )
+        try:
+            with reminder_turn(private_conversation):
+                final_response = await self._run_user_turn_with_retry(
+                    session_identity=session_identity,
+                    message_text=message_text,
+                    state=state,
+                    user_parts=user_parts,
+                    inference_profile=profile,
+                )
+        except asyncio.CancelledError as exc:
+            # Only this phase is known to precede reply handoff. A cancellation
+            # while sending, or a newer message superseding this one, is not
+            # evidence that the original reply failed.
+            event = self._event.get()
+            if (
+                exc.args == (_SHUTDOWN,)
+                and private_conversation
+                and chat_id > 0
+                and event.startswith("update:")
+                and self._outbox is not None
+            ):
+                # The original reply key deduplicates this notice. Delivery
+                # rechecks access and expires quickly across slow restarts.
+                try:
+                    await self._outbox.enqueue(
+                        self._bot_id,
+                        event,
+                        chat_id,
+                        message_thread_id,
+                        [
+                            format_for_telegram(
+                                "Blacki restarted before I could finish replying. "
+                                "Check whether any actions completed before retrying."
+                            )
+                        ],
+                        lifetime=120,
+                    )
+                except Exception:
+                    logger.warning("Could not queue Telegram interruption notice")
+            raise
         await self._send_final_response(
             chat_id=chat_id,
             message_thread_id=message_thread_id,

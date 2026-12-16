@@ -186,6 +186,35 @@ async def test_server_lifespan_closes_search_clients(server: Any) -> None:
     m["log_warning"].assert_called_once_with("test warning")
 
 
+async def test_shutdown_keeps_connectors_available_for_telegram(server: Any) -> None:
+    from blacki.features.gmail.config import GmailConfig
+    from blacki.features.gmail.oauth import GmailOAuthService
+    from blacki.features.health.config import GoogleHealthConfig
+    from blacki.features.health.service import GoogleHealthService
+
+    with _patch_lifespan(server) as m:
+        async with server.lifespan(server.app):
+            gmail = GmailOAuthService(
+                GmailConfig("id", "test", "", ""), m["container"].gmail_storage
+            )
+            health = GoogleHealthService(
+                GoogleHealthConfig("id", "test", "", ""),
+                m["container"].google_health_storage,
+            )
+            server._gmail_oauth_service = gmail
+            server._google_health_service = health
+
+            async def drain() -> None:
+                m["stop_scheduler"].assert_awaited_once()
+                m["close_container"].assert_not_awaited()
+                assert server._gmail_oauth_service is gmail
+                assert server._google_health_service is health
+
+            m["stop_bot"].side_effect = drain
+    m["stop_bot"].assert_awaited_once()
+    assert server._gmail_oauth_service is server._google_health_service is None
+
+
 async def test_lifespan_cleans_up_after_validation_failure(server: Any) -> None:
     with (
         _patch_lifespan(
