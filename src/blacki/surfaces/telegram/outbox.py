@@ -37,6 +37,11 @@ class Outbox(SqlStorage):
             "CREATE INDEX IF NOT EXISTS delivery_due ON telegram_outbox(bot,state,due)"
         )
 
+        await self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS delivery_order ON telegram_outbox"
+            "(bot,chat,topic) WHERE parts IS NOT NULL"
+        )
+
     async def enqueue(
         self,
         bot: str,
@@ -96,8 +101,11 @@ class Outbox(SqlStorage):
             (now - 86400,),
         )
         rows = await self._fetch_all(
-            "SELECT * FROM telegram_outbox WHERE bot=? AND state='pending' "
-            "AND (due<=? OR expires<=?) ORDER BY rowid LIMIT 50",
+            "SELECT * FROM telegram_outbox o WHERE bot=? AND state='pending' "
+            "AND (due<=? OR expires<=?) AND NOT EXISTS ("
+            "SELECT 1 FROM telegram_outbox p WHERE p.bot=o.bot AND p.chat=o.chat "
+            "AND p.topic IS o.topic AND p.parts IS NOT NULL AND p.rowid<o.rowid"
+            ") ORDER BY rowid LIMIT 50",
             (bot, now, now),
         )
         for row in rows:
@@ -116,6 +124,13 @@ class Outbox(SqlStorage):
                     break
                 if not allowed or now >= row["expires"]:
                     await self._finish(row, "denied" if not allowed else "expired")
+                    break
+                if row["event"].startswith("reminder:") and not await self._fetch_one(
+                    "SELECT 1 FROM reminder_runs r JOIN reminders m ON "
+                    "r.reminder_id=m.id WHERE r.occurrence=?",
+                    (row["event"],),
+                ):
+                    await self._finish(row, "cancelled")
                     break
                 try:
                     await send(chat, row["topic"], parts[row["part"]])

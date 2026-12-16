@@ -44,6 +44,7 @@ async def test_resume_after_restart(tmp_path: Path) -> None:
             for x in ("Review balance", "Verified totals", "Compare", "Approve?")
         )
         assert "Other project" not in msg
+        assert await t.command(OWNER, "/task latest") == msg
         assert "Other project" in await t.command(OWNER, "/task")
         assert "v3" in await t.command(OWNER, "/task pause 1 v2")
         assert "Compare" in await t.command(OWNER, "/task resume 1 3")

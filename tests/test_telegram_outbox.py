@@ -175,6 +175,7 @@ async def test_revocation_expiry_and_worker(
     r = reminder()
     r.private_telegram = False
     r.id = await store.add_reminder(r)
+    assert await store.claim(r, None, "running")
     await bot.handle_scheduled_reminder(r)
     await q.drain(bot._bot_id, allowed, bot._send_chunk)
     assert "Review" in api.send_message.await_args.kwargs["text"]
@@ -222,3 +223,43 @@ async def test_interactive_reply_is_queued_once(
     release.set()
     await contender
     assert len(rt.run_user_turn_calls) == api.send_message.await_count == 1
+
+
+async def test_deferred_order_and_cancelled_occurrence(
+    queues: tuple[Outbox, SqliteReminderStorage],
+) -> None:
+    q, store = queues
+    bot, _, api = _make_bot()
+    r = reminder()
+    r.id = await store.add_reminder(r)
+    assert await store.claim(r, None, "running")
+    await q.enqueue("b", r.occurrence, 42, 9, ["old"])
+    await q.enqueue("b", "first", 42, None, ["one", "two"])
+    await q.enqueue("b", "second", 42, None, ["three"])
+    api.send_message.side_effect = [
+        TelegramApiError("slow", 429, 60),
+        None,
+        TelegramApiError("slow", 429, 60),
+        None,
+        None,
+        None,
+    ]
+    await q.drain("b", allowed, bot._send_chunk)
+    assert await store.delete_reminder(r.id, r.user_id)
+    await q.enqueue("b", "other", 42, 8, ["other"])
+    await q.drain("b", allowed, bot._send_chunk)
+    assert api.send_message.await_args.kwargs["text"] == "other"
+    await q.conn.execute("UPDATE telegram_outbox SET due=0")
+    await q.drain("b", allowed, bot._send_chunk)
+    await q.drain("b", allowed, bot._send_chunk)
+    assert [c.kwargs["text"] for c in api.send_message.await_args_list] == [
+        "old",
+        "one",
+        "two",
+        "other",
+        "two",
+        "three",
+    ]
+    assert await q._fetch_one("SELECT state FROM reminder_runs") == {
+        "state": "cancelled"
+    }

@@ -133,10 +133,18 @@ class Tasks(SqlStorage):
                 + "\n"
                 + HELP
             )
+        # Multiple checkpoints can arrive during one SQLite clock tick.
+        stamp = await self._fetch_all(
+            "SELECT MAX(unixepoch(),COALESCE(MAX(updated),0)+0.001) AS tick "
+            "FROM private_tasks WHERE bot=? AND chat=? AND topic=?",
+            owner.key,
+        )
+        tick = stamp[0]["tick"]
         if action == "new" and label(tail):
             task = await self._execute(
-                "INSERT INTO private_tasks(bot,chat,topic,goal) VALUES(?,?,?,?)",
-                (*owner.key, tail),
+                "INSERT INTO private_tasks(bot,chat,topic,goal,updated) "
+                "VALUES(?,?,?,?,?)",
+                (*owner.key, tail, tick),
                 use_lock=False,
             )
         else:
@@ -170,9 +178,9 @@ class Tasks(SqlStorage):
                 return HELP
             await self._conn.execute(
                 "UPDATE private_tasks SET version=version+1,"
-                "updated=unixepoch(),"
+                "updated=?,"
                 "status=?,result=?,step=?,decision=? WHERE id=?",
-                (status, result, step, decision, task),
+                (tick, status, result, step, decision, task),
             )
         saved = await self.read(owner, task)
         return describe(cast(dict[str, Any], saved))
