@@ -10,6 +10,7 @@ import gzip
 import hashlib
 import logging
 import mimetypes
+import sqlite3
 from collections.abc import Mapping
 from importlib import resources
 from pathlib import PurePosixPath
@@ -21,6 +22,7 @@ from pydantic import BaseModel, Field
 
 from .auth import InitDataError, SessionStore, verify_init_data
 from .config import LOOPBACK_HOSTS, MiniAppConfig
+from .control import control_snapshot
 from .service import ActionError, get_miniapp_service, hooks
 from .sources import MiniAppUser
 
@@ -53,7 +55,15 @@ _PROXY_HEADERS = frozenset(
         "tailscale-user-name",
     ]
 )
-_ASSETS = ("app.js", "render.js", "expr.js", "theme.js", "styles.css", "themes.css")
+_ASSETS = (
+    "app.js",
+    "control.js",
+    "render.js",
+    "expr.js",
+    "theme.js",
+    "styles.css",
+    "themes.css",
+)
 
 
 class SessionRequest(BaseModel):
@@ -61,7 +71,7 @@ class SessionRequest(BaseModel):
     dev: bool = False
     initial: str | None = Field(
         default=None,
-        pattern=r"^(page/[a-z][a-z0-9-]{1,31}|card/[A-Za-z0-9_-]{1,40})$",
+        pattern=r"^(control|page/[a-z][a-z0-9-]{1,31}|card/[A-Za-z0-9_-]{1,40})$",
     )
 
 
@@ -150,6 +160,15 @@ def create_miniapp_app(config: MiniAppConfig, bot_token: str | None) -> FastAPI:
     async def load_item(
         user: MiniAppUser, kind: str, ident: str, *, initial: bool = False
     ) -> dict[str, Any]:
+        if kind == "control":
+            if not hooks.control_bot_id:
+                raise HTTPException(503, "Agent controls are unavailable")
+            try:
+                return await control_snapshot(
+                    get_miniapp_service().container, user, hooks.control_bot_id
+                )
+            except sqlite3.Error as exc:
+                raise HTTPException(503, "Could not load agent activity") from exc
         missing_msg = (
             "page not found" if kind == "page" else "card not found or expired"
         )
@@ -229,7 +248,7 @@ def create_miniapp_app(config: MiniAppConfig, bot_token: str | None) -> FastAPI:
             # Telegram's signed identity is the only source of the owner.
             user = MiniAppUser(user_id)
             result["nav"] = await navigation(user)
-            kind, ident = body.initial.split("/")
+            kind, _, ident = body.initial.partition("/")
             try:
                 result["item"] = await load_item(user, kind, ident, initial=True)
             except HTTPException as exc:
@@ -242,6 +261,12 @@ def create_miniapp_app(config: MiniAppConfig, bot_token: str | None) -> FastAPI:
     @app.get("/miniapp/api/nav")
     async def nav(authorization: str | None = Header(default=None)) -> Response:
         return _json(await navigation(await current_user(authorization)))
+
+    @app.get("/miniapp/api/control")
+    async def control(authorization: str | None = Header(default=None)) -> Response:
+        item = await load_item(await current_user(authorization), "control", "")
+        await current_user(authorization)
+        return _json(item)
 
     @app.get("/miniapp/api/page/{page_id}")
     async def load_page(

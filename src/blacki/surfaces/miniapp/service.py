@@ -79,6 +79,7 @@ class Hooks:
 
     authorize: Authorizer | None = None
     send_prompt: PromptHandler | None = None
+    control_bot_id: str | None = None
 
 
 hooks = Hooks()
@@ -854,3 +855,4 @@ def get_miniapp_service() -> MiniAppService:
 def reset_miniapp_service() -> None:
     global _service
     _service = None
+    hooks.control_bot_id = None

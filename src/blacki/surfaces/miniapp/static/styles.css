@@ -452,6 +452,18 @@ dialog.sheet::backdrop { background: rgb(0 0 0 / .55); }
 .sheet-body { padding: 0 var(--m) 28px; display: grid; gap: 14px; }
 .sheet-body .themes { padding: 0; }
 .loading { padding-top: 40px; }
+.control-open { display: inline-flex; align-items: center; min-height: 44px; color: var(--ink); font-size: var(--step-small); font-weight: 600; text-decoration: none; white-space: nowrap; margin-left: auto; }
+.control-view { display: grid; gap: 28px; padding-bottom: 110px; overflow-wrap: anywhere; }
+.control-head, .control-view h2 { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.control-view h2 { font-size: var(--step-lead); line-height: 1.25; }
+.control-view h2 span { color: var(--muted); font-variant-numeric: tabular-nums; }
+.control-view ul { list-style: none; padding: 0; margin-top: 10px; }
+.control-view li { border-top: 1px solid var(--surface-2); padding: 16px 0; }
+.control-view h3 { font-size: var(--step-body); line-height: 1.3; letter-spacing: -.02em; }
+.control-view .row-actions { margin-top: 8px; }
+.control-decision { font-weight: 600; margin-top: 8px; }
+.control-copy { display: inline-flex; align-items: center; gap: 12px; padding: 10px 12px; margin-top: 6px; min-height: 44px; background: var(--surface); border-radius: var(--radius-selector); font-size: var(--step-small); }
+.control-copy code { user-select: text; -webkit-user-select: text; }
 body.dev .appbar::after { content: "local test sign-in"; display: block; text-align: right; padding: 0 var(--m) 6px; font-size: 13px; color: var(--muted); }
 @media (max-width: 700px) {
   .bar nav.topnav { display: none; }

@@ -392,6 +392,7 @@ class TelegramBot:
         self._miniapp_url = launch_url
         hooks.authorize = self.miniapp_user_authorized
         hooks.send_prompt = self.submit_miniapp_prompt
+        hooks.control_bot_id = self._bot_id if self._tasks is not None else None
         if launch_url:
             self._spawn_background(self._set_miniapp_menu_button(launch_url))
 

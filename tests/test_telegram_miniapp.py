@@ -6,17 +6,20 @@ import asyncio
 import hashlib
 import logging
 from collections.abc import Iterator
+from pathlib import Path
 from typing import cast
 from unittest.mock import MagicMock, create_autospec
 
 import pytest
 
+from blacki.container import AppContainer
 from blacki.runtime.adk import AdkRuntime
 from blacki.surfaces.miniapp.service import hooks
 from blacki.surfaces.telegram import TelegramConfig
 from blacki.surfaces.telegram.access import TelegramAccessStorage
 from blacki.surfaces.telegram.api import TelegramApiClient
 from blacki.surfaces.telegram.bot import TelegramBot
+from blacki.surfaces.telegram.tasks import Tasks
 from blacki.surfaces.telegram.types import ChatType, Message
 
 LAUNCH_URL = "https://app.example.test/miniapp/"
@@ -25,9 +28,17 @@ ACCESS_CODE = "open-sesame"
 
 @pytest.fixture(autouse=True)
 def restore_miniapp_hooks() -> Iterator[None]:
-    orig_auth, orig_prompt = hooks.authorize, hooks.send_prompt
+    orig_auth, orig_prompt, orig_id = (
+        hooks.authorize,
+        hooks.send_prompt,
+        hooks.control_bot_id,
+    )
     yield
-    hooks.authorize, hooks.send_prompt = orig_auth, orig_prompt
+    hooks.authorize, hooks.send_prompt, hooks.control_bot_id = (
+        orig_auth,
+        orig_prompt,
+        orig_id,
+    )
 
 
 def _message(chat_id: int = 42, command: str = "/app") -> Message:
@@ -69,6 +80,20 @@ async def _drain(bot: TelegramBot) -> None:
     while bot._background_tasks:
         await asyncio.gather(*list(bot._background_tasks), return_exceptions=True)
         await asyncio.sleep(0)
+
+
+async def test_control_center_uses_active_bot_scope(tmp_path: Path) -> None:
+    bot, _ = _bot()
+    container = await AppContainer.create(tmp_path / "control.db")
+    try:
+        bot._tasks = Tasks(container.conn, container.lock)
+        bot.attach_miniapp(None)
+        assert hooks.control_bot_id == bot._bot_id
+        bot._tasks = None
+        bot.attach_miniapp(None)
+        assert hooks.control_bot_id is None
+    finally:
+        await container.close()
 
 
 async def test_attach_and_menu_button(caplog: pytest.LogCaptureFixture) -> None:
