@@ -29,6 +29,7 @@ from .store import (
     MiniAppStore,
     PageDelete,
     PageMove,
+    PagePin,
     PageSave,
     StaleVersionError,
     StoreWrite,
@@ -149,6 +150,7 @@ class MiniAppService:
                 raise LookupError("page not found")
             ir = page["ir"]
             meta = {k: page[k] for k in ("id", "title", "kind", "version")}
+            meta["pinned"] = page.get("pinned", False)
         if page_id == "today":
             # The device may use a different day from Blacki's food and health logs.
             meta["local_date"] = _today().isoformat()
@@ -202,7 +204,12 @@ class MiniAppService:
 
     async def nav(self, user: MiniAppUser) -> list[dict[str, Any]]:
         return [
-            {k: p[k] for k in ("id", "title", "kind")}
+            {
+                "id": p["id"],
+                "title": p["title"],
+                "kind": p["kind"],
+                "pinned": p.get("pinned", False),
+            }
             for p in await self.store.list_pages(user.chat_user_id)
         ]
 
@@ -223,6 +230,15 @@ class MiniAppService:
             return await self._log_tracker(user, args)
         if action == "AskBlacki":
             return await self._ask_blacki(user, args)
+        if action == "page.pin":
+            desired = args.get("pinned")
+            if not isinstance(desired, bool):
+                raise ActionError("choose pin or unpin")
+            if not await self.store.set_page_pinned(
+                user.chat_user_id, page_id, desired
+            ):
+                raise ActionError("dashboard not found")
+            return _ok("Pinned to Today" if desired else "Unpinned", pinned=desired)
         if action == "Pin":
             pinned = bool(args.get("pinned", True))
             if not await self.store.set_card_pinned(
@@ -503,7 +519,14 @@ class MiniAppService:
         for block in blocks:
             try:
                 if block["command"] != "card":
-                    if block["target"] in pages_in_script:
+                    # Allow a single explicit pin immediately after its page.
+                    follows_page = (
+                        block["command"] == "pin"
+                        and prepared
+                        and isinstance(prepared[-1].write, PageSave)
+                        and prepared[-1].target == block["target"]
+                    )
+                    if block["target"] in pages_in_script and not follows_page:
                         raise ValueError(
                             f"page {block['target']} appears twice in one write; "
                             "combine its lines into one block"
@@ -542,6 +565,14 @@ class MiniAppService:
     ) -> _PreparedBlock:
         """Check one block and describe its write, without writing anything."""
         owner, command = user.chat_user_id, block["command"]
+        if command in {"pin", "unpin"}:
+            page_id = block["target"]
+            pinned = command == "pin"
+            return _PreparedBlock(
+                page_id,
+                PagePin(owner, page_id, pinned),
+                _ok(target=page_id, pinned=pinned),
+            )
         if command == "delete":
             page_id = block["target"]
             if page_id in BUILTIN_PAGES or page_id == AGENT_HOME_PAGE:
@@ -772,6 +803,11 @@ def _split_blocks(code: str) -> list[dict[str, Any]]:
 
     for index, raw in enumerate(code.splitlines()):
         line = raw.strip()
+        if pin := re.fullmatch(r"(pin|unpin)\s+page\s+([a-z][a-z0-9-]{1,31})", line):
+            close()
+            current, body = None, []
+            blocks.append({"command": pin[1], "target": pin[2]})
+            continue
         match = (
             _COMMAND.match(line) if line and "=" not in line.split("#", 1)[0] else None
         )

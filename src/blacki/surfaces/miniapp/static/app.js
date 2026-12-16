@@ -135,6 +135,106 @@ function openThemes() {
   sheet("Theme", [h("div", { class: "row-actions" }, random, copy), note, list]);
 }
 
+// -------------------------------------------------------- personal dashboards
+
+// Only expose owner-scoped navigation metadata here. A dashboard's queries
+// run when its page opens, never as part of rendering Today or For you.
+const dashboards = () => pages.filter(p => p.kind === "agent" && p.id !== "foryou");
+const dashboardLink = page => h("a", { href: "#page/" + page.id }, page.title);
+
+function requestDashboard() {
+  const input = h("textarea", {
+    rows: 3, maxlength: 130, placeholder: "Compare sleep and resting heart rate over the last 14 days.",
+  });
+  const pin = h("input", { type: "checkbox" });
+  const send = h("button", { class: "btn", type: "button" }, "Review request");
+  const error = h("p", { class: "note", role: "alert" });
+  const dialog = sheet("New dashboard", [
+    h("label", { class: "dashboard-question" }, "What should Blacki show?", input),
+    h("label", { class: "dashboard-check" }, pin, "Pin it to Today"),
+    h("p", { class: "note" }, "After you confirm, Blacki will use a model turn in your private Telegram chat. Refresh the list after Blacki replies."),
+    send, error,
+  ]);
+  send.disabled = true;
+  input.addEventListener("input", () => { send.disabled = !input.value.trim(); });
+  send.addEventListener("click", async () => {
+    if (send.disabled) return;
+    const text = "Create a new Mini App dashboard. Keep existing pages unchanged. " +
+      (pin.checked ? "Pin it to Today. " : "Leave it unpinned. ") + input.value.trim();
+    send.disabled = true;
+    input.disabled = pin.disabled = true;
+    error.textContent = "";
+    try {
+      if (!await ui.confirm("Send to Blacki in Telegram?\n\n" + text) || openSheet !== dialog) return;
+      const result = await api.action({ action: "AskBlacki", page: "foryou", args: { text } });
+      dialog.close();
+      ui.toast(result.message);
+    } catch (err) {
+      error.textContent = err.message;
+    } finally {
+      send.disabled = input.disabled = pin.disabled = false;
+    }
+  });
+}
+
+function dashboardList() {
+  const list = h("div", { class: "dashboard-list" });
+  const paint = () => {
+    const items = dashboards();
+    list.replaceChildren(...items.map(p => h("div", {}, dashboardLink(p), p.pinned && h("small", {}, "Pinned"))));
+    if (!items.length) list.append(h("p", { class: "note" }, "Ask Blacki for a view you want to check regularly, then pin it to Today."));
+  };
+  const refresh = h("button", { class: "chip-btn", type: "button" }, "Refresh");
+  refresh.addEventListener("click", async () => {
+    refresh.disabled = true;
+    const visit = navigation;
+    try {
+      const nav = await call("GET", "nav");
+      if (visit !== navigation) return;
+      pages = nav.pages;
+      drawNav("foryou");
+      paint();
+    } catch (err) {
+      ui.toast(err.message);
+    } finally {
+      refresh.disabled = false;
+    }
+  });
+  paint();
+  return h("div", { class: "wrap dashboard-home" },
+    h("h2", {}, "My dashboards"), list,
+    h("div", { class: "row-actions" },
+      h("button", { class: "btn", type: "button", onclick: requestDashboard }, "New dashboard"), refresh));
+}
+
+function dashboardInfo(page) {
+  const pin = h("button", { class: "chip-btn", type: "button" });
+  const paint = () => {
+    pin.textContent = page.pinned ? "Unpin from Today" : "Pin to Today";
+    const link = dashboards().find(p => p.id === page.id);
+    if (link) link.pinned = page.pinned;
+  };
+  paint();
+  pin.addEventListener("click", async () => {
+    pin.disabled = true;
+    try {
+      const result = await api.action({ action: "page.pin", page: page.id, args: { pinned: !page.pinned } });
+      page.pinned = result.pinned;
+      paint();
+      ui.toast(result.message);
+    } catch (err) {
+      ui.toast(err.message);
+    } finally {
+      pin.disabled = false;
+    }
+  });
+  const sources = [...new Set(Object.values(page.ir.queries || {}).map(q => q.source))];
+  return h("div", { class: "wrap dashboard-info" },
+    h("div", { class: "dashboard-controls" }, h("a", { href: "#page/foryou" }, "My dashboards"), pin),
+    h("details", {}, h("summary", {}, "Version " + page.version + " · Data sources"),
+      h("p", {}, sources.join(", ") || "No live data sources")));
+}
+
 // ---------------------------------------------------------------- pages
 
 function showError(message) {
@@ -232,6 +332,9 @@ function paintToday(header, page) {
       progressRow("Calories", meal?.kcal || null, " kcal", goals.calories_kcal)),
     h("nav", { class: "today-links", "aria-label": "More for today" },
       links.filter(([id]) => id !== destination).map(([id, label]) => h("a", { href: "#page/" + id }, label))));
+  const pinned = dashboards().filter(p => p.pinned);
+  if (pinned.length) header.append(h("nav", { class: "dashboard-pins", "aria-label": "Pinned dashboards" },
+    h("h2", {}, "Pinned dashboards"), pinned.map(dashboardLink)));
 }
 
 function showPreview(page) {
@@ -253,7 +356,7 @@ function showPage(page, preserveScroll) {
     };
   }
   const view = renderPage(ctx);
-  if (page.kind === "agent") view.prepend(h("div", { class: "wrap made-by" }, h("span", {}, `Made by Blacki · version ${page.version}`)));
+  if (page.kind === "agent") view.prepend(page.id === "foryou" ? dashboardList() : dashboardInfo(page));
   main.replaceChildren(view);
   if (!preserveScroll) window.scrollTo(0, 0);
 }
