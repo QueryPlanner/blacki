@@ -15,7 +15,7 @@ from blacki.container import AppContainer, get_container
 from .catalog import AGENT_HOME_PAGE, BUILTIN_PAGES, TARGET_KINDS, reference_text
 from .compiler import CompileError, compile_program
 from .lang import Call, LangError, Literal, Program, Statement, parse
-from .sources import SOURCES, MiniAppUser, SourceContext, resolve
+from .sources import SOURCES, ArchiveProjections, MiniAppUser, SourceContext, resolve
 from .store import (
     BUILTIN_TITLES,
     CardCreate,
@@ -87,6 +87,7 @@ class MiniAppService:
     store: MiniAppStore
     _builtin_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
     _prompt_times: dict[int, list[float]] = field(default_factory=dict)
+    _projections: ArchiveProjections = field(default_factory=ArchiveProjections)
 
     # ------------------------------------------------------------ pages
 
@@ -114,7 +115,18 @@ class MiniAppService:
             }
         return page
 
-    async def load(self, user: MiniAppUser, page_id: str) -> dict[str, Any]:
+    def _context(self, user: MiniAppUser, page_id: str) -> SourceContext:
+        return SourceContext(
+            user, self.container, self.store, page_id, self._projections
+        )
+
+    async def load_initial(self, user: MiniAppUser, page_id: str) -> dict[str, Any]:
+        """Open Today without waiting for the first activity archive scan."""
+        return await self.load(user, page_id, initial=True)
+
+    async def load(
+        self, user: MiniAppUser, page_id: str, *, initial: bool = False
+    ) -> dict[str, Any]:
         """Return a page's IR plus its resolved data for this user."""
         if page_id in BUILTIN_PAGES:
             ir = self.builtin_ir(page_id)
@@ -130,7 +142,14 @@ class MiniAppService:
                 raise LookupError("page not found")
             ir = page["ir"]
             meta = {k: page[k] for k in ("id", "title", "kind", "version")}
-        return {**meta, "ir": ir, "data": await self._resolve_all(user, ir, page_id)}
+        ctx = self._context(user, page_id)
+        if initial and page_id == "today" and await ctx.defer_activity():
+            # The preview has no forms, meal log or pinned cards. Only send
+            # the dated recovery rows used by the read-only opening view.
+            query = ir["queries"]["days"]
+            days = await resolve(ctx, query["source"], query["params"])
+            return {**meta, "deferred": True, "data": {"days": days}}
+        return {**meta, "ir": ir, "data": await self._resolve_all(ctx, ir)}
 
     async def load_card(self, user: MiniAppUser, card_id: str) -> dict[str, Any]:
         card = await self.store.get_card(user.chat_user_id, card_id)
@@ -139,20 +158,21 @@ class MiniAppService:
         return {
             **{k: card[k] for k in ("id", "title", "pinned", "expires_at", "ir")},
             "kind": "card",
-            "data": await self._resolve_all(user, card["ir"], f"card:{card_id}"),
+            "data": await self._resolve_all(
+                self._context(user, f"card:{card_id}"), card["ir"]
+            ),
         }
 
     async def _resolve_all(
-        self, user: MiniAppUser, ir: dict[str, Any], page_id: str
+        self, ctx: SourceContext, ir: dict[str, Any]
     ) -> dict[str, Any]:
-        ctx = SourceContext(user, self.container, self.store, page_id)
         queries = ir.get("queries", {})
         out: dict[str, Any] = {
             name: await resolve(ctx, q["source"], q["params"])
             for name, q in queries.items()
         }
         if any(q["source"] == "cards.pinned" for q in queries.values()):
-            out["_pinned_cards"] = await self._pinned_cards(user)
+            out["_pinned_cards"] = await self._pinned_cards(ctx.user)
         return out
 
     async def _pinned_cards(self, user: MiniAppUser) -> list[dict[str, Any]]:
@@ -162,9 +182,13 @@ class MiniAppService:
                 card := await self.store.get_card(user.chat_user_id, summary["id"])
             ) is None:  # noqa: E501
                 continue
-            data = await self._resolve_all(user, card["ir"], f"card:{card['id']}")
+            data = await self._resolve_all(
+                self._context(user, f"card:{card['id']}"), card["ir"]
+            )
             cards.append({**{k: card[k] for k in ("id", "title", "ir")}, "data": data})
-        return cards[:6]
+            if len(cards) == 6:
+                break
+        return cards
 
     async def nav(self, user: MiniAppUser) -> list[dict[str, Any]]:
         return [
@@ -449,7 +473,7 @@ class MiniAppService:
             return _err(str(exc))
         query = ir["queries"]["peek"]
         result = await resolve(
-            SourceContext(user, self.container, self.store, "peek"),
+            self._context(user, "peek"),
             query["source"],
             query["params"],
         )

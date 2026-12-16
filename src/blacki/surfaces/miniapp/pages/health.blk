@@ -34,6 +34,6 @@ fitness = Stat("VO2 max", Round(Latest(vo2.value), 1), tone: "inverse")
 weightLine = Line(body, "date", "kg")
 
 vitalsTab = Tab("Vitals", [oxygen, breathing, oxygenLine])
-oxygen = RangeBar("Blood oxygen, last night", Latest(spo2.value), 85, 100, 95, 100, unit: "%")
-breathing = RangeBar("Breathing rate, last night", Latest(breath.value), 8, 24, 12, 20, unit: "br/min")
+oxygen = RangeBar("Latest blood oxygen", Latest(spo2.value), 85, 100, 95, 100, unit: "%")
+breathing = RangeBar("Latest breathing rate", Latest(breath.value), 8, 24, 12, 20, unit: "br/min")
 oxygenLine = Line(spo2, "date", "value", min: 90, max: 100)
