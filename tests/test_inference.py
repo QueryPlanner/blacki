@@ -582,3 +582,120 @@ async def test_session_labels_and_native_sanitization(
     req_et = LlmRequest(model="gemini-2.5-flash", contents=[empty_turn])
     await _run_plugin(TelegramModelOverridePlugin(), req_et)
     assert req_et.contents == [empty_turn]
+
+
+async def test_private_history_keeps_recent_tool_chains_and_old_corrections() -> None:
+    from blacki.models.openai.request import build_responses_request
+
+    def text(role: str, value: str) -> types.Content:
+        return types.Content(role=role, parts=[types.Part(text=value)])
+
+    call = types.Content(
+        role="model",
+        parts=[types.Part.from_function_call(name="lookup", args={"key": "one"})],
+    )
+    response = types.Content(
+        role="user",
+        parts=[
+            types.Part.from_function_response(
+                name="lookup", response={"large": "x" * 100_000}
+            )
+        ],
+    )
+    recent = [
+        text("user", "one"),
+        text("model", "done"),
+        text("user", "two"),
+        text("model", "ok"),
+        text("user", "check"),
+        call,
+        response,
+    ]
+    summary = text("model", "ADK summary")
+    correction = types.Content(
+        role="model",
+        parts=[
+            types.Part(text="reasoning", thought=True),
+            types.Part(
+                text="progress",
+                part_metadata=item_metadata(
+                    "gpt-6-luna", {"type": "message", "phase": "commentary"}
+                ),
+            ),
+            types.Part(text="Corrected time"),
+        ],
+    )
+    request = LlmRequest(
+        model="gpt-6-luna",
+        contents=[
+            summary,
+            text("user", "retired"),
+            text("model", "earlier"),
+            text("user", "x" * 49000),
+            text("model", "over budget"),
+            types.Content(
+                role="user",
+                parts=[types.Part.from_bytes(data=b"old", mime_type="image/png")],
+            ),
+            text("model", "old upload"),
+            text("user", "unfinished"),
+            call,
+            text("user", "no reply"),
+            call,
+            response,
+            text("user", "change time"),
+            call,
+            response,
+            correction,
+            *recent,
+        ],
+        config=types.GenerateContentConfig(system_instruction="Keep rules"),
+    )
+    original = request.model_copy(deep=True)
+    plugin = TelegramModelOverridePlugin(root_is_openai=True)
+    context = await _callback_context()
+    await _run_plugin(plugin, request, context=context)
+    assert request.contents == original.contents
+    context.session.state["telegram_chat_type"] = "private"
+    await _run_plugin(plugin, request, context=context)
+    assert request.contents == [
+        summary,
+        text("user", "change time"),
+        text("model", "Corrected time"),
+        *recent,
+    ]
+    assert "Keep rules" in str(request.config.system_instruction)
+    assert "history search" in str(request.config.system_instruction)
+    assert len(original.contents) > len(request.contents)
+    assert correction.parts and len(correction.parts) == 3
+    inputs = build_responses_request(request, model="gpt-6-luna").input
+    assert [i["type"] for i in inputs if i.get("type", "").startswith("function")] == [
+        "function_call",
+        "function_call_output",
+    ]
+    assert len(str(inputs)) < len(str(original.contents))
+
+
+async def test_short_private_history_is_verbatim() -> None:
+    context = await _callback_context()
+    context.session.state["telegram_chat_type"] = "private"
+    parts = [types.Content(role="user", parts=[types.Part(text="current")])]
+    request = LlmRequest(model="gpt-6-luna", contents=parts)
+    await _run_plugin(
+        TelegramModelOverridePlugin(root_is_openai=True), request, context=context
+    )
+    assert request.contents == parts
+    assert request.config.system_instruction is None
+
+
+def test_history_keeps_all_small_dialogue_pairs_in_order() -> None:
+    from blacki.runtime.history import select_telegram_history
+
+    exchange = [
+        types.Content(role=role, parts=[types.Part(text=f"{role} {n}")])
+        for n in range(12)
+        for role in ("user", "model")
+    ]
+    request = LlmRequest(contents=exchange)
+    select_telegram_history(request)
+    assert request.contents == exchange

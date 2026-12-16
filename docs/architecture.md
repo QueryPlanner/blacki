@@ -129,6 +129,13 @@ the owning package rather than recreating root-level modules.
    tool is enabled and selected, it synthesizes a bounded MP3 in memory and
    sends it directly to the same chat or topic through Telegram `sendAudio`.
 
+For private Telegram conversations using OpenAI, each model request keeps
+the current turn and the two preceding turns in full. Earlier turns contribute
+up to 48,000 characters of complete question and answer pairs. Tool payloads,
+images and reasoning from those older turns stay out of the request. The
+saved conversation, leading ADK summary and owner memory remain available.
+When a detail is missing, Blacki can ask or use authorized history search.
+
 Long conversations use Google ADK's native token-based event compaction. After
 the latest prompt reaches 200,000 tokens, ADK summarizes older conversation
 events after the successful turn and retains the latest eight raw events for
