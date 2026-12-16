@@ -13,9 +13,11 @@ from httpx import ASGITransport, AsyncClient
 
 from blacki.container import AppContainer
 from blacki.core.timezone import now_utc
+from blacki.features.reminders.recurrence import fixed_clock
 from blacki.features.reminders.storage import Reminder
 from blacki.features.reminders.tools import _format_reminder
 from blacki.surfaces.miniapp.config import MiniAppConfig
+from blacki.surfaces.miniapp.control import _cadence
 from blacki.surfaces.miniapp.routes import create_miniapp_app
 from blacki.surfaces.miniapp.service import MiniAppService, hooks
 from blacki.surfaces.telegram.outbox import Outbox
@@ -26,6 +28,33 @@ from .conftest import make_init_data
 _TELEGRAM = "123456:test"
 _OWNER = Owner("verified-bot", 12345)
 _PATH = "/miniapp/api/control"
+
+
+@pytest.mark.parametrize(
+    ("rule", "label"),
+    [
+        ("30 8 * * *", "Daily"),
+        ("30 20 * * *", "Daily"),
+        ("30 9 1 * *", "Monthly on the 1st"),
+        ("0 0 02 * *", "Monthly on the 2nd"),
+        ("0 0 11 * *", "Monthly on the 11th"),
+        ("0 0 23 * *", "Monthly on the 23rd"),
+        ("0 0 31 * *", "Monthly on the 31st"),
+        ("20 19 * * 0", "Every Monday"),
+        ("20 19 * * 1", "Every Tuesday"),
+        ("20 19 * * SUN", "Every Sunday"),
+        ("30 6 * * 0-4", "Weekdays"),
+        ("30 6 * * sat-sun", "Weekends"),
+        ("30 6 * * mon-wed,fri", "Mon, Tue, Wed, Fri"),
+        ("30 6 * * 0-6", "Daily"),
+        ("*/15 * * * *", "Custom schedule"),
+        ("30 9 1 2 *", "Custom schedule"),
+        ("30 9 1 * mon", "Custom schedule"),
+        ("30 9 * * */2", "Custom schedule"),
+    ],
+)
+def test_schedule_labels(rule: str, label: str) -> None:
+    assert _cadence(rule, fixed_clock(rule)) == label
 
 
 @pytest.fixture
@@ -204,6 +233,42 @@ async def _login(client: AsyncClient) -> None:
     client.headers["Authorization"] = "Bearer " + response.json()["token"]
 
 
+async def test_private_control_returns_full_instructions_and_current_local_schedule(
+    control_client: AsyncClient, app_container: AppContainer
+) -> None:
+    client = control_client
+    await _seed(app_container)
+    await _login(client)
+    prompt = "Review the week's progress. " * 8 + "\nOnly discuss recorded days."
+    for rule, expected, clock in [
+        ("30 8 * * *", "Daily", "08:30"),
+        ("30 20 * * *", "Daily", "20:30"),
+        ("30 9 1 * *", "Monthly on the 1st", "09:30"),
+        ("0 9 * * mon", "Every Monday", "09:00"),
+        ("*/15 * * * *", "Custom schedule", None),
+    ]:
+        # Simulate a legacy label that disagrees with the live calendar.
+        await app_container.conn.execute(
+            "UPDATE reminders SET message=?,recurrence_rule=?,"
+            "recurrence_text='cron: stale' "
+            "WHERE id=1",
+            (prompt, rule),
+        )
+        await app_container.conn.commit()
+        response = await client.get(_PATH)
+        assert response.headers["Cache-Control"] == "no-store"
+        snapshot = response.json()
+        [row] = snapshot["reminders"]
+        assert row["message"] == snapshot["failures"][0]["message"] == prompt
+        assert row["timezone_name"] == "Asia/Kolkata"
+        assert (row["recurrence_text"], row["clock"]) == (expected, clock)
+        assert row.get("custom_rule") == (rule if clock is None else None)
+        assert "Hidden" not in response.text and "cron: stale" not in response.text
+    # The main page and navigation must not load reminder instructions.
+    assert prompt[:100] not in (await client.get("/miniapp/api/nav")).text
+    assert prompt[:100] not in (await client.get("/miniapp/api/page/today")).text
+
+
 async def test_direct_controls_require_confirmed_typed_owner_intent(
     control_client: AsyncClient, app_container: AppContainer
 ) -> None:
@@ -272,6 +337,7 @@ async def test_schedule_edit_pause_resume_and_scheduler_races(
     ).status_code == 200
     changed = (await client.get(_PATH)).json()["reminders"][0]
     assert changed["clock"] == "09:15" and changed["paused"]
+    assert changed["recurrence_text"] == "Daily"
     resume = {**old, "action": "resume", "version": changed["version"]}
     assert (await client.post(_PATH, json=resume)).status_code == 200
     current = next(r for r in await storage.get_user_reminders(owner) if r.id == 1)

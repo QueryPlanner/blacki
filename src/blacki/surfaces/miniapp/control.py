@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -12,6 +13,47 @@ from blacki.features.reminders.recurrence import fixed_clock
 from blacki.surfaces.telegram.tasks import HELP, STALE, Owner, Tasks
 
 from .sources import MiniAppUser
+
+_WEEK = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+_CUSTOM = "Custom schedule"
+
+
+def _cadence(rule: str, clock: str | None) -> str:
+    """Describe only unambiguous calendar rules supported by our scheduler."""
+    if clock is None:
+        return _CUSTOM
+    _, _, day, month, weekday = rule.lower().split()
+    if month != "*":
+        return _CUSTOM
+    if day != "*":
+        if weekday != "*" or not re.fullmatch(r"0?[1-9]|[12][0-9]|3[01]", day):
+            return _CUSTOM
+        number = int(day)
+        ends = {1: "st", 2: "nd", 3: "rd"}
+        suffix = "th" if 11 <= number <= 13 else ends.get(number % 10, "th")
+        return f"Monthly on the {number}{suffix}"
+    if weekday == "*":
+        return "Daily"
+    # APScheduler weekday numbers start at Monday (0), not Sunday.
+    weekdays = {name[:3].lower(): index for index, name in enumerate(_WEEK)}
+    weekdays.update({str(i): i for i in range(7)})
+    selected: set[int] = set()
+    for part in weekday.split(","):
+        first, separator, last = part.partition("-")
+        start = weekdays.get(first)
+        end = weekdays.get(last) if separator else start
+        if start is None or end is None or end < start:
+            return _CUSTOM
+        selected.update(range(start, end + 1))
+    if len(selected) == 7:
+        return "Daily"
+    if selected == set(range(5)):
+        return "Weekdays"
+    if selected == {5, 6}:
+        return "Weekends"
+    if len(selected) == 1:
+        return "Every " + _WEEK[next(iter(selected))]
+    return ", ".join(_WEEK[i][:3] for i in sorted(selected))
 
 
 class ControlChange(BaseModel):
@@ -95,8 +137,7 @@ async def control_snapshot(
         )
         reminders = await rows(
             """
-            SELECT id,substr(message,1,160) AS message,trigger_time,
-                   recurrence_text,timezone_name,recurrence_rule,paused,version
+            SELECT id,message,trigger_time,timezone_name,recurrence_rule,paused,version
             FROM reminders r
             WHERE user_id=? AND private_telegram=1 AND is_sent=0
               AND recurrence_rule IS NOT NULL
@@ -109,7 +150,11 @@ async def control_snapshot(
             user.chat_user_id,
         )
         for reminder in reminders:
-            reminder["clock"] = fixed_clock(reminder.pop("recurrence_rule"))
+            rule = reminder.pop("recurrence_rule")
+            reminder["clock"] = fixed_clock(rule)
+            reminder["recurrence_text"] = _cadence(rule, reminder["clock"])
+            if reminder["recurrence_text"] == _CUSTOM:
+                reminder["custom_rule"] = rule
             reminder["timezone_name"] = reminder["timezone_name"] or str(
                 get_app_timezone()
             )
@@ -118,7 +163,7 @@ async def control_snapshot(
                 reminder["trigger_time"] = None
         failures = await rows(
             """
-            SELECT r.id,substr(r.message,1,160) AS message,s.trigger_time,s.state
+            SELECT r.id,r.message,s.trigger_time,s.state
             FROM reminders r JOIN reminder_runs s ON s.reminder_id=r.id
             WHERE r.user_id=? AND r.private_telegram=1
               AND s.state IN (

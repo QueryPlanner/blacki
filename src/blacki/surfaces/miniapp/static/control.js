@@ -79,16 +79,39 @@ function taskRow(task, ui, api) {
       command && editButton(task, "task", command, ui, api)));
 }
 
+function instructions(message, customRule) {
+  const plain = message.trim().replace(/\s+/gu, " ");
+  const characters = Array.from(plain);
+  const clipped = characters.length > 120;
+  let preview = plain;
+  if (clipped) {
+    const prefix = characters.slice(0, 120).join("");
+    const boundary = prefix.lastIndexOf(" ");
+    const whole = characters[120] === " " || boundary < 1 ? prefix : prefix.slice(0, boundary);
+    preview = whole.trimEnd() + "…";
+  }
+  const disclosure = (clipped || customRule) && h("details", { class: "reminder-details" },
+    h("summary", {}, clipped ? "Full instructions" : "Schedule details"),
+    clipped && h("p", {}, message),
+    customRule && h("code", {}, "Schedule rule · " + customRule));
+  return { preview, disclosure };
+}
+
 function reminderRow(reminder, ui, api) {
+  const rule = reminder.custom_rule || reminder.recurrence_text?.match(/^cron:\s*(.+)$/i)?.[1];
+  const cadence = rule ? "Custom schedule" : reminder.recurrence_text || "Repeating reminder";
+  const schedule = cadence + (reminder.clock ? " at " + reminder.clock : "");
+  const { preview, disclosure } = instructions(reminder.message, rule);
+  const item = { ...reminder, message: preview };
   const clock = reminder.clock && h("input", {
-    type: "time", value: reminder.clock, "aria-label": "Time for " + reminder.message,
+    type: "time", value: reminder.clock, "aria-label": "Time for " + preview,
   });
-  return line(reminder.message, note(reminder.recurrence_text || "Repeating reminder"),
-    h("p", {}, reminder.paused ? "Paused" : "Next · " + when(reminder.trigger_time, reminder.timezone_name)),
-    clock && note("Local time · " + reminder.timezone_name),
+  return line(schedule, h("p", { class: "reminder-preview" }, preview), disclosure,
+    note([reminder.paused ? "Paused" : "Next · " + when(reminder.trigger_time, reminder.timezone_name),
+      reminder.timezone_name].filter(Boolean).join(" · ")),
     h("div", { class: "row-actions" }, clock,
-      clock && editButton(reminder, "reminder", "time", ui, api, clock),
-      editButton(reminder, "reminder", reminder.paused ? "resume" : "pause", ui, api)));
+      clock && editButton(item, "reminder", "time", ui, api, clock),
+      editButton(item, "reminder", reminder.paused ? "resume" : "pause", ui, api)));
 }
 
 function outcome(state) {
@@ -101,8 +124,10 @@ export function renderControl(data, ui, api) {
     note("Private skill · v" + skill.version + " · Every " + skill.minutes + " min, up to " + skill.checks + " checks"),
     note("Review in Telegram before approving this version."),
     copyCommand("/skill show " + skill.source, ui)));
-  const problems = data.failures.map(run => line(run.message,
-    note("Reminder · " + when(run.trigger_time)), h("p", {}, outcome(run.state))));
+  const problems = data.failures.map(run => {
+    const { preview, disclosure } = instructions(run.message);
+    return line(preview, disclosure, note("Reminder · " + when(run.trigger_time)), h("p", {}, outcome(run.state)));
+  });
   for (const delivery of data.deliveries) {
     problems.push(line(outcome(delivery.state),
       note(delivery.total + (delivery.total === 1 ? " recent Telegram reply" : " recent Telegram replies"))));

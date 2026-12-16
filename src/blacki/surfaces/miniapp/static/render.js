@@ -159,8 +159,10 @@ const PARTS = {
     const body = h("div", { class: "wrap page-body" }, kids(p.children, ctx));
     const jump = (label, selector) => h("button", { type: "button", class: "chip-btn", onclick: () => {
       const target = body.querySelector(selector);
-      if (target) target.scrollIntoView({ block: "start" });
-      else ctx.ui.toast("No editable Blacki meals in this log.");
+      if (!target) return ctx.ui.toast("No editable Blacki meals in this log.");
+      // The sticky bar can wrap or resize when Telegram changes the viewport.
+      const barHeight = document.querySelector(".appbar")?.getBoundingClientRect().height || 0;
+      window.scrollBy({ top: target.getBoundingClientRect().top - barHeight - 16 });
     } }, label);
     const actions = ctx.builtin && (ctx.pageId === "food"
       ? [jump("Correct a meal", ".meal-wrap"), jump("Adjust goals", ".slider")]
