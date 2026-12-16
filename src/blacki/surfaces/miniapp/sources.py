@@ -259,7 +259,11 @@ class ArchiveProjections:
                 previous = self._cache.get(key)
                 if revision and previous and previous[:2] == (today, revision[0]):
                     self._cache.move_to_end(key)
-                    return [row.copy() for row in previous[2]]
+                    cached = [row.copy() for row in previous[2]]
+                else:
+                    cached = None
+            if cached is not None:
+                return _current_totals(db, key, today, cached)
             if cached_only:
                 return None
 
@@ -290,7 +294,53 @@ class ArchiveProjections:
                     self._cache.move_to_end(key)
                     if len(self._cache) > _MAX_PROJECTIONS:
                         self._cache.popitem(last=False)
-            return rows
+            return _current_totals(db, key, today, rows)
+
+
+def _current_totals(
+    db: sqlite3.Connection,
+    key: _ProjectionKey,
+    today: date,
+    rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Prefer the owner's refreshed totals. The archive retains withdrawn samples."""
+    _, owner, account, generation, stream = key
+    if (
+        stream != "steps"
+        or not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='google_health_daily_summaries'"
+        ).fetchone()
+    ):
+        return rows
+    # A history scan can replay an old reading. Use the same daily snapshot as
+    # chat until a subsequent refresh replaces it. Retain the archive on gaps.
+    # Match the 14-day summary window. Older summaries may predate the
+    # per-platform counting rule. Use the archive for long-term comparisons.
+    # Read after the cache lookup within the same transaction.
+    days = {r["date"]: r["value"] for r in rows}
+    for day, count in db.execute(
+        """
+        SELECT d.summary_date,json_extract(d.summary_json,'$.steps')
+        FROM google_health_daily_summaries d
+        JOIN google_health_connections c USING (telegram_user_id)
+        WHERE c.telegram_user_id=? AND c.health_user_id=? AND c.generation=?
+          AND c.status='connected' AND c.last_synced_at IS NOT NULL
+          AND d.summary_date BETWEEN ? AND ?
+          AND json_valid(d.summary_json)
+          AND json_type(d.summary_json,'$.steps')='integer'
+          AND json_extract(d.summary_json,'$.steps')>=0
+        """,
+        (
+            owner,
+            account,
+            generation,
+            (today - timedelta(days=13)).isoformat(),
+            today.isoformat(),
+        ),
+    ):
+        days[day] = count
+    return [{"date": day, "value": days[day]} for day in sorted(days)]
 
 
 @dataclass
