@@ -433,7 +433,11 @@ but cannot recognize arbitrary private prose. Blacki does not import source
 files, model conversations or email into checkpoints. Settings remain in
 the wiki. Active, paused and blocked tasks persist until you finish or delete
 them. Use /task delete 1 v2 to remove a record. Completed and cancelled tasks
-are purged after 30 days on startup or the next task command.
+expire after 30 days, as do expired or exhausted watches. Hourly maintenance
+clears those records and expired file catalog entries. Viewing your tasks,
+quiet hours, skills or file list does not run cleanup. Re-uploading a file
+can replace its own expired catalog entry. The bucket lifecycle remains
+separate.
 
 ## One-time price alerts
 

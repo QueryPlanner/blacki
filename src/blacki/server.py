@@ -278,6 +278,15 @@ async def _stop_gmail() -> None:
     _gmail_oauth_service = None
 
 
+async def _run_retention(container: AppContainer) -> None:
+    """Apply existing expiry policies outside of request and startup paths."""
+    from .core.timezone import now_utc
+    from .surfaces.telegram.tasks import Tasks
+
+    await Tasks(container.conn, container.lock).cleanup()
+    await container.user_file_storage.cleanup_expired(now_utc().isoformat())
+
+
 async def _start_reminder_scheduler() -> None:
     """Start the reminder scheduler if storage is initialized."""
     if _container is None:
@@ -289,6 +298,16 @@ async def _start_reminder_scheduler() -> None:
     scheduler = get_scheduler()
     if _telegram_bot is not None:
         scheduler.set_callback(_telegram_bot.handle_scheduled_reminder)
+        scheduler.scheduler.add_job(
+            _run_retention,
+            "interval",
+            hours=1,
+            args=[_container],
+            id="record_retention",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
         scheduler.scheduler.add_job(
             _telegram_bot.check_prices,
             "interval",

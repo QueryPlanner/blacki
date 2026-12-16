@@ -131,6 +131,15 @@ class SqliteUserFileStorage(SqlStorage):
             > 0
         )
 
+    async def release_expired_duplicate(
+        self, owner_id: str, digest: str, now_iso: str
+    ) -> None:
+        """Free only the expired unique key needed for this owner's re-upload."""
+        await self._execute_write(
+            "DELETE FROM user_files WHERE owner_id=? AND sha256=? AND expires_at<=?",
+            (owner_id, digest, now_iso),
+        )
+
     async def cleanup_expired(self, now_iso: str) -> int:
         """Remove metadata whose application-level retention has elapsed."""
         return await self._execute_write(

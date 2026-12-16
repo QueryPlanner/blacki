@@ -50,7 +50,21 @@ async def test_resume_after_restart(tmp_path: Path) -> None:
         assert await t.command(OWNER, "/task resume 1 5") == HELP
         assert await t.command(OWNER, "/task delete 1 5") == "Task deleted."
         await second.execute("UPDATE private_tasks SET updated=0")
+        other = Owner("bot", 43)
+        await t.command(other, "/task new Current")
+        await t.command(other, "/task complete 3 v1")
+        await t.command(other, "/task new Still open")
+        await second.execute("UPDATE private_tasks SET updated=0 WHERE id=4")
+        restored = Tasks(second, asyncio.Lock())
+        await restored.initialize()
+        for view in ["/task", "/quiet", "/skill", "/task latest"]:
+            await restored.command(other, view)
+            assert await t.read(OWNER, 2) is not None
+        assert "cancelled" in await t.command(OWNER, "/task show 2")
+        await restored.cleanup()
         assert await t.command(OWNER, "/task show 2") == STALE
+        assert await t.read(other, 3) is not None
+        assert await t.read(other, 4) is not None
         assert await t.read(OWNER, 1) is None
     finally:
         await second.close()

@@ -570,3 +570,26 @@ def test_sanitize_display_name() -> None:
     assert sanitize_display_name(r"..\secret.txt") == "secret.txt"
     assert len(sanitize_display_name("a" * 300)) == 180
     reset_user_file_service()
+
+
+async def test_views_and_uploads_leave_other_expired_records_alone(
+    storage: SqliteUserFileStorage, config: R2FileConfig
+) -> None:
+    service = UserFileService(config, storage, FakeObjectStore())
+    for owner in ("one", "two"):
+        await storage.add(
+            _record(owner_id=owner, object_id=owner, r2_key=owner, expires_at="2000")
+        )
+        assert await service.list_files(owner, "", 10) == []
+        assert await storage.get_available(owner, owner, "1999")
+    await service.ingest(
+        owner_id="one",
+        display_name="new.pdf",
+        media_kind="document",
+        mime_type="application/pdf",
+        telegram_file_unique_id=None,
+        data=b"data",
+    )
+    assert len(await service.list_files("one", "", 10)) == 1
+    assert await storage.get_available("two", "two", "1999")
+    assert await storage.cleanup_expired("2001") == 1
