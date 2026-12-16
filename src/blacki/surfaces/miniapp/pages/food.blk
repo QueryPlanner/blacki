@@ -1,14 +1,11 @@
 # Food: built-in, locked.
-root = Page("Food", [figures, targetsSec, kcalSec, proteinSec, log], subtitle: "Everything you've sent Blacki to log.")
-food = Query("food.days", {days: 14})
+root = Page("Food", [figures, targetsSec, kcalSec, proteinSec, log], subtitle: "Up to 14 logged days from the past 60 days.")
+food = Query("food.logged_days", {days: 14})
 targets = Query("targets")
 $kcal = Or(Latest(targets.calories_kcal), 2000)
 $protein = Or(Latest(targets.protein_g), 140)
 
-figures = StatRow([lastKcal, lastProtein, avgKcal])
-lastKcal = Stat("Last logged day", Latest(food.kcal), unit: "kcal", tone: "hot")
-lastProtein = Stat("Protein that day", Latest(food.protein), unit: "g")
-avgKcal = Stat("Daily average", Round(Avg(food.kcal)), unit: "kcal", tone: "inverse")
+figures = FoodSummary(food)
 
 targetsSec = Section("Targets", [kcalSlider, proteinSlider, saveRow])
 kcalSlider = Slider($kcal, "Calories", 1200, 3600, step: 50, unit: "kcal")
