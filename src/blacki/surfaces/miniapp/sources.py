@@ -27,6 +27,7 @@ from blacki.container import AppContainer
 from blacki.core.identity import health_user_id_for_telegram_user
 from blacki.core.timezone import get_app_timezone, now_utc
 from blacki.features.health.config import GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION
+from blacki.features.health.normalize import _duration_seconds, _interval_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -356,8 +357,25 @@ def _latest_records(
         except json.JSONDecodeError:
             continue
         if stream == "exercise" and "tcx" not in inner:
+            # Keep a fresh exercise available until its TCX export arrives.
+            if isinstance(inner.get("exercise"), dict) and inner.get("name"):
+                native = "native:" + str(inner["name"])
+                if native not in seen:
+                    seen.add(native)
+                    yield inner
             continue
-        key = str(inner.get("name") or inner.get("exercise") or digest)
+        key = str(
+            inner.get("name")
+            or inner.get("dataPointName")
+            or inner.get("exercise")
+            or digest
+        )
+        if stream == "steps" and key == digest and inner.get("dataSource"):
+            # A corrected sample without a provider ID should replace its
+            # earlier value only for the exact same source and interval.
+            interval = (inner.get("steps") or {}).get("interval")
+            if interval:
+                key = str((inner["dataSource"], interval))
         if key not in seen:
             seen.add(key)
             yield inner
@@ -536,7 +554,9 @@ def _sleep_nights(
             except (KeyError, ValueError):
                 continue
             stages[str(st.get("type", "UNKNOWN"))] += mins
-        asleep = sum(v for k, v in stages.items() if k != "AWAKE")
+        asleep = _num((sleep.get("summary") or {}).get("minutesAsleep"))
+        if asleep is None:
+            asleep = sum(v for k, v in stages.items() if k != "AWAKE")
         if not asleep or (night in nights and nights[night]["asleep"] >= asleep):
             continue
         nights[night] = {
@@ -556,7 +576,12 @@ def _tcx_sessions(
     records: Iterable[dict[str, Any]], first: date, last: date
 ) -> list[dict[str, Any]]:
     sessions = []
+    native = {}
+    exported = set()
     for rec in records:
+        if isinstance(rec.get("exercise"), dict):
+            native[rec["name"]] = rec["exercise"]
+            continue
         tcx = str(rec.get("tcx") or "")
         if not (ident := re.search(r"<Id>([^<]+)</Id>", tcx)):
             continue
@@ -566,6 +591,7 @@ def _tcx_sessions(
             continue
         if not first <= start.date() <= last:
             continue
+        exported.add(rec.get("exercise"))
         sport = re.search(r'Sport="([^"]+)"', tcx)
         secs = sum(float(x) for x in re.findall(r"<TotalTimeSeconds>([^<]+)<", tcx))
         kcal = sum(int(x) for x in re.findall(r"<Calories>(\d+)<", tcx))
@@ -587,6 +613,30 @@ def _tcx_sessions(
                 "source": "tracker",
             }
         )
+    for key, activity in native.items():
+        if key in exported:
+            continue
+        iv = activity.get("interval") or {}
+        try:
+            start = _local(iv["startTime"], iv.get("startUtcOffset"))
+        except (ValueError, KeyError):
+            continue
+        duration = _duration_seconds(activity.get("activeDuration"))
+        if duration is None:
+            duration = _interval_seconds(iv)
+        if duration is not None and first <= start.date() <= last:
+            summary = activity.get("metricsSummary") or {}
+            sessions.append(
+                {
+                    "date": start.date().isoformat(),
+                    "time": start.strftime("%H:%M"),
+                    "name": "Workout",
+                    "minutes": round(duration / 60),
+                    "kcal": _num(summary.get("caloriesKcal")),
+                    "km": None,
+                    "source": "tracker",
+                }
+            )
     sessions.reverse()
     return sessions
 
@@ -877,7 +927,7 @@ async def _training_weekly(
         if (key := (d - timedelta(days=d.weekday())).isoformat()) in totals:
             totals[key]["minutes"] += s["minutes"]
             totals[key]["sessions"] += 1
-            totals[key]["kcal"] += s["kcal"]
+            totals[key]["kcal"] += s["kcal"] or 0
     return _ok([{"week": k, **v} for k, v in sorted(totals.items())])
 
 

@@ -6,13 +6,14 @@ import hashlib
 import logging
 import secrets
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from blacki.core.crypto import TokenEncryptionError
 from blacki.core.identity import health_user_id_for_telegram_user
 from blacki.core.timezone import now_utc
 
+from .catalog import HEALTH_STREAMS, SCOPE_PREFIX
 from .client import GoogleHealthApiError, GoogleHealthAuthError, GoogleHealthClient
 from .config import (
     GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION,
@@ -38,6 +39,12 @@ SYNC_DATA_TYPES = (
     "weight",
     "body-fat",
 )
+
+_EXTRA_DAILY = {
+    "daily-heart-rate-variability",
+    "daily-oxygen-saturation",
+    "daily-respiratory-rate",
+}
 
 _STATUS_MESSAGES = {
     "not_connected": (
@@ -186,9 +193,13 @@ class GoogleHealthService:
         )
 
     async def _require_reauthorization(
-        self, user_id: str, error_code: str
+        self, connection: HealthConnection, error_code: str
     ) -> SyncResult:
-        await self.storage.mark_reauthorization_required(user_id, error_code)
+        user_id = connection.telegram_user_id
+        if not await self.storage.mark_reauthorization_required(
+            user_id, error_code, expected=connection
+        ):
+            return SyncResult(status="connection_changed", telegram_user_id=user_id)
         return await self._sync_result(
             status="reauthorization_required", telegram_user_id=user_id
         )
@@ -237,7 +248,9 @@ class GoogleHealthService:
                 connection.encrypted_refresh_token
             )
         except TokenEncryptionError:
-            return await self._require_reauthorization(user_id, "stored_token_invalid")
+            return await self._require_reauthorization(
+                connection, "stored_token_invalid"
+            )
 
         try:
             token = await self.client.refresh_access_token(refresh_token)
@@ -249,11 +262,11 @@ class GoogleHealthService:
                 exc.error_code,
             )
             return await self._require_reauthorization(
-                user_id, exc.error_code or "authorization_required"
+                connection, exc.error_code or "authorization_required"
             )
         except GoogleHealthApiError as exc:
             if exc.error_code == "invalid_grant":
-                return await self._require_reauthorization(user_id, "invalid_grant")
+                return await self._require_reauthorization(connection, "invalid_grant")
             logger.warning(
                 "Google Health token refresh failed: status_code=%s error_code=%s",
                 exc.status_code,
@@ -265,7 +278,16 @@ class GoogleHealthService:
         data_by_type: dict[str, list[dict[str, Any]]] = {}
         unavailable: list[str] = []
         records_fetched = 0
-        for data_type in SYNC_DATA_TYPES:
+        # Optional archive-only readings cannot block a summary refresh.
+        extra = [
+            spec.key
+            for spec in HEALTH_STREAMS
+            if spec.key in _EXTRA_DAILY
+            and connection.archive_consent_version
+            >= GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION
+            and SCOPE_PREFIX + spec.scope in connection.scopes
+        ]
+        for data_type in (*SYNC_DATA_TYPES, *extra):
             try:
                 points = await self.client.list_data_points(
                     token.access_token,
@@ -285,9 +307,12 @@ class GoogleHealthService:
                     unavailable.append(data_type)
                     continue
                 return await self._require_reauthorization(
-                    user_id, exc.error_code or "authorization_required"
+                    connection, exc.error_code or "authorization_required"
                 )
             except GoogleHealthApiError as exc:
+                if data_type in _EXTRA_DAILY:
+                    unavailable.append(data_type)
+                    continue
                 logger.warning(
                     "Google Health data fetch failed: data_type=%s "
                     "status_code=%s error_code=%s",
@@ -302,13 +327,15 @@ class GoogleHealthService:
             records_fetched += len(points)
 
         normalized_days = normalize_data_points(data_by_type)
-        await self.storage.replace_daily_summaries(
+        published = await self.storage.replace_daily_summaries(
             user_id,
             [day.to_dict() for day in normalized_days],
             start_date=start_time[:10],
             end_date=end_time[:10],
+            sync=(connection, data_by_type),
         )
-        await self.storage.mark_synced(user_id)
+        if not published:
+            return SyncResult(status="connection_changed", telegram_user_id=user_id)
         logger.info(
             "Google Health sync completed for one user "
             "(%d records, %d days, %d unavailable types)",
@@ -324,11 +351,15 @@ class GoogleHealthService:
             unavailable_data_types=tuple(unavailable),
         )
 
-    async def sync_all(self) -> list[SyncResult]:
+    async def sync_all(self, *, due_only: bool = False) -> list[SyncResult]:
         """Synchronize every active connection for the background scheduler."""
+        cutoff = now_utc() - timedelta(hours=self.config.sync_interval_hours)
         return [
             await self.sync_user(c.telegram_user_id)
             for c in await self.storage.list_active_connections()
+            if not due_only
+            or not c.last_synced_at
+            or datetime.fromisoformat(c.last_synced_at) <= cutoff
         ]
 
     async def summary(self, telegram_user_id: str, *, days: int = 7) -> dict[str, Any]:

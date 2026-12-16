@@ -147,6 +147,26 @@ class HealthArchiveStorage(SqlStorage):
         except (KeyError, TypeError, ValueError):
             return None
 
+    async def store_observations(
+        self,
+        owner: str,
+        account: str,
+        stream: str,
+        records: list[dict[str, Any]],
+        timestamp: str,
+    ) -> None:
+        """Insert observations inside the caller's account-checked transaction."""
+        if records:
+            rows = await asyncio.to_thread(
+                _observation_rows, owner, account, stream, records, timestamp
+            )
+            await self._conn.executemany(
+                "INSERT INTO google_health_archive VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(owner, account, stream, digest) DO UPDATE "
+                "SET last_seen = excluded.last_seen",
+                rows,
+            )
+
     async def commit_page(
         self,
         *,
@@ -208,22 +228,7 @@ class HealthArchiveStorage(SqlStorage):
                     "observed_start = min(observed_start, excluded.observed_start)",
                     (owner, account, observed_start),
                 )
-            if records:
-                record_rows = []
-                for record in records:
-                    payload = json.dumps(
-                        record, sort_keys=True, separators=(",", ":"), allow_nan=False
-                    )
-                    digest = hashlib.sha256(payload.encode()).hexdigest()
-                    record_rows.append(
-                        (owner, account, stream, digest, payload, timestamp, timestamp)
-                    )
-                await self._conn.executemany(
-                    "INSERT INTO google_health_archive VALUES (?, ?, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT(owner, account, stream, digest) DO UPDATE "
-                    "SET last_seen = excluded.last_seen",
-                    record_rows,
-                )
+            await self.store_observations(owner, account, stream, records, timestamp)
             await self._conn.execute(
                 "INSERT INTO google_health_imports VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT(owner, stream) DO UPDATE "
@@ -293,3 +298,16 @@ class HealthArchiveStorage(SqlStorage):
                 for v in statuses.values()
             ),
         }
+
+
+def _observation_rows(
+    owner: str, account: str, stream: str, records: list[dict[str, Any]], stamp: str
+) -> list[tuple[str, ...]]:
+    rows: list[tuple[str, ...]] = []
+    for record in records:
+        payload = json.dumps(
+            record, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+        digest = hashlib.sha256(payload.encode()).hexdigest()
+        rows.append((owner, account, stream, digest, payload, stamp, stamp))
+    return rows
