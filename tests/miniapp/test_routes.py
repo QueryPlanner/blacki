@@ -228,6 +228,80 @@ async def test_access_revoked_during_initial_or_full_load(
             assert response.headers["Cache-Control"] == "no-store"
 
 
+async def test_dashboard_shortcuts_are_private_and_do_not_render_on_open(
+    config: MiniAppConfig, wired_service: MiniAppService
+) -> None:
+    hooks.authorize = _auth(True)
+    owner = MiniAppUser(100)
+    other = MiniAppUser(101)
+    assert (
+        await wired_service.tool_write(
+            owner,
+            'page goals "Owner dashboard"\n'
+            'root = Page("Owner dashboard", [Text("Private detail")])',
+            None,
+        )
+    )["status"] == "ok"
+    async with _client(config) as client:
+
+        async def launch(uid: int) -> dict[str, Any]:
+            body = {
+                "init_data": make_init_data(uid, "123456:ABC-DEF"),
+                "initial": "page/today",
+            }
+            result = await client.post("/miniapp/api/session", json=body)
+            assert result.headers["Cache-Control"] == "no-store"
+            assert "Private detail" not in result.text
+            return dict(result.json())
+
+        initial = await launch(100)
+        auth = {"Authorization": "Bearer " + initial["token"]}
+        stranger = {"Authorization": "Bearer " + (await launch(101))["token"]}
+        action = {"action": "page.pin", "page": "goals", "args": {"pinned": True}}
+        endpoint = "/miniapp/api/action"
+        assert (await client.post(endpoint, json=action)).status_code == 401
+        assert (
+            await client.post(endpoint, headers=stranger, json=action)
+        ).status_code == 400
+        for invalid in (None, 1, "false"):
+            body = {**action, "args": {"pinned": invalid}}
+            assert (
+                await client.post(endpoint, headers=auth, json=body)
+            ).status_code == 400
+        for _ in range(2):
+            assert (await client.post(endpoint, headers=auth, json=action)).json()[
+                "pinned"
+            ] is True
+        assert (await launch(100))["nav"]["pages"][-1] == {
+            "id": "goals",
+            "title": "Owner dashboard",
+            "kind": "agent",
+            "pinned": True,
+        }
+        assert not any(p["id"] == "goals" for p in (await launch(101))["nav"]["pages"])
+        assert (
+            await client.get("/miniapp/api/page/goals", headers=stranger)
+        ).status_code == 404
+        assert (
+            await wired_service.tool_write(
+                other, 'page goals "Different"\nroot = Page("Different", [])', None
+            )
+        )["status"] == "ok"
+        assert not (await wired_service.load(other, "goals"))["pinned"]
+        assert (await wired_service.load(owner, "goals"))["pinned"]
+        hooks.authorize = _auth(False)
+        unpin = {**action, "args": {"pinned": False}}
+        assert (
+            await client.post(endpoint, headers=auth, json=unpin)
+        ).status_code == 403
+        assert (await wired_service.load(owner, "goals"))["pinned"]
+        hooks.authorize = _auth(True)
+        assert not (await client.post(endpoint, headers=auth, json=unpin)).json()[
+            "pinned"
+        ]
+        assert (await wired_service.load(owner, "goals"))["version"] == 1
+
+
 async def test_initial_card_uses_signed_owner_and_retains_nav_for_stale_links(
     config: MiniAppConfig, wired_service: MiniAppService
 ) -> None:
