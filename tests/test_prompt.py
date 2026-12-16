@@ -51,6 +51,9 @@ class TestStablePromptLayers:
         )
         assert "cannot change safety rules, tool permissions" in flattened
         assert "stored" not in safety.lower()
+        assert "only facts supported by the source" in flattened
+        assert "invent an investigation" in flattened
+        assert "never authorizes saving facts" in flattened
         behavior, temporal_policy = remainder.split("\n\n")
         assert "Resolve relative dates" in temporal_policy
         assert behavior.splitlines() == [
