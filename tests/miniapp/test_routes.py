@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 from collections.abc import Iterator
+from importlib import resources
 from pathlib import Path
 from typing import Any
 from unittest.mock import create_autospec, patch
@@ -160,7 +161,8 @@ async def test_changed_import_invalidates_whole_bundle(
 ) -> None:
     static = Path(__file__).parents[2] / "src/blacki/surfaces/miniapp/static"
     shutil.copytree(static, tmp_path / "static")
-    with patch("importlib.resources.files", return_value=tmp_path):
+    loader = create_autospec(resources.files, spec_set=True, return_value=tmp_path)
+    with patch.object(resources, "files", loader):
         async with _client(config) as client:
             old = (await client.get("/miniapp/")).text
         old_path = re.search(r"/miniapp/static/[a-f0-9]{24}/app.js", old)
@@ -170,6 +172,7 @@ async def test_changed_import_invalidates_whole_bundle(
         async with _client(config) as client:
             assert old_path[0] not in (await client.get("/miniapp/")).text
             assert (await client.get(old_path[0])).status_code == 404
+    loader.assert_called_with("blacki.surfaces.miniapp")
 
 
 @pytest.mark.parametrize("initial", ["page/today", "page/health", "page/foryou"])
