@@ -3,12 +3,14 @@
 
 import asyncio
 import logging
+from datetime import UTC, datetime
 from typing import Any
 
 import aiosqlite
 import pytest
 
 from blacki.container import reset_container_for_tests, set_container_from_connection
+from blacki.features.reminders.recurrence import fixed_clock, next_after_edit
 from blacki.features.reminders.storage import (
     DUE_REMINDERS_FETCH_LIMIT,
     Reminder,
@@ -164,6 +166,7 @@ class TestWikiReviewColumnRetirement:
             reminders = await s.get_user_reminders("telegram-chat-12")
             assert [r.message for r in reminders] == ["Old review"]
             assert reminders[0].private_telegram is None
+            assert reminders[0].version == 1 and not reminders[0].paused
 
             new_id = await s.add_reminder(
                 _rem(
@@ -184,3 +187,52 @@ class TestWikiReviewColumnRetirement:
             )
         finally:
             await legacy.close()
+
+
+@pytest.mark.parametrize(
+    ("instant", "rule"),
+    [
+        ("2026-03-08T05:00:00+00:00", "30 2 * * *"),
+        ("2026-11-01T04:00:00+00:00", "30 1 * * *"),
+    ],
+)
+def test_next_edit_rejects_skipped_and_ambiguous_clock(instant, rule) -> None:
+    with pytest.raises(ValueError, match="unambiguous"):
+        next_after_edit(rule, "America/New_York", datetime.fromisoformat(instant))
+    assert fixed_clock("0 8 * * mon-fri") == "08:00"
+    assert fixed_clock("*/15 * * * *") is None
+    assert next_after_edit(
+        "*/15 * * * *", "UTC", datetime(2026, 1, 6, 8, 15, tzinfo=UTC)
+    ) == datetime(2026, 1, 6, 8, 30, tzinfo=UTC)
+
+
+async def test_time_changes_preserve_days_and_skip_unsafe_rules(storage) -> None:
+    user = "telegram-chat-10"
+
+    async def add(rule, zone):
+        return await storage.add_reminder(
+            _rem(
+                user_id=user,
+                private_telegram=True,
+                recurrence_rule=rule,
+                timezone_name=zone,
+            )
+        )
+
+    patch = storage.edit_private_schedule
+    first = await add("0 8 * * mon-fri", "Asia/Kolkata")
+    assert await patch(user, first, 1, "time", "10:20")
+    [saved] = await storage.get_user_reminders(user)
+    assert saved.recurrence_rule == "20 10 * * mon-fri"
+    assert saved.recurrence_text == "cron: 20 10 * * mon-fri"
+    assert not await storage.claim(
+        saved.model_copy(update={"version": 1}), None, "running"
+    )
+    one_off = await add(None, None)
+    assert not await patch(user, one_off, 1, "pause", None)
+    interval = await add("*/15 * * * *", None)
+    assert not await patch(user, interval, 1, "time", "09:10")
+    assert await patch(user, interval, 1, "pause", None)
+    assert await patch(user, interval, 2, "resume", None)
+    broken = await add("0 9 * * *", "Invalid/Zone")
+    assert not await patch(user, broken, 1, "time", "10:55")

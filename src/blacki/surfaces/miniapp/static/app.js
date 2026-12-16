@@ -42,7 +42,10 @@ async function call(method, path, body, refresh = true) {
   if (!res.ok) throw new Error(data.message || data.error || `Request failed (${res.status})`);
   return data;
 }
-const api = { action: (body) => call("POST", "action", body) };
+const api = {
+  action: body => call("POST", "action", body),
+  control: body => call("POST", "control", body),
+};
 
 async function signIn(initial) {
   const initData = tg?.initData || "";
@@ -432,7 +435,7 @@ async function route(initial) {
     // A slow older request must never overwrite a newer tab or reload.
     if (visit !== navigation) return;
     if (controls) {
-      main.replaceChildren(controls.renderControl(item, ui));
+      main.replaceChildren(controls.renderControl(item, ui, api));
       window.scrollTo(0, 0);
     } else if (kind === "card") showCard(item);
     else showPage(item, deferred);

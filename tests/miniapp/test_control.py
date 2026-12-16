@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import AsyncIterator
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
 from blacki.container import AppContainer
+from blacki.core.timezone import now_utc
 from blacki.features.reminders.storage import Reminder
+from blacki.features.reminders.tools import _format_reminder
 from blacki.surfaces.miniapp.config import MiniAppConfig
 from blacki.surfaces.miniapp.routes import create_miniapp_app
 from blacki.surfaces.miniapp.service import MiniAppService, hooks
@@ -144,6 +149,9 @@ async def test_control_scoped_read_only_and_versioned(
             "recurrence_text": "Daily",
             "trigger_time": "2026-12-16T03:00:00+00:00",
             "timezone_name": "Asia/Kolkata",
+            "clock": "08:30",
+            "version": 2,
+            "paused": False,
         }
     ]
     assert [r["state"] for r in snapshot["failures"]] == ["failed"]
@@ -179,3 +187,125 @@ async def test_control_unavailable_without_bot_or_tables(
     assert failed.status_code == 503 and "private_tasks" not in failed.text
     hooks.control_bot_id = None
     assert (await client.get(_PATH, headers=headers)).status_code == 503
+
+
+_PAUSE = {
+    "id": 1,
+    "version": 2,
+    "target": "reminder",
+    "action": "pause",
+    "confirmed": True,
+}
+
+
+async def _login(client: AsyncClient) -> None:
+    body = {"init_data": make_init_data(_OWNER.chat, _TELEGRAM)}
+    response = await client.post("/miniapp/api/session", json=body)
+    client.headers["Authorization"] = "Bearer " + response.json()["token"]
+
+
+async def test_direct_controls_require_confirmed_typed_owner_intent(
+    control_client: AsyncClient, app_container: AppContainer
+) -> None:
+    client = control_client
+    assert (await client.post(_PATH, json=_PAUSE)).status_code == 401
+    await _login(client)
+    assert (await client.post(_PATH, json=_PAUSE)).status_code == 503
+    await _seed(app_container)
+    for invalid in (
+        {"id": True},
+        {"version": "2"},
+        {"action": "delete"},
+        {"target": "skill"},
+        {"confirmed": False},
+        {"confirmed": 1},
+        {"topic": 8},
+        {"owner": "other"},
+        {"clock": "09:00"},
+        {"action": "time"},
+        {"action": "time", "clock": "24:00"},
+        {"action": "time", "clock": "08:01", "target": "task"},
+    ):
+        assert (await client.post(_PATH, json={**_PAUSE, **invalid})).status_code == 422
+    for sub in range(2, 6):
+        assert (await client.post(_PATH, json={**_PAUSE, "id": sub})).status_code == 409
+    for task in (4, 5, 6):
+        body = {**_PAUSE, "id": task, "target": "task", "version": 1}
+        assert (await client.post(_PATH, json=body)).status_code == 409
+    hooks.control_bot_id = None
+    assert (await client.post(_PATH, json=_PAUSE)).status_code == 503
+    hooks.control_bot_id = _OWNER.bot
+    hooks.authorize = None
+    assert (await client.post(_PATH, json=_PAUSE)).status_code == 403
+
+
+async def test_schedule_edit_pause_resume_and_scheduler_races(
+    control_client: AsyncClient, app_container: AppContainer
+) -> None:
+    client = control_client
+    await _seed(app_container)
+    await _login(client)
+    storage = app_container.reminder_storage
+    owner = "telegram-chat-12345"
+    await storage.reschedule_reminder(1, "2020-01-01T03:00:00+00:00")
+    await app_container.conn.commit()
+    selected = next(r for r in await storage.get_due_reminders() if r.id == 1)
+    old = {**_PAUSE, "version": selected.version}
+    assert (
+        await client.post(_PATH, json={**old, "action": "resume"})
+    ).status_code == 409
+    responses = await asyncio.gather(*(client.post(_PATH, json=old) for _ in range(2)))
+    assert sorted(r.status_code for r in responses) == [200, 409]
+    assert not await storage.claim(selected, "2099-10-10T12:00:00+00:00", "running")
+    assert 1 not in [r.id for r in await storage.get_due_reminders()]
+    entry = next(r for r in await storage.get_user_reminders(owner) if r.id == 1)
+    assert entry.paused and _format_reminder(entry)["next_trigger_time"] is None
+    assert not await storage.claim(entry, None, "expired")
+    displayed = (await client.get(_PATH)).json()["reminders"][0]
+    assert displayed["paused"] and displayed["trigger_time"] is None
+    move = {**old, "action": "time", "version": displayed["version"]}
+    assert (
+        await client.post(_PATH, json={**move, "clock": "08:30"})
+    ).status_code == 409
+    assert (
+        await client.post(_PATH, json={**move, "clock": "09:15"})
+    ).status_code == 200
+    changed = (await client.get(_PATH)).json()["reminders"][0]
+    assert changed["clock"] == "09:15" and changed["paused"]
+    resume = {**old, "action": "resume", "version": changed["version"]}
+    assert (await client.post(_PATH, json=resume)).status_code == 200
+    current = next(r for r in await storage.get_user_reminders(owner) if r.id == 1)
+    upcoming = datetime.fromisoformat(current.trigger_time)
+    assert not current.paused and upcoming > now_utc()
+    assert upcoming.astimezone(ZoneInfo("Asia/Kolkata")).strftime("%H:%M") == "09:15"
+    assert current.recurrence_rule == "15 9 * * *"
+    assert not await storage.claim(selected, None, "running")
+    # A claim wins first. The observed revision can no longer be edited,
+    # even from a newly opened snapshot while the delivery is in flight.
+    assert await storage.claim(current, "2099-10-10T12:00:00+00:00", "running")
+    for version in (current.version, current.version + 1):
+        assert (
+            await client.post(_PATH, json={**old, "version": version})
+        ).status_code == 409
+    await storage.finish_run(current, "delivered")
+    await app_container.conn.commit()
+    latest = {**old, "version": current.version + 1}
+    assert (await client.post(_PATH, json=latest)).status_code == 200
+
+
+async def test_confirmed_task_and_watch_pauses_use_the_current_version(
+    control_client: AsyncClient, app_container: AppContainer
+) -> None:
+    client = control_client
+    await _seed(app_container)
+    await _login(client)
+    for task_id, first in [(1, 2), (3, 1)]:
+        change = {**_PAUSE, "target": "task", "id": task_id, "version": first}
+        assert (await client.post(_PATH, json=change)).status_code == 200
+        assert (await client.post(_PATH, json=change)).status_code == 409
+        snapshot = (await client.get(_PATH)).json()["tasks"]
+        assert next(t for t in snapshot if t["id"] == task_id)["status"] == "paused"
+        resume = {**change, "action": "resume", "version": first + 1}
+        assert (await client.post(_PATH, json=resume)).status_code == 200
+        snapshot = (await client.get(_PATH)).json()["tasks"]
+        assert next(t for t in snapshot if t["id"] == task_id)["status"] == "active"

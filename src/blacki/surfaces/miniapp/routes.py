@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 
 from .auth import InitDataError, SessionStore, verify_init_data
 from .config import LOOPBACK_HOSTS, MiniAppConfig
-from .control import control_snapshot
+from .control import ControlChange, change_control, control_snapshot
 from .freshness import data_sources
 from .service import ActionError, get_miniapp_service, hooks
 from .sources import MiniAppUser
@@ -268,6 +268,26 @@ def create_miniapp_app(config: MiniAppConfig, bot_token: str | None) -> FastAPI:
         item = await load_item(await current_user(authorization), "control", "")
         await current_user(authorization)
         return _json(item)
+
+    @app.post("/miniapp/api/control")
+    async def change(
+        body: ControlChange, authorization: str | None = Header(default=None)
+    ) -> Response:
+        user = await current_user(authorization)
+        if not hooks.control_bot_id:
+            raise HTTPException(503, "Agent controls are unavailable")
+        try:
+            changed = await change_control(
+                get_miniapp_service().container, user, hooks.control_bot_id, body
+            )
+        except sqlite3.Error as exc:
+            raise HTTPException(503, "Refresh activity to check the change") from exc
+        if not changed:
+            raise HTTPException(
+                409,
+                "Could not safely apply the change. Refresh activity and try again.",
+            )
+        return _json({"status": "ok"})
 
     @app.get("/miniapp/api/page/{page_id}")
     async def load_page(

@@ -1,7 +1,8 @@
 """Helpers for recurring reminder schedules and cron validation."""
 
+import re
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from apscheduler.triggers.cron import CronTrigger
@@ -16,6 +17,28 @@ class RecurringSchedule:
     cron_expression: str
     description: str
     timezone_name: str
+
+
+def fixed_clock(rule: str) -> str | None:
+    """Only offer a clock editor when a rule fires at one specific daily time."""
+    match = re.fullmatch(r"([0-5]?[0-9]) ([01]?[0-9]|2[0-3]) \S+ \S+ \S+", rule)
+    if not match:
+        return None
+    return f"{int(match[2]):02d}:{int(match[1]):02d}"
+
+
+def next_after_edit(rule: str, zone: str, now: datetime) -> datetime:
+    """Skip missed runs. Reject an ambiguous or nonexistent next wall time."""
+    upcoming = get_next_trigger_time(rule, zone, now + timedelta(microseconds=1))
+    local = upcoming.astimezone(ZoneInfo(zone))
+    clock = fixed_clock(rule)
+    if (
+        upcoming <= now
+        or local.replace(fold=0).utcoffset() != local.replace(fold=1).utcoffset()
+        or (clock and local.strftime("%H:%M") != clock)
+    ):
+        raise ValueError("Schedule has no unambiguous next time")
+    return upcoming
 
 
 def validate_cron_expression(cron_expression: str, timezone_name: str) -> str:
