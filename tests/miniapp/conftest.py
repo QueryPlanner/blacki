@@ -118,6 +118,10 @@ def setup_archive_db(
         "CREATE TABLE google_health_archive "
         "(owner TEXT, account TEXT, stream TEXT, payload TEXT, digest TEXT, last_seen TEXT)"  # noqa: E501
     )
+    conn.execute(
+        "CREATE TABLE google_health_imports "
+        "(owner TEXT, stream TEXT, generation TEXT, updated_at TEXT)"
+    )
     if rows:
         conn.executemany(
             "INSERT INTO google_health_archive VALUES (?, ?, ?, ?, ?, ?)", rows
@@ -140,6 +144,7 @@ def connect_archive(
     conn_mock.status = status
     conn_mock.archive_consent_version = consent
     conn_mock.health_user_id = account
+    conn_mock.generation = "g1"
     gh.get_connection.return_value = conn_mock
     gh.archive.database_path.return_value = None if db_path is None else str(db_path)
 

@@ -143,6 +143,10 @@ footer { margin-top: clamp(80px, 12vw, 180px); padding-bottom: 40px; }
 .page-head { padding-top: 28px; padding-bottom: 8px; }
 .page-head h1 { font-size: clamp(2.6rem, 1.4rem + 5.2vw, 5rem); }
 .page-head p { margin-top: 12px; max-width: 46ch; }
+.preview h2 { margin: 24px 0 12px; font-size: var(--step-lead); }
+.preview .figs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.preview .figbox { padding: clamp(8px, 3vw, 20px); overflow-wrap: anywhere; }
+.preview .figbox b { font-size: clamp(1.5rem, 6vw, 3rem); }
 .tabs { display: flex; gap: 4px; margin-top: 28px; overflow-x: auto; scrollbar-width: none; }
 .tabs button { flex: 0 0 auto; padding: 10px 18px 12px; background: var(--surface); color: var(--muted); font-weight: 500; border-radius: 0 0 var(--radius-selector) var(--radius-selector); }
 .tabs button[aria-selected="true"] { background: var(--accent); color: var(--accent-ink); }

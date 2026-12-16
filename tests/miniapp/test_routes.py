@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import re
+import shutil
+import subprocess
 from collections.abc import Iterator
+from importlib import resources
+from pathlib import Path
 from typing import Any
 from unittest.mock import create_autospec, patch
 
@@ -115,7 +120,174 @@ async def test_routes_static_and_root(config: MiniAppConfig) -> None:
         r_root = await client.get("/", follow_redirects=False)
         assert (r_root.status_code, r_root.headers["location"]) == (307, "/miniapp/")
         for path in ("/miniapp", "/miniapp/", "/miniapp/static/index.html"):
-            assert (await client.get(path)).status_code == 200
+            shell = await client.get(path)
+            assert shell.status_code == 200
+            assert shell.headers["cache-control"] == "no-store"
+            assert '<script defer src="https://telegram.org/' in shell.text
+            assert shell.text.count('rel="modulepreload"') == 3
+
+
+async def test_cache_only_exact_static_release_paths(config: MiniAppConfig) -> None:
+    async with _client(config) as client:
+        html = (await client.get("/miniapp/")).text
+        paths = re.findall(r"/miniapp/static/[a-f0-9]{24}/[a-z]+\.(?:js|css)", html)
+        assert len(paths) == 6
+        assert len({path.rsplit("/", 1)[0] for path in paths}) == 1
+        for path in paths:
+            js_or_css = await client.get(path, headers={"Accept-Encoding": "br, gzip"})
+            assert js_or_css.status_code == 200
+            assert (
+                js_or_css.headers["Cache-Control"]
+                == "public, max-age=31536000, immutable"
+            )
+            assert js_or_css.headers["Content-Encoding"] == "gzip"
+            assert int(js_or_css.headers["Content-Length"]) < len(js_or_css.content)
+            assert js_or_css.headers["Vary"] == "Accept-Encoding"
+            assert js_or_css.headers["Content-Security-Policy"] == _CSP
+            plain = await client.get(path, headers={"Accept-Encoding": "gzip;q=0"})
+            assert "Content-Encoding" not in plain.headers
+            assert plain.content == js_or_css.content
+            legacy = await client.get("/miniapp/static/" + path.split("/")[-1])
+            assert legacy.headers["Cache-Control"] == "no-store"
+            assert legacy.content == plain.content
+
+        bogus = await client.get("/miniapp/static/invalid-version/app.js")
+        assert bogus.status_code == 404
+        assert bogus.headers["Cache-Control"] == "no-store"
+
+
+async def test_changed_import_invalidates_whole_bundle(
+    config: MiniAppConfig, tmp_path: Path
+) -> None:
+    static = Path(__file__).parents[2] / "src/blacki/surfaces/miniapp/static"
+    shutil.copytree(static, tmp_path / "static")
+    loader = create_autospec(resources.files, spec_set=True, return_value=tmp_path)
+    with patch.object(resources, "files", loader):
+        async with _client(config) as client:
+            old = (await client.get("/miniapp/")).text
+        old_path = re.search(r"/miniapp/static/[a-f0-9]{24}/app.js", old)
+        assert old_path
+        with (tmp_path / "static/expr.js").open("a") as script:
+            script.write("// New dependency")
+        async with _client(config) as client:
+            assert old_path[0] not in (await client.get("/miniapp/")).text
+            assert (await client.get(old_path[0])).status_code == 404
+    loader.assert_called_with("blacki.surfaces.miniapp")
+
+
+@pytest.mark.parametrize("initial", ["page/today", "page/health", "page/foryou"])
+async def test_session_can_load_first_page_and_nav(
+    config: MiniAppConfig, wired_service: MiniAppService, initial: str
+) -> None:
+    hooks.authorize = _auth(True)
+    launch = make_init_data(12345, "123456:ABC-DEF")
+    async with _client(config) as client:
+        result = await client.post(
+            "/miniapp/api/session", json={"init_data": launch, "initial": initial}
+        )
+        assert result.status_code == 200
+        assert result.headers["Cache-Control"] == "no-store"
+        assert "Content-Encoding" not in result.headers
+        assert result.json()["item"]["id"] == initial.split("/")[1]
+        assert "last night" not in result.text.lower()
+        if initial == "page/today":
+            assert "Latest HRV" in result.text and "Latest sleep" in result.text
+        if initial == "page/health":
+            assert "Latest blood oxygen" in result.text
+            assert "Latest breathing rate" in result.text
+        auth = {"Authorization": "Bearer " + result.json()["token"]}
+        assert (
+            result.json()["nav"]
+            == (await client.get("/miniapp/api/nav", headers=auth)).json()
+        )
+        hooks.authorize = _auth(False)
+        denied = await client.get("/miniapp/api/" + initial, headers=auth)
+        assert denied.status_code == 403
+
+
+async def test_access_revoked_during_initial_or_full_load(
+    config: MiniAppConfig, wired_service: MiniAppService
+) -> None:
+    hooks.authorize = _auth(True)
+    async with _client(config) as client:
+        token = (await client.post("/miniapp/api/session", json={"dev": True})).json()[
+            "token"
+        ]
+        hooks.authorize = create_autospec(
+            _allow_user, spec_set=True, side_effect=[True, False, True, False]
+        )
+        initial = await client.post(
+            "/miniapp/api/session", json={"dev": True, "initial": "page/today"}
+        )
+        full = await client.get(
+            "/miniapp/api/page/today", headers={"Authorization": "Bearer " + token}
+        )
+        for response in (initial, full):
+            assert response.status_code == 403
+            assert response.json() == {"error": "no access"}
+            assert response.headers["Cache-Control"] == "no-store"
+
+
+async def test_initial_card_uses_signed_owner_and_retains_nav_for_stale_links(
+    config: MiniAppConfig, wired_service: MiniAppService
+) -> None:
+    hooks.authorize = _auth(True)
+    entry = await wired_service.tool_write(
+        MiniAppUser(12345), 'card "My Card"\nroot = Page("My Card", [])', None
+    )
+    initial = "card/" + entry["results"][0]["card_id"]
+    async with _client(config) as client:
+        owner = await client.post(
+            "/miniapp/api/session", json={"dev": True, "initial": initial}
+        )
+        assert owner.json()["item"]["title"] == "My Card"
+        other = await client.post(
+            "/miniapp/api/session",
+            json={
+                "init_data": make_init_data(888, "123456:ABC-DEF"),
+                "initial": initial,
+                "user_id": 12345,
+            },
+        )
+        assert other.json()["error"] == "card not found or expired"
+        assert "item" not in other.json() and "My Card" not in other.text
+        assert other.json()["nav"]["pages"]
+
+
+async def test_bootstrap_requires_auth_before_loading_data(
+    config: MiniAppConfig,
+) -> None:
+    hooks.authorize = _auth(False)
+    async with _client(config) as client:
+        for launch, expected in [
+            ("forged", 401),
+            (make_init_data(100, "123456:ABC-DEF"), 403),
+        ]:
+            response = await client.post(
+                "/miniapp/api/session",
+                json={"init_data": launch, "initial": "page/today"},
+            )
+            assert response.status_code == expected
+            assert response.headers["Cache-Control"] == "no-store"
+            assert set(response.json()) == {"error"}
+        for invalid in ("page/../secret", "nav", "card/" + "x" * 41):
+            response = await client.post(
+                "/miniapp/api/session", json={"dev": True, "initial": invalid}
+            )
+            assert response.status_code == 422
+
+
+def test_javascript_startup(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is needed to run the Mini App frontend test")
+    # Use the browser's module semantics even on Node versions defaulting to CJS.
+    folder = Path(__file__).parent
+    static = folder.parents[1] / "src/blacki/surfaces/miniapp/static"
+    shutil.copytree(static, tmp_path / "static")
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    script = shutil.copy(folder / "startup.mjs", tmp_path)
+    subprocess.run([node, script], check=True, timeout=15)  # noqa: S603
 
 
 async def test_session_dev_and_telegram(config: MiniAppConfig) -> None:

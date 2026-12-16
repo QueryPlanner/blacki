@@ -11,8 +11,8 @@ pinned = PinnedCards()
 
 recovery = Section("Recovery", [stats, hrvBars])
 stats = StatRow([hrv, slept, rhr])
-hrv = Stat("Last night's HRV", Latest(days.hrv), unit: "ms", tone: "hot")
-slept = Stat("Asleep last night", Round(Latest(days.asleep) / 60, 1), unit: "h", tone: "inverse")
+hrv = Stat("Latest HRV", Latest(days.hrv), unit: "ms", tone: "hot")
+slept = Stat("Latest sleep", Round(Latest(days.asleep) / 60, 1), unit: "h", tone: "inverse")
 rhr = Stat("Resting heart rate", Latest(days.resting_hr), unit: "bpm")
 hrvBars = KeyBars(days, "date", "hrv", highlight: hrv >= Avg(days.hrv))
 

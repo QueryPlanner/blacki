@@ -14,12 +14,13 @@ import json
 import logging
 import re
 import sqlite3
-from collections import defaultdict
-from collections.abc import Awaitable, Callable
+from collections import OrderedDict, defaultdict
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from blacki.container import AppContainer
@@ -186,6 +187,103 @@ SOURCES: dict[str, SourceSpec] = {
 }
 
 
+_ACTIVITY = frozenset({"steps", "exercise"})
+_PROJECTED = _ACTIVITY | {"sleep"}
+_MAX_PROJECTIONS = 16
+_ProjectionKey = tuple[str, str, str, str, str]
+_Projection = tuple[date, str, list[dict[str, Any]]]
+
+
+class ArchiveProjections:
+    """Bounded, process-local cache for expensive tracker summaries.
+
+    Access and consent are checked by _archive on every request. The import
+    worker commits observations and updated_at together. Read that revision
+    and its data in one snapshot, including on a cold open. Worker locks
+    coalesce simultaneous misses without blocking the server event loop.
+    Sleep can load while activity is still being processed.
+    """
+
+    def __init__(self) -> None:
+        self._cache: OrderedDict[_ProjectionKey, _Projection] = OrderedDict()
+        self._lock = Lock()
+        self._sleep_lock = Lock()
+        self._cache_lock = Lock()
+
+    def read(
+        self,
+        path: str,
+        owner: str,
+        account: str,
+        generation: str,
+        stream: str,
+        today: date,
+        *,
+        cached_only: bool = False,
+    ) -> list[dict[str, Any]] | None:
+        key = (path, owner, account, generation, stream)
+        # An opening screen should never queue behind a cold archive scan.
+        lock = self._sleep_lock if stream == "sleep" else self._lock
+        if not lock.acquire(blocking=not cached_only):
+            return None
+        try:
+            return self._read_locked(key, today, cached_only)
+        finally:
+            lock.release()
+
+    def _read_locked(
+        self, key: _ProjectionKey, today: date, cached_only: bool
+    ) -> list[dict[str, Any]] | None:
+        path, owner, account, generation, stream = key
+        uri = Path(path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+            db.execute("BEGIN")
+            revision = db.execute(
+                "SELECT updated_at FROM google_health_imports "
+                "WHERE owner=? AND stream=? AND generation=?",
+                (owner, stream, generation),
+            ).fetchone()
+            with self._cache_lock:
+                previous = self._cache.get(key)
+                if revision and previous and previous[:2] == (today, revision[0]):
+                    self._cache.move_to_end(key)
+                    return [row.copy() for row in previous[2]]
+            if cached_only:
+                return None
+
+            records = _latest_records(db, owner, account, stream)
+            # Public queries are limited to 90 days, including today.
+            start = today - timedelta(days=89)
+            if stream == "steps":
+                rows = [
+                    {"date": d.isoformat(), "value": n}
+                    for d, n in _steps_by_day(records).items()
+                    if start <= d <= today
+                ]
+            elif stream == "sleep":
+                # Preserve the original chronological tie-break for naps.
+                rows = _sleep_nights(reversed(list(records)), start, today)
+            else:
+                rows = _tcx_sessions(records, start, today)
+
+            # Retain only compact numeric summaries and known TCX sport enums.
+            # Never cache raw XML, provider payloads or arbitrary labels.
+            if (
+                revision
+                and len(rows) <= MAX_ROWS
+                and all(
+                    r.get("name") in {None, "Running", "Biking", "Workout"}
+                    for r in rows
+                )
+            ):
+                with self._cache_lock:
+                    self._cache[key] = (today, revision[0], [r.copy() for r in rows])
+                    self._cache.move_to_end(key)
+                    if len(self._cache) > _MAX_PROJECTIONS:
+                        self._cache.popitem(last=False)
+            return rows
+
+
 @dataclass
 class SourceContext:
     """Per-request resolution context with a small cache of archive reads."""
@@ -194,8 +292,21 @@ class SourceContext:
     container: AppContainer
     store: Any  # MiniAppStore; typed loosely to avoid an import cycle
     page_id: str = ""
+    projections: ArchiveProjections = field(default_factory=ArchiveProjections)
+    preview_only: bool = False
     _archive: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     _archive_status: str | None = None
+    _archive_identity: tuple[str, str] | None = None
+
+    async def defer_activity(self) -> bool:
+        """Check the current revisions without starting either large scan."""
+        await _archive(self, "steps", "exercise", cached_only=True)
+        if self._archive_status is not None or self._archive.keys() >= _ACTIVITY:
+            return False
+        # health.days will still return the dated sleep and heart metrics.
+        self.preview_only = True
+        self._archive.setdefault("steps", [])
+        return True
 
 
 Resolver = Callable[[SourceContext, dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -225,38 +336,47 @@ def _error(message: str) -> dict[str, Any]:
 # ---------------------------------------------------------------- archive
 
 
-def _read_archive(
-    path: str, owner: str, account: str, streams: list[str]
-) -> dict[str, list[dict[str, Any]]]:
-    """Read the latest version of each record for the given streams."""
-    out: dict[str, list[dict[str, Any]]] = {s: [] for s in streams}
-    uri = Path(path).resolve().as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
-        conn.execute("PRAGMA query_only=ON")
-        marks = ",".join("?" for _ in streams)
-        rows = conn.execute(
-            f"SELECT stream, payload, digest FROM google_health_archive "  # noqa: S608
-            f"WHERE owner=? AND account=? AND stream IN ({marks}) "
-            "ORDER BY last_seen ASC, rowid ASC",
-            (owner, account, *streams),
-        ).fetchall()
-    latest: dict[tuple[str, str], dict[str, Any]] = {}
-    for stream, payload, digest in rows:
+def _latest_records(
+    db: sqlite3.Connection, owner: str, account: str, stream: str
+) -> Iterator[dict[str, Any]]:
+    """Sort row IDs only, then decode one observation at a time, newest first."""
+    ids = db.execute(
+        "SELECT rowid FROM google_health_archive "
+        "WHERE owner=? AND account=? AND stream=? ORDER BY last_seen DESC, rowid DESC",
+        (owner, account, stream),
+    )
+    seen: set[str] = set()
+    for (rowid,) in ids:
+        payload, digest = db.execute(
+            "SELECT payload, digest FROM google_health_archive WHERE rowid=?",
+            (rowid,),
+        ).fetchone()
         try:
             inner = json.loads(payload).get("data") or {}
         except json.JSONDecodeError:
             continue
         if stream == "exercise" and "tcx" not in inner:
             continue
-        key = inner.get("name") or inner.get("exercise") or digest
-        latest[(stream, str(key))] = inner
-    for (stream, _), inner in latest.items():
-        out[stream].append(inner)
-    return out
+        key = str(inner.get("name") or inner.get("exercise") or digest)
+        if key not in seen:
+            seen.add(key)
+            yield inner
+
+
+def _read_archive(
+    path: str, owner: str, account: str, streams: list[str]
+) -> dict[str, list[dict[str, Any]]]:
+    """Small streams stay fresh and request-local, in chronological order."""
+    uri = Path(path).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
+        conn.execute("BEGIN")
+        return {
+            s: list(_latest_records(conn, owner, account, s))[::-1] for s in streams
+        }
 
 
 async def _archive(
-    ctx: SourceContext, *streams: str
+    ctx: SourceContext, *streams: str, cached_only: bool = False
 ) -> dict[str, list[dict[str, Any]]] | None:
     """Load archive streams once per request; None when health isn't readable."""
     missing = [s for s in streams if s not in ctx._archive]
@@ -270,18 +390,49 @@ async def _archive(
             ctx._archive_status = conn.status
         elif conn.archive_consent_version < GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION:
             ctx._archive_status = "archive_consent_required"
-        elif not (path := await storage.archive.database_path()):
+        elif ctx._archive_identity not in (
+            None,
+            (conn.health_user_id, conn.generation),
+        ) or not (path := await storage.archive.database_path()):
             ctx._archive_status = "unavailable"
         else:
+            ctx._archive_identity = (conn.health_user_id, conn.generation)
             try:
-                loaded = await asyncio.to_thread(
-                    _read_archive, path, owner or "", conn.health_user_id, missing
-                )
-                ctx._archive.update(loaded)
+                small = [s for s in missing if s not in _PROJECTED]
+                if small:
+                    loaded = await asyncio.to_thread(
+                        _read_archive, path, owner or "", conn.health_user_id, small
+                    )
+                    ctx._archive.update(loaded)
+                for stream in _PROJECTED.intersection(missing):
+                    projected = await asyncio.to_thread(
+                        ctx.projections.read,
+                        path,
+                        owner or "",
+                        conn.health_user_id,
+                        conn.generation,
+                        stream,
+                        _today(),
+                        cached_only=cached_only,
+                    )
+                    if projected is not None:
+                        ctx._archive[stream] = projected
+                # A slow worker read may span a disconnect or account change.
+                current = await storage.get_connection(owner or "")
+                if (
+                    current is None
+                    or current.status != "connected"
+                    or current.archive_consent_version
+                    < GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION
+                    or (current.health_user_id, current.generation)
+                    != ctx._archive_identity
+                ):
+                    ctx._archive_status = "unavailable"
             except sqlite3.Error:
                 logger.exception("Mini App archive read failed")
                 ctx._archive_status = "unavailable"
     if ctx._archive_status is not None:
+        ctx._archive.clear()
         return None
     return {s: ctx._archive.get(s, []) for s in streams}
 
@@ -343,7 +494,7 @@ def _daily_values(
     return out
 
 
-def _steps_by_day(records: list[dict[str, Any]]) -> dict[date, int]:
+def _steps_by_day(records: Iterable[dict[str, Any]]) -> dict[date, int]:
     """Sum steps per local day per platform, keeping the larger platform total."""
     per: dict[date, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     for rec in records:
@@ -363,7 +514,9 @@ def _steps_by_day(records: list[dict[str, Any]]) -> dict[date, int]:
     return {d: max(v.values()) for d, v in per.items()}
 
 
-def _sleep_nights(records: list[dict[str, Any]]) -> dict[date, dict[str, Any]]:
+def _sleep_nights(
+    records: Iterable[dict[str, Any]], first: date, last: date
+) -> list[dict[str, Any]]:
     nights: dict[date, dict[str, Any]] = {}
     for rec in records:
         sleep = rec.get("sleep") or {}
@@ -373,6 +526,9 @@ def _sleep_nights(records: list[dict[str, Any]]) -> dict[date, dict[str, Any]]:
             bed = _local(iv["startTime"], iv.get("startUtcOffset"))
         except (KeyError, ValueError):
             continue
+        night = wake.date()
+        if not first <= night <= last:
+            continue
         stages: dict[str, float] = defaultdict(float)
         for st in sleep.get("stages") or []:
             try:
@@ -381,7 +537,6 @@ def _sleep_nights(records: list[dict[str, Any]]) -> dict[date, dict[str, Any]]:
                 continue
             stages[str(st.get("type", "UNKNOWN"))] += mins
         asleep = sum(v for k, v in stages.items() if k != "AWAKE")
-        night = wake.date()
         if not asleep or (night in nights and nights[night]["asleep"] >= asleep):
             continue
         nights[night] = {
@@ -394,10 +549,12 @@ def _sleep_nights(records: list[dict[str, Any]]) -> dict[date, dict[str, Any]]:
             "light": round(stages["LIGHT"]),
             "awake": round(stages["AWAKE"]),
         }
-    return nights
+    return [nights[day] for day in sorted(nights)]
 
 
-def _tcx_sessions(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _tcx_sessions(
+    records: Iterable[dict[str, Any]], first: date, last: date
+) -> list[dict[str, Any]]:
     sessions = []
     for rec in records:
         tcx = str(rec.get("tcx") or "")
@@ -406,6 +563,8 @@ def _tcx_sessions(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         try:
             start = datetime.fromisoformat(ident.group(1))
         except ValueError:
+            continue
+        if not first <= start.date() <= last:
             continue
         sport = re.search(r'Sport="([^"]+)"', tcx)
         secs = sum(float(x) for x in re.findall(r"<TotalTimeSeconds>([^<]+)<", tcx))
@@ -428,6 +587,7 @@ def _tcx_sessions(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "source": "tracker",
             }
         )
+    sessions.reverse()
     return sessions
 
 
@@ -445,7 +605,7 @@ async def _health_daily(ctx: SourceContext, params: dict[str, Any]) -> dict[str,
     if (data := await _archive(ctx, stream)) is None:
         return _archive_not_ready(ctx)
     values: dict[date, float] = (
-        {k: float(v) for k, v in _steps_by_day(data["steps"]).items()}
+        {date.fromisoformat(r["date"]): float(r["value"]) for r in data["steps"]}
         if metric == "steps"
         else _daily_values(data[stream], *_DAILY[metric][1:])
     )
@@ -462,8 +622,9 @@ async def _health_sleep(ctx: SourceContext, params: dict[str, Any]) -> dict[str,
     if (data := await _archive(ctx, "sleep")) is None:
         return _archive_not_ready(ctx)
     start, end = _window(params["days"])
-    nights = _sleep_nights(data["sleep"])
-    return _ok([n for d, n in sorted(nights.items()) if start <= d <= end])
+    return _ok(
+        [n for n in data["sleep"] if start.isoformat() <= n["date"] <= end.isoformat()]
+    )
 
 
 async def _health_days(ctx: SourceContext, params: dict[str, Any]) -> dict[str, Any]:
@@ -478,17 +639,19 @@ async def _health_days(ctx: SourceContext, params: dict[str, Any]) -> dict[str, 
     start, _ = _window(params["days"])
     hrv = _daily_values(data[streams[0]], *_DAILY["hrv"][1:])
     rhr = _daily_values(data[streams[1]], *_DAILY["resting_hr"][1:])
-    nights = _sleep_nights(data["sleep"])
-    steps = _steps_by_day(data["steps"])
-    food = {
-        r["date"]: r["kcal"]
-        for r in (await _food_days(ctx, {"days": params["days"]}))["rows"]
-    }
+    nights = {r["date"]: r for r in data["sleep"]}
+    steps = {date.fromisoformat(r["date"]): r["value"] for r in data["steps"]}
+    food = {}
+    if not ctx.preview_only:
+        food = {
+            r["date"]: r["kcal"]
+            for r in (await _food_days(ctx, {"days": params["days"]}))["rows"]
+        }
     rows = []
     for i in range(params["days"]):
         day = start + timedelta(days=i)
-        night = nights.get(day) or {}
         iso = day.isoformat()
+        night = nights.get(iso) or {}
         rows.append(
             {
                 "date": iso,
@@ -687,7 +850,7 @@ async def _training_sessions(
 ) -> dict[str, Any]:
     start, end = _window(params["days"])
     data = await _archive(ctx, "exercise")
-    tracker = _tcx_sessions(data["exercise"]) if data else []
+    tracker = data["exercise"] if data else []
     rows = [s for s in tracker if start.isoformat() <= s["date"] <= end.isoformat()]
     rows += await _local_sessions(ctx, start, end)
     rows.sort(key=lambda r: (r["date"], r["time"]))

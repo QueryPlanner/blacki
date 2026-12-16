@@ -16,7 +16,7 @@ applyTheme(theme);
 
 // ---------------------------------------------------------------- api
 
-async function call(method, path, body) {
+async function call(method, path, body, refresh = true) {
   const res = await fetch(`/miniapp/api/${path}`, {
     method,
     headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
@@ -24,18 +24,33 @@ async function call(method, path, body) {
   });
   let data = {};
   try { data = await res.json(); } catch { /* empty body */ }
-  if (res.status === 401 && path !== "session") { token = null; await signIn(); return call(method, path, body); }
+  if (res.status === 401 && path !== "session" && refresh) {
+    token = null;
+    await signIn();
+    return call(method, path, body, false);
+  }
+  if (res.status === 401 || res.status === 403) {
+    // Invalidate older in-flight views too, including a partially loaded Today.
+    navigation++;
+    token = null;
+    pages = [];
+    topnav.replaceChildren();
+    tabbar.replaceChildren();
+    closeSheet();
+    showError("Access expired. Reopen Blacki from Telegram.");
+  }
   if (!res.ok) throw new Error(data.message || data.error || `Request failed (${res.status})`);
   return data;
 }
 const api = { action: (body) => call("POST", "action", body) };
 
-async function signIn() {
+async function signIn(initial) {
   const initData = tg?.initData || "";
   const body = initData ? { init_data: initData } : { dev: true };
-  const result = await call("POST", "session", body);
+  const result = await call("POST", "session", { ...body, initial });
   token = result.token;
   if (result.dev) document.body.classList.add("dev");
+  return result;
 }
 
 // ---------------------------------------------------------------- ui helpers
@@ -126,20 +141,38 @@ function showError(message) {
   main.replaceChildren(h("div", { class: "wrap page-head" }, h("h1", {}, "Hmm."), h("p", {}, message)));
 }
 
-async function showPage(pageId) {
-  drawNav(pageId);
-  main.replaceChildren(h("div", { class: "wrap loading" }, h("p", { class: "note" }, "Loading…")));
-  const page = await call("GET", `page/${encodeURIComponent(pageId)}`);
+function showPreview(page) {
+  // The normal page stays interactive once mounted. Never replace a live form
+  // or a selected day while the heavier activity sources finish loading.
+  const days = page.data.days?.rows ?? [];
+  const day = [...days].reverse().find(d => d.asleep != null || d.hrv != null || d.resting_hr != null);
+  const summary = h("div", { class: "wrap page-head preview" }, h("h1", {}, "Today"));
+  if (day) {
+    const stat = (label, value, unit) => h("div", { class: "figbox" },
+      h("b", {}, value == null ? "–" : value, value != null && h("small", {}, unit)),
+      h("span", {}, label));
+    summary.append(
+      h("h2", {}, `Recovery · ${shortDate(day.date)}`),
+      h("div", { class: "figs" },
+        stat("Sleep", day.asleep == null ? null : (day.asleep / 60).toFixed(1), "h"),
+        stat("HRV", day.hrv, "ms"), stat("Resting heart rate", day.resting_hr, "bpm")));
+  } else {
+    summary.append(h("p", {}, "No recent recovery readings available."));
+  }
+  summary.append(h("p", { class: "note", role: "status" }, "Loading steps, training and the rest of your day…"));
+  main.replaceChildren(summary);
+  performance.mark?.("blacki:preview");
+}
+
+function showPage(page, preserveScroll) {
   const ctx = new RenderContext({ ir: page.ir, data: page.data, kind: page.kind, pageId: page.id, api, ui });
   const view = renderPage(ctx);
   if (page.kind === "agent") view.prepend(h("div", { class: "wrap made-by" }, h("span", {}, `Made by Blacki · version ${page.version}`)));
   main.replaceChildren(view);
-  window.scrollTo(0, 0);
+  if (!preserveScroll) window.scrollTo(0, 0);
 }
 
-async function showCard(cardId) {
-  drawNav("foryou");
-  const card = await call("GET", `card/${encodeURIComponent(cardId)}`);
+function showCard(card) {
   const ctx = new RenderContext({ ir: card.ir, data: card.data, kind: "card", pageId: "", cardId: card.id, api, ui });
   const pin = h("button", { class: "chip-btn", type: "button" }, card.pinned ? "Unpin" : "Pin to Today");
   pin.addEventListener("click", async () => {
@@ -152,19 +185,33 @@ async function showCard(cardId) {
   window.scrollTo(0, 0);
 }
 
-async function route() {
-  const hash = location.hash || "#page/today";
-  try {
-    const card = hash.match(/^#card\/([A-Za-z0-9_-]{1,40})$/);
-    if (card) { await showCard(card[1]); return; }
-    const page = hash.match(/^#page\/([a-z][a-z0-9-]{1,31})$/);
-    await showPage(page ? page[1] : "today");
-  } catch (err) {
-    showError(err.message || "Something went wrong.");
-  }
+function currentPath() {
+  const path = location.hash.slice(1);
+  return /^(page\/[a-z][a-z0-9-]{1,31}|card\/[A-Za-z0-9_-]{1,40})$/.test(path) ? path : "page/today";
+}
+
+let navigation = 0;
+async function route(initial) {
+  const visit = ++navigation;
+  const path = currentPath();
+  const [kind, id] = path.split("/");
+  drawNav(kind === "card" ? "foryou" : id);
   if (tg?.BackButton) {
-    const atHome = !location.hash || location.hash === "#page/today";
-    atHome ? tg.BackButton.hide() : tg.BackButton.show();
+    path === "page/today" ? tg.BackButton.hide() : tg.BackButton.show();
+  }
+  try {
+    if (initial?.error) throw new Error(initial.error);
+    if (!initial?.item) main.replaceChildren(h("div", { class: "wrap loading" }, h("p", { class: "note" }, "Loading…")));
+    const deferred = path === "page/today" && initial?.item?.deferred;
+    if (deferred) showPreview(initial.item);
+    const item = deferred || !initial?.item ? await call("GET", path) : initial.item;
+    // A slow older request must never overwrite a newer tab or reload.
+    if (visit !== navigation) return;
+    if (kind === "card") showCard(item);
+    else showPage(item, deferred);
+    if (visit === 1) performance.mark?.("blacki:first-view");
+  } catch (err) {
+    if (visit === navigation) showError(err.message || "Something went wrong.");
   }
 }
 
@@ -174,21 +221,26 @@ async function start() {
     tg.expand?.();
     tg.BackButton?.onClick(() => history.back());
   }
+  const startCard = new URLSearchParams(location.search).get("card") || tg?.initDataUnsafe?.start_param;
+  if (startCard && /^[A-Za-z0-9_-]{1,40}$/.test(startCard) && !location.hash) {
+    // A hashchange here would race the startup response and load the card twice.
+    history.pushState(null, "", `#card/${startCard}`);
+  }
+  const path = currentPath();
+  let initial;
   try {
-    await signIn();
-    const nav = await call("GET", "nav");
+    initial = await signIn(path);
+    // Older servers ignore the optional initial route during a rolling deploy.
+    const nav = initial.nav ?? await call("GET", "nav");
     pages = nav.pages;
     if (nav.prefs?.theme) { theme = nav.prefs.theme; applyTheme(theme); }
   } catch (err) {
     showError(err.message || "Couldn't sign in. Close the app and open it again from Telegram.");
     return;
   }
-  const params = new URLSearchParams(location.search);
-  const startCard = params.get("card") || tg?.initDataUnsafe?.start_param;
-  if (startCard && /^[A-Za-z0-9_-]{1,40}$/.test(startCard) && !location.hash) location.hash = `#card/${startCard}`;
   document.getElementById("theme-open").addEventListener("click", openThemes);
-  window.addEventListener("hashchange", route);
-  route();
+  window.addEventListener("hashchange", () => route());
+  await route(path === currentPath() ? initial : undefined);
 }
 
 start();
