@@ -128,3 +128,55 @@ assert.equal(revoked.topnav.text + revoked.tabbar.text, "");
 const denied = await boot([response({ error: "Access denied" }, 403)]);
 assert.match(denied.main.text, /Access denied/);
 assert.equal(denied.requests.length, 1);
+
+// Agent activity is a private route distinct from a user's page named control.
+const { renderControl } = await import("./static/control.js");
+const activityData = {
+  tasks: [
+    { id: 3, version: 2, status: "active", goal: "Train", decision: "Window?" },
+    { id: 5, version: 1, status: "blocked", goal: "Find ticket", step: "Reconnect" },
+    { id: 6, version: 1, status: "active", goal: "Watch", due: 2000000000, deadline: 2000000120, attempts: 3, budget: 4 },
+  ],
+  skills: [{ source: 11, kind: "spot", version: 2, minutes: 15, checks: 3 }],
+  reminders: [{ message: "<img>Water", recurrence_text: "Daily", trigger_time: "2026-12-16T03:00:00Z", timezone_name: "Asia/Kolkata" }],
+  failures: [{ message: "Walk", state: "failed", trigger_time: "2026-12-15T03:00:00Z" }],
+  deliveries: [{ state: "unknown", total: 1 }],
+};
+const noActivity = { tasks: [], skills: [], reminders: [], failures: [], deliveries: [] };
+const center = await boot([initial(activityData), response(noActivity)], { hash: "#control" });
+assert.equal(center.requests[0].body.initial, "control");
+assert.match(center.main.text, /Agent activity/);
+assert.match(center.main.text, /Window\?/);
+assert.match(center.main.text, /\/task pause 3 v2/);
+assert.match(center.main.text, /\/task resume 5 v1/);
+assert.match(center.main.text, /\/skill show 11/);
+assert.doesNotMatch(center.main.text, /\/skill approve/);
+assert.match(center.main.text, /Next check/);
+assert.match(center.main.text, /Delivery failed/);
+assert.match(center.main.text, /Delivery unconfirmed/);
+assert.match(center.main.text, /<img>Water.*08:30/);
+const all = element => [element, ...element.children.flatMap(all)];
+all(center.main).find(node => node.text === "Refresh" && node.children.length).dispatchEvent(new Event("click"));
+await tick();
+assert.equal(center.requests[1].url, "/miniapp/api/control");
+assert.equal(center.requests[1].auth, "Bearer first");
+assert.match(center.main.text, /No open tasks/);
+assert.doesNotMatch(center.main.text, /Window\?/);
+const personal = await boot([initial(page("control"))], { hash: "#page/control" });
+assert.match(personal.main.text, /Viewed control/);
+
+let copied, feedback;
+const previewCommands = renderControl(activityData, { toast: text => { feedback = text; } });
+const copy = all(previewCommands).find(el => el["aria-label"] === "Copy /skill show 11");
+Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
+  clipboard: { writeText(text) { copied = text; } },
+} });
+copy.dispatchEvent(new Event("click"));
+await tick();
+assert.equal(copied, "/skill show 11");
+assert.match(feedback, /Copied/);
+delete globalThis.navigator;
+copy.dispatchEvent(new Event("click"));
+await tick();
+assert.match(feedback, /Long-press/);
+assert.equal(personal.requests.length, 1);

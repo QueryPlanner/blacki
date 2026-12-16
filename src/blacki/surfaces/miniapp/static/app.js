@@ -90,7 +90,7 @@ function drawNav(current) {
   const link = (p) => h("a", { href: `#page/${p.id}`, "aria-current": p.id === current ? "page" : null }, p.title);
   topnav.replaceChildren(...pages.map(link));
   const primary = PRIMARY.map((id) => pages.find((p) => p.id === id)).filter(Boolean);
-  const moreActive = !PRIMARY.includes(current);
+  const moreActive = current !== "#control" && !PRIMARY.includes(current);
   const more = h("a", { href: "#more", "aria-current": moreActive ? "page" : null, onclick: (e) => { e.preventDefault(); openMore(); } }, "More");
   tabbar.replaceChildren(...primary.map((p) => { const a = link(p); a.textContent = p.id === "foryou" ? "For you" : p.title; return a; }), more);
 }
@@ -187,7 +187,7 @@ function showCard(card) {
 
 function currentPath() {
   const path = location.hash.slice(1);
-  return /^(page\/[a-z][a-z0-9-]{1,31}|card\/[A-Za-z0-9_-]{1,40})$/.test(path) ? path : "page/today";
+  return /^(control|page\/[a-z][a-z0-9-]{1,31}|card\/[A-Za-z0-9_-]{1,40})$/.test(path) ? path : "page/today";
 }
 
 let navigation = 0;
@@ -195,7 +195,7 @@ async function route(initial) {
   const visit = ++navigation;
   const path = currentPath();
   const [kind, id] = path.split("/");
-  drawNav(kind === "card" ? "foryou" : id);
+  drawNav(kind === "control" ? "#control" : kind === "card" ? "foryou" : id);
   if (tg?.BackButton) {
     path === "page/today" ? tg.BackButton.hide() : tg.BackButton.show();
   }
@@ -204,10 +204,16 @@ async function route(initial) {
     if (!initial?.item) main.replaceChildren(h("div", { class: "wrap loading" }, h("p", { class: "note" }, "Loading…")));
     const deferred = path === "page/today" && initial?.item?.deferred;
     if (deferred) showPreview(initial.item);
-    const item = deferred || !initial?.item ? await call("GET", path) : initial.item;
+    const [item, controls] = await Promise.all([
+      deferred || !initial?.item ? call("GET", path) : initial.item,
+      kind === "control" ? import("./control.js") : null,
+    ]);
     // A slow older request must never overwrite a newer tab or reload.
     if (visit !== navigation) return;
-    if (kind === "card") showCard(item);
+    if (controls) {
+      main.replaceChildren(controls.renderControl(item, ui));
+      window.scrollTo(0, 0);
+    } else if (kind === "card") showCard(item);
     else showPage(item, deferred);
     if (visit === 1) performance.mark?.("blacki:first-view");
   } catch (err) {
