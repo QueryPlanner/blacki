@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, create_autospec
 
 import aiosqlite
+import httpx
 import pytest
 from cryptography.fernet import Fernet
 
 from blacki.features.health.client import (
     GoogleHealthApiError,
     GoogleHealthAuthError,
+    GoogleHealthClient,
     GoogleHealthOperation,
     GoogleTokenResponse,
 )
@@ -26,14 +29,14 @@ from blacki.features.health.config import (
 from blacki.features.health.nutrition_worker import (
     NutritionExportWorker,
     _desired_revision_state,
-    _nutrition_log_matches,
     _safe_error_code,
 )
 from blacki.features.health.storage import SqliteGoogleHealthStorage
 
 USER_ID = "telegram-chat-1"
 HEALTH_USER_ID = "health-user-1"
-RESOURCE = f"users/{HEALTH_USER_ID}/dataTypes/nutrition-log/dataPoints/blacki-x"
+PREFIX = f"users/{HEALTH_USER_ID}/dataTypes/nutrition-log/dataPoints/"
+RESOURCE = PREFIX + "98765"
 PAYLOAD = {
     "nutritionLog": {
         "interval": {
@@ -89,7 +92,7 @@ async def connected_worker(
         legacy_fitbit_user_id=None,
         scopes=GOOGLE_HEALTH_SCOPES,
     )
-    client = AsyncMock()
+    client = create_autospec(GoogleHealthClient, instance=True, spec_set=True)
     client.refresh_access_token.return_value = _token()
     return NutritionExportWorker(config, storage, client=client), client, storage
 
@@ -113,6 +116,22 @@ async def _enqueue(
     )
 
 
+async def _verified_delete(storage: SqliteGoogleHealthStorage, meal_id: int) -> str:
+    """Seed a completed create, then queue its withdrawal by immutable local key."""
+    await _enqueue(storage, meal_id)
+    revision = (await storage.nutrition.revisions(meal_id))[-1]
+    await storage.nutrition.revision_state(revision["sequence"], "in_flight")
+    name = PREFIX + str(meal_id)
+    assert await storage.nutrition.confirm_create(revision["sequence"], name)
+    await _enqueue(
+        storage,
+        meal_id,
+        operation="delete",
+        target_resource_name=revision["resource_name"],
+    )
+    return name
+
+
 async def test_worker_dispatches_create_and_delete_success(
     connected_worker: tuple[
         NutritionExportWorker, AsyncMock, SqliteGoogleHealthStorage
@@ -120,9 +139,9 @@ async def test_worker_dispatches_create_and_delete_success(
 ) -> None:
     worker, client, storage = connected_worker
     await _enqueue(storage, 1)
-    await _enqueue(storage, 5, operation="delete", target_resource_name=RESOURCE)
+    await _verified_delete(storage, 5)
     client.create_nutrition_log.return_value = GoogleHealthOperation(
-        done=True, name="op/1", response={}
+        done=True, name="op/1", response={"name": RESOURCE}
     )
     client.delete_nutrition_log.return_value = GoogleHealthOperation(
         done=True, name="op/2", response={}
@@ -133,19 +152,19 @@ async def test_worker_dispatches_create_and_delete_success(
     assert (await storage.nutrition.meal(1) or {})["status"] == "synced"
     assert (await storage.nutrition.revisions(1))[0]["state"] == "synced"
     assert (await storage.nutrition.meal(5) or {})["status"] == "deleted"
-    assert (await storage.nutrition.revisions(5))[0]["state"] == "deleted"
+    assert (await storage.nutrition.revisions(5))[-1]["state"] == "deleted"
     client.create_nutrition_log.assert_awaited_once()
     client.delete_nutrition_log.assert_awaited_once()
 
 
-async def test_worker_retries_transient_then_verifies_upsert_and_delete(
+async def test_transport_failure_blocks_create_and_reconciles_only_delete(
     connected_worker: tuple[
         NutritionExportWorker, AsyncMock, SqliteGoogleHealthStorage
     ],
 ) -> None:
     worker, client, storage = connected_worker
     await _enqueue(storage, 2)
-    await _enqueue(storage, 12, operation="delete", target_resource_name=RESOURCE)
+    await _verified_delete(storage, 12)
     client.create_nutrition_log.side_effect = GoogleHealthApiError(
         "blip", transport=True
     )
@@ -156,18 +175,19 @@ async def test_worker_retries_transient_then_verifies_upsert_and_delete(
     await worker._dispatch_due()
 
     assert (await storage.nutrition.revisions(2))[0]["state"] == "uncertain"
-    assert (await storage.nutrition.revisions(12))[0]["state"] == "uncertain"
+    assert (await storage.nutrition.revisions(12))[-1]["state"] == "uncertain"
 
-    client.get_data_point.side_effect = [
-        PAYLOAD,
-        GoogleHealthApiError("not found", status_code=404),
-    ]
+    client.get_data_point.side_effect = GoogleHealthApiError(
+        "not found", status_code=404
+    )
     await storage.nutrition._conn.execute(
         "UPDATE nutrition_exports SET next_attempt = 0"
     )
     await worker._dispatch_due()
 
-    assert (await storage.nutrition.meal(2) or {})["status"] == "synced"
+    assert (await storage.nutrition.meal(2) or {})["status"] == "failed"
+    client.get_data_point.assert_awaited_once_with("access-token", PREFIX + "12")
+    client.create_nutrition_log.assert_awaited_once()
     assert (await storage.nutrition.meal(12) or {})["status"] == "deleted"
 
 
@@ -196,16 +216,16 @@ async def test_worker_retries_transient_then_verifies_upsert_and_delete(
                 "revoked", status_code=401, error_code="invalid_grant"
             ),
             "authorization_required",
-            "in_flight",
+            "queued",
             "invalid_grant",
         ),
         (
             "upsert",
             "create_nutrition_log",
             GoogleHealthOperation(done=False, name="op/p", response=None),
-            "pending",
+            "failed",
             "uncertain",
-            None,
+            "unverified_meal_id",
         ),
         (
             "upsert",
@@ -224,7 +244,7 @@ async def test_worker_retries_transient_then_verifies_upsert_and_delete(
                 "revoked", status_code=401, error_code="invalid_grant"
             ),
             "authorization_required",
-            "in_flight",
+            "queued",
             "invalid_grant",
         ),
         (
@@ -275,12 +295,10 @@ async def test_worker_dispatch_outcomes(
     error_code: str | None,
 ) -> None:
     worker, client, storage = connected_worker
-    await _enqueue(
-        storage,
-        30,
-        operation=operation,
-        target_resource_name=RESOURCE if operation == "delete" else None,
-    )
+    if operation == "delete":
+        await _verified_delete(storage, 30)
+    else:
+        await _enqueue(storage, 30)
     mock_fn = getattr(client, method)
     if isinstance(outcome, Exception):
         mock_fn.side_effect = outcome
@@ -294,7 +312,7 @@ async def test_worker_dispatch_outcomes(
     assert row["status"] == expected_status
     if error_code is not None:
         assert row["error_code"] == error_code
-    assert (await storage.nutrition.revisions(30))[0]["state"] == expected_rev_state
+    assert (await storage.nutrition.revisions(30))[-1]["state"] == expected_rev_state
 
 
 @pytest.mark.parametrize(
@@ -306,43 +324,13 @@ async def test_worker_dispatch_outcomes(
         "expected_rev_state",
     ),
     [
-        ("upsert", "in_flight", PAYLOAD, "synced", "synced"),
-        (
-            "upsert",
-            "uncertain",
-            {"nutritionLog": {"foodDisplayName": "Other", "energy": {"kcal": 1}}},
-            "failed",
-            "failed",
-        ),
+        ("upsert", "in_flight", PAYLOAD, "failed", "uncertain"),
         (
             "upsert",
             "uncertain",
             GoogleHealthApiError("not found", status_code=404),
-            "pending",
-            "queued",
-        ),
-        (
-            "upsert",
-            "uncertain",
-            GoogleHealthAuthError(
-                "revoked", status_code=401, error_code="invalid_grant"
-            ),
-            "authorization_required",
-            "uncertain",
-        ),
-        (
-            "upsert",
-            "uncertain",
-            GoogleHealthApiError("blip", transport=True),
-            "pending",
-            "uncertain",
-        ),
-        (
-            "upsert",
-            "uncertain",
-            GoogleHealthApiError("bad", status_code=400, error_code="invalid_argument"),
             "failed",
-            "failed",
+            "uncertain",
         ),
         (
             "delete",
@@ -395,13 +383,13 @@ async def test_worker_reconcile_outcomes(
     expected_rev_state: str,
 ) -> None:
     worker, client, storage = connected_worker
-    await _enqueue(
-        storage,
-        40,
-        operation=operation,
-        target_resource_name=RESOURCE if operation == "delete" else None,
+    if operation == "delete":
+        await _verified_delete(storage, 40)
+    else:
+        await _enqueue(storage, 40)
+    await storage.nutrition.revision_state(
+        (await storage.nutrition.revisions(40))[-1]["sequence"], initial_state
     )
-    await storage.nutrition.revision_state(1, initial_state)
     if isinstance(get_outcome, Exception):
         client.get_data_point.side_effect = get_outcome
     else:
@@ -410,7 +398,7 @@ async def test_worker_reconcile_outcomes(
     await worker._dispatch_due()
 
     assert (await storage.nutrition.meal(40) or {})["status"] == expected_status
-    assert (await storage.nutrition.revisions(40))[0]["state"] == expected_rev_state
+    assert (await storage.nutrition.revisions(40))[-1]["state"] == expected_rev_state
     client.create_nutrition_log.assert_not_awaited()
     client.delete_nutrition_log.assert_not_awaited()
 
@@ -433,7 +421,7 @@ async def test_worker_requeue_and_failed_revision_guards(
     await _enqueue(storage, 13)
     client.create_nutrition_log.side_effect = [
         GoogleHealthApiError("bad", status_code=400, error_code="bad_request"),
-        GoogleHealthOperation(done=True, name="op/13", response={}),
+        GoogleHealthOperation(done=True, name="op/13", response={"name": RESOURCE}),
     ]
     await worker._dispatch_due()
     failed_resource = (await storage.nutrition.revisions(13))[0]["resource_name"]
@@ -448,7 +436,7 @@ async def test_worker_connection_and_token_guards(
     storage: SqliteGoogleHealthStorage,
 ) -> None:
     config = _config()
-    client = AsyncMock()
+    client = create_autospec(GoogleHealthClient, instance=True, spec_set=True)
     worker = NutritionExportWorker(config, storage, client=client)
 
     # Disconnected
@@ -554,12 +542,7 @@ async def test_worker_stale_cancel_partial_edit_and_retry_after(
     assert (await storage.nutrition.revisions(7))[0]["state"] == "cancelled"
 
     # Partial edit: resolving old delete keeps replacement create pending
-    await _enqueue(storage, 34)
-    old_res = (await storage.nutrition.revisions(34))[0]["resource_name"]
-    await storage.nutrition.revision_state(
-        int((await storage.nutrition.revisions(34))[0]["sequence"]), "synced"
-    )
-    await _enqueue(storage, 34, operation="delete", target_resource_name=old_res)
+    await _verified_delete(storage, 34)
     await _enqueue(storage, 34)
     client.delete_nutrition_log.return_value = GoogleHealthOperation(
         done=True, name="op/del", response={}
@@ -607,7 +590,7 @@ async def test_worker_lifecycle_wake_and_failure_isolation(
     # Wake triggers immediate dispatch
     await _enqueue(storage, 20)
     client.create_nutrition_log.return_value = GoogleHealthOperation(
-        done=True, name="op/1", response={}
+        done=True, name="op/1", response={"name": RESOURCE}
     )
     await worker.start()
     worker.wake()
@@ -622,6 +605,9 @@ async def test_worker_lifecycle_wake_and_failure_isolation(
     # Per-row failure isolation and due-query failure resilience
     await _enqueue(storage, 30)
     await _enqueue(storage, 31)
+    client.create_nutrition_log.return_value = GoogleHealthOperation(
+        done=True, response={"name": PREFIX + "31"}
+    )
     orig_revisions = storage.nutrition.revisions
 
     async def _boom(meal_id: int) -> list[dict[str, Any]]:
@@ -640,7 +626,255 @@ async def test_worker_lifecycle_wake_and_failure_isolation(
 
 def test_worker_helper_edges() -> None:
     assert _desired_revision_state([], "missing") is None
-    assert _nutrition_log_matches({}, {}) is False
-    assert _nutrition_log_matches({"nutritionLog": PAYLOAD["nutritionLog"]}, PAYLOAD)
     assert _safe_error_code(None) is None
     assert _safe_error_code(ValueError("x")) == "ValueError"
+
+
+WorkerFixture = tuple[NutritionExportWorker, AsyncMock, SqliteGoogleHealthStorage]
+
+
+async def test_provider_names_survive_edits_reconnect_and_withdrawal(
+    connected_worker: WorkerFixture,
+) -> None:
+    worker, _, storage = connected_worker
+    nutrition = storage.nutrition
+    requests: list[tuple[str, dict[str, Any]]] = []
+    returned = iter([RESOURCE, PREFIX + "555"])
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "oauth2.googleapis.com":
+            return httpx.Response(
+                200, json={"access_token": "token", "expires_in": 3600}
+            )
+        assert request.method == "POST"
+        requests.append((request.url.path, json.loads(request.content)))
+        response: dict[str, Any] = {}
+        if not request.url.path.endswith(":batchDelete"):
+            response = {
+                "@type": (
+                    "type.googleapis.com/google.devicesandservices.health.v4.DataPoint"
+                ),
+                "name": next(returned),
+                **PAYLOAD,
+            }
+        return httpx.Response(200, json={"done": True, "response": response})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    worker.client = GoogleHealthClient(worker.config, http_client=http)
+    await _enqueue(storage, 88)
+    original = (await nutrition.revisions(88))[0]
+    await worker._dispatch_due()
+    confirmed = (await nutrition.revisions(88))[0]
+    assert confirmed["resource_name"] == original["resource_name"] != RESOURCE
+    assert confirmed["provider_name"] == RESOURCE
+    await storage.delete_connection(USER_ID)
+    await storage.upsert_connection(
+        telegram_user_id=USER_ID,
+        encrypted_refresh_token=worker.config.cipher.encrypt("refresh"),
+        health_user_id=HEALTH_USER_ID,
+        legacy_fitbit_user_id=None,
+        scopes=GOOGLE_HEALTH_SCOPES,
+    )
+    changed = {"nutritionLog": {**PAYLOAD["nutritionLog"], "foodDisplayName": "Soup"}}
+    assert (
+        await nutrition.ensure_backfill_export(
+            meal_id=88,
+            owner_id=USER_ID,
+            telegram_user_id=USER_ID,
+            health_user_id=HEALTH_USER_ID,
+            payload=changed,
+        )
+        == "queued"
+    )
+    await worker._dispatch_due()
+    assert (await nutrition.meal(88) or {})["status"] == "pending"
+    assert len(requests) == 2
+    await worker._dispatch_due()
+    target = await nutrition.latest_remote_resource(88, HEALTH_USER_ID)
+    assert target != original["resource_name"]
+    await _enqueue(storage, 88, operation="delete", target_resource_name=target)
+    await worker._dispatch_due()
+    await worker.close()
+    path = f"/v4/users/{HEALTH_USER_ID}/dataTypes/nutrition-log/dataPoints"
+    assert requests == [
+        (path, PAYLOAD),
+        (path + ":batchDelete", {"names": [RESOURCE]}),
+        (path, changed),
+        (path + ":batchDelete", {"names": [PREFIX + "555"]}),
+    ]
+    assert (await nutrition.meal(88) or {})["status"] == "deleted"
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        None,
+        42,
+        PREFIX,
+        PREFIX + "blacki-x",
+        PREFIX + "../x",
+        PREFIX + "%2fallowed",
+        PREFIX + "x?alt=json",
+        PREFIX + "x#part",
+        PREFIX + "x\\y",
+        RESOURCE.replace(HEALTH_USER_ID, "other"),
+        RESOURCE.replace("nutrition-log", "steps"),
+    ],
+)
+async def test_uncertain_create_cannot_replay_on_edit_or_manual_retry(
+    connected_worker: WorkerFixture,
+    bad_name: object,
+) -> None:
+    worker, client, storage = connected_worker
+    await _enqueue(storage, 70)
+    client.create_nutrition_log.return_value = GoogleHealthOperation(
+        done=True, name="operations/1234", response={"name": bad_name}
+    )
+    await worker._dispatch_due()
+    nutrition = storage.nutrition
+    assert await nutrition.counts(USER_ID) == {"unverified_meal_id": 1}
+    assert await nutrition.retry_failed(USER_ID, HEALTH_USER_ID) == 0
+    target = await nutrition.latest_remote_resource(70, HEALTH_USER_ID)
+    await _enqueue(storage, 70, operation="delete", target_resource_name=target)
+    await _enqueue(storage, 70)
+    await worker._dispatch_due()
+    assert await nutrition.counts(USER_ID) == {"unverified_meal_id": 1}
+    assert [r["state"] for r in await nutrition.revisions(70)] == [
+        "uncertain",
+        "queued",
+        "queued",
+    ]
+    client.create_nutrition_log.assert_awaited_once()
+    client.get_data_point.assert_not_awaited()
+    client.delete_nutrition_log.assert_not_awaited()
+
+
+async def test_legacy_failed_delete_barrier_and_unsafe_account(
+    connected_worker: WorkerFixture,
+) -> None:
+    worker, client, storage = connected_worker
+    nutrition = storage.nutrition
+    await _enqueue(storage, 71)
+    rev = (await nutrition.revisions(71))[0]
+    await nutrition.revision_state(rev["sequence"], "synced")
+    await _enqueue(
+        storage, 71, operation="delete", target_resource_name=rev["resource_name"]
+    )
+    await nutrition.revision_state(
+        (await nutrition.revisions(71))[-1]["sequence"], "failed"
+    )
+    await _enqueue(storage, 71)
+    await nutrition.result(71, "failed", error="INVALID_ARGUMENT")
+    assert await nutrition.counts(USER_ID) == {"unverified_meal_id": 1}
+    assert await nutrition.retry_failed(USER_ID, HEALTH_USER_ID) == 0
+    await _enqueue(
+        storage, 71, operation="delete", target_resource_name=rev["resource_name"]
+    )
+    await _enqueue(storage, 71)
+    await _enqueue(
+        storage, 72, operation="delete", target_resource_name=PREFIX + "blacki-legacy"
+    )
+    await _enqueue(
+        storage,
+        73,
+        operation="delete",
+        target_resource_name=RESOURCE.replace(HEALTH_USER_ID, "other"),
+    )
+    await worker._dispatch_due()
+    assert await nutrition.counts(USER_ID) == {"unverified_meal_id": 3}
+    assert await nutrition.retry_failed(USER_ID, HEALTH_USER_ID) == 0
+    client.create_nutrition_log.assert_not_awaited()
+    client.delete_nutrition_log.assert_not_awaited()
+    client.get_data_point.assert_not_awaited()
+
+
+async def test_known_delete_retry_must_finish_before_replacement(
+    connected_worker: WorkerFixture,
+) -> None:
+    worker, client, storage = connected_worker
+    target = await _verified_delete(storage, 74)
+    await _enqueue(storage, 74)
+    client.delete_nutrition_log.side_effect = [
+        GoogleHealthApiError(
+            "rejected", status_code=400, error_code="INVALID_ARGUMENT"
+        ),
+        GoogleHealthOperation(done=True, response={}),
+    ]
+    client.create_nutrition_log.return_value = GoogleHealthOperation(
+        done=True, response={"name": RESOURCE}
+    )
+    await worker._dispatch_due()
+    await _enqueue(storage, 74)
+    await worker._dispatch_due()
+    client.delete_nutrition_log.assert_awaited_once_with("access-token", target)
+    assert await storage.nutrition.retry_failed(USER_ID, HEALTH_USER_ID) == 1
+    await worker._dispatch_due()
+    client.create_nutrition_log.assert_not_awaited()
+    await worker._dispatch_due()
+    client.create_nutrition_log.assert_awaited_once()
+    assert [r["state"] for r in await storage.nutrition.revisions(74)] == [
+        "synced",
+        "deleted",
+        "cancelled",
+        "synced",
+    ]
+
+
+@pytest.mark.parametrize("fail_refresh", [False, True])
+async def test_account_switch_during_refresh_cannot_dispatch_or_revoke(
+    connected_worker: WorkerFixture, fail_refresh: bool
+) -> None:
+    worker, client, storage = connected_worker
+    await _enqueue(storage, 75)
+    stale = (await storage.nutrition.due(1))[0]
+    await _enqueue(storage, 75)
+    await worker._process_meal(stale)
+    client.refresh_access_token.assert_not_awaited()
+
+    async def refresh(_: str) -> GoogleTokenResponse:
+        await storage.upsert_connection(
+            telegram_user_id=USER_ID,
+            encrypted_refresh_token=worker.config.cipher.encrypt("new-token"),
+            health_user_id="replacement",
+            legacy_fitbit_user_id=None,
+            scopes=GOOGLE_HEALTH_SCOPES,
+        )
+        if fail_refresh:
+            raise GoogleHealthAuthError("expired", status_code=401)
+        return _token()
+
+    client.refresh_access_token.side_effect = refresh
+    await worker._dispatch_due()
+    client.create_nutrition_log.assert_not_awaited()
+    connection = await storage.get_connection(USER_ID)
+    assert (
+        connection
+        and connection.status == "connected"
+        and connection.health_user_id == "replacement"
+    )
+    assert (await storage.nutrition.meal(75) or {})["status"] == "cancelled"
+
+
+async def test_create_cannot_delete_or_rebind_an_existing_google_id(
+    connected_worker: WorkerFixture,
+) -> None:
+    worker, client, storage = connected_worker
+    client.create_nutrition_log.return_value = GoogleHealthOperation(
+        done=True, response={"name": RESOURCE}
+    )
+    await _enqueue(storage, 76)
+    await worker._dispatch_due()
+    await _enqueue(storage, 77)
+    revision = (await storage.nutrition.revisions(77))[0]
+    await storage.nutrition.revision_state(revision["sequence"], "in_flight")
+    outcome, _ = await worker._execute_revision_op(
+        storage.nutrition,
+        "token",
+        {**revision, "delete_target": RESOURCE},
+        HEALTH_USER_ID,
+    )
+    assert outcome == "failed"
+    client.delete_nutrition_log.assert_not_awaited()
+    assert client.create_nutrition_log.await_count == 2
+    assert (await storage.nutrition.revisions(77))[0]["state"] == "uncertain"
+    assert (await storage.nutrition.revisions(76))[0]["provider_name"] == RESOURCE

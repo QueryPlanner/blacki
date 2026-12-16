@@ -291,7 +291,7 @@ async def test_client_happy_path_nutrition_and_errors() -> None:
     await client.close()
     assert requests[3].url.params["pageSize"] == "10000"
     assert requests[4].url.params["pageToken"] == "next"
-    assert json.loads(requests[6].content)["name"] == _NUTRITION_RESOURCE
+    assert json.loads(requests[6].content) == {"nutritionLog": {"calories": 500}}
     assert json.loads(requests[8].content) == {"names": [_NUTRITION_RESOURCE]}
 
     lazy = GoogleHealthClient(config)
@@ -444,7 +444,7 @@ def test_client_parsing_helpers_and_filters() -> None:
         == "users/health-user-1/dataTypes/nutrition-log"
     )
     for bad_name in (
-        "users/health-user-1/dataTypes/nutrition-log/dataPoints/abc",
+        "users/health-user-1/dataTypes/nutrition-log/dataPoints/../abc",
         "users/health-user-1/dataTypes/steps/dataPoints/blacki-1234",
     ):
         with pytest.raises(ValueError, match="not a valid nutrition data point name"):

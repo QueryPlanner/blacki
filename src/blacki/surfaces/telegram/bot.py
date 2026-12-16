@@ -191,6 +191,10 @@ def _format_google_health_sync_counts(value: object) -> str:
         ("pending", "pending"),
         ("synced", "synced"),
         ("failed", "failed"),
+        (
+            "unverified_meal_id",
+            "blocked (Google meal ID unverified, no automatic retry)",
+        ),
         ("authorization_required", "awaiting authorization"),
     )
     parts = [

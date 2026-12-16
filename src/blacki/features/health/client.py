@@ -266,13 +266,13 @@ class GoogleHealthClient:
         resource_name: str,
         payload: Mapping[str, Any],
     ) -> GoogleHealthOperation:
-        """Create one named anonymous nutrition log."""
+        """Create an anonymous nutrition log. Google assigns the remote name."""
         parent = _nutrition_parent(resource_name)
         result = await self._api_request(
             "POST",
             f"/v4/{parent}/dataPoints",
             access_token=access_token,
-            json_body={**payload, "name": resource_name},
+            json_body={"nutritionLog": payload["nutritionLog"]},
         )
         return _parse_operation(result)
 
@@ -482,12 +482,22 @@ def _parse_operation(payload: Mapping[str, Any]) -> GoogleHealthOperation:
     )
 
 
+_NUTRITION_NAME = re.compile(
+    r"users/([A-Za-z0-9_-]+)/dataTypes/nutrition-log/dataPoints/([A-Za-z0-9_-]{1,128})"
+)
+
+
+def provider_meal_name(value: object, account: str) -> str | None:
+    """Accept only Google's exact, account-bound data point, never a local key."""
+    match = _NUTRITION_NAME.fullmatch(value) if isinstance(value, str) else None
+    if not match or match[1] != account or match[2].startswith("blacki-"):
+        return None
+    return match[0]
+
+
 def _nutrition_parent(resource_name: str) -> str:
     """Validate and return the canonical parent for a nutrition data point."""
-    if not re.fullmatch(
-        r"users/[^/?#]+/dataTypes/nutrition-log/dataPoints/[a-z0-9-]{4,63}",
-        resource_name,
-    ):
+    if not _NUTRITION_NAME.fullmatch(resource_name):
         raise ValueError("resource_name is not a valid nutrition data point name")
     return resource_name.rsplit("/dataPoints/", 1)[0]
 
