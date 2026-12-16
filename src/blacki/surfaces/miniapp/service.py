@@ -14,6 +14,7 @@ from blacki.container import AppContainer, get_container
 
 from .catalog import AGENT_HOME_PAGE, BUILTIN_PAGES, TARGET_KINDS, reference_text
 from .compiler import CompileError, compile_program
+from .freshness import SourceSettings
 from .lang import Call, LangError, Literal, Program, Statement, parse
 from .sources import SOURCES, ArchiveProjections, MiniAppUser, SourceContext, resolve
 from .store import (
@@ -72,6 +73,7 @@ class Hooks:
 
     authorize: Authorizer | None = None
     send_prompt: PromptHandler | None = None
+    source_settings: SourceSettings = SourceSettings()
 
 
 hooks = Hooks()

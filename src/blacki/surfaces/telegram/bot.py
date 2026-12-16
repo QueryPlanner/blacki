@@ -387,11 +387,19 @@ class TelegramBot:
 
     def attach_miniapp(self, launch_url: str | None) -> None:
         """Connect the Mini App: access checks, prompts and the menu button."""
+        from blacki.surfaces.miniapp.freshness import SourceSettings
         from blacki.surfaces.miniapp.service import hooks
 
         self._miniapp_url = launch_url
         hooks.authorize = self.miniapp_user_authorized
         hooks.send_prompt = self.submit_miniapp_prompt
+        hooks.source_settings = SourceSettings(
+            health_hours=self.google_health_service.config.sync_interval_hours
+            if self.google_health_service
+            else None,
+            gmail=self.gmail_oauth_service is not None,
+            wiki_path=self.wiki_store.path if self.wiki_store else None,
+        )
         if launch_url:
             self._spawn_background(self._set_miniapp_menu_button(launch_url))
 
