@@ -73,6 +73,13 @@ class PageMove:
 
 
 @dataclass(frozen=True)
+class PagePin:
+    owner: str
+    page_id: str
+    pinned: bool
+
+
+@dataclass(frozen=True)
 class CardCreate:
     owner: str
     title: str
@@ -80,7 +87,7 @@ class CardCreate:
     ir: dict[str, Any]
 
 
-StoreWrite = PageSave | PageDelete | PageMove | CardCreate
+StoreWrite = PageSave | PageDelete | PageMove | PagePin | CardCreate
 
 _CARDS_BASE_SQL = (
     "SELECT card_id, title, pinned, created_at FROM miniapp_cards "
@@ -102,6 +109,9 @@ CREATE TABLE IF NOT EXISTS miniapp_page_versions (
     owner TEXT NOT NULL, page_id TEXT NOT NULL, version INTEGER NOT NULL,
     title TEXT NOT NULL, source TEXT NOT NULL, created_by TEXT NOT NULL,
     note TEXT, created_at TEXT NOT NULL, PRIMARY KEY (owner, page_id, version)
+);
+CREATE TABLE IF NOT EXISTS miniapp_dashboard_pins (
+    owner TEXT NOT NULL, page_id TEXT NOT NULL, PRIMARY KEY (owner, page_id)
 );
 CREATE TABLE IF NOT EXISTS miniapp_cards (
     owner TEXT NOT NULL, card_id TEXT NOT NULL, title TEXT NOT NULL,
@@ -145,8 +155,10 @@ class MiniAppStore(SqlStorage):
             for pid in BUILTIN_PAGES
         ]
         rows = await self._fetch_all(
-            "SELECT page_id, title, version, position FROM miniapp_pages "
-            "WHERE owner = ? AND deleted = 0 ORDER BY position, page_id",
+            "SELECT p.page_id, p.title, p.version, pin.page_id IS NOT NULL AS pinned "
+            "FROM miniapp_pages p LEFT JOIN miniapp_dashboard_pins pin "
+            "ON pin.owner = p.owner AND pin.page_id = p.page_id "
+            "WHERE p.owner = ? AND p.deleted = 0 ORDER BY p.position, p.page_id",
             (owner,),
         )
         if AGENT_HOME_PAGE not in {r["page_id"] for r in rows}:
@@ -164,6 +176,7 @@ class MiniAppStore(SqlStorage):
                 "title": r["title"],
                 "kind": "agent",
                 "version": r["version"],
+                "pinned": bool(r["pinned"]),
             }  # noqa: E501
             for r in rows
         ]
@@ -175,8 +188,11 @@ class MiniAppStore(SqlStorage):
         """Return an agent page's current row, or None if it doesn't exist."""
         await self.initialize()
         row = await self._fetch_one(
-            "SELECT page_id, title, version, source, ir FROM miniapp_pages "
-            "WHERE owner = ? AND page_id = ? AND deleted = 0",
+            "SELECT p.page_id, p.title, p.version, p.source, p.ir, "
+            "pin.page_id IS NOT NULL AS pinned "
+            "FROM miniapp_pages p LEFT JOIN miniapp_dashboard_pins pin "
+            "ON pin.owner = p.owner AND pin.page_id = p.page_id "
+            "WHERE p.owner = ? AND p.page_id = ? AND p.deleted = 0",
             (owner, page_id),
         )
         if row is None:
@@ -186,6 +202,7 @@ class MiniAppStore(SqlStorage):
             "title": row["title"],
             "kind": "agent",
             "version": row["version"],
+            "pinned": bool(row["pinned"]),
             "source": row["source"],
             "ir": json.loads(row["ir"]),
         }
@@ -214,8 +231,11 @@ class MiniAppStore(SqlStorage):
     async def move_page(self, owner: str, page_id: str, position: int) -> bool:
         return await self._found(PageMove(owner, page_id, position))
 
-    async def _found(self, write: PageDelete | PageMove) -> bool:
-        """Run a delete or move; False when the page doesn't exist."""
+    async def set_page_pinned(self, owner: str, page_id: str, pinned: bool) -> bool:
+        return await self._found(PagePin(owner, page_id, pinned))
+
+    async def _found(self, write: PageDelete | PageMove | PagePin) -> bool:
+        """Return False when the page doesn't exist."""
         try:
             await self._single(write)
         except LookupError:
@@ -253,12 +273,34 @@ class MiniAppStore(SqlStorage):
         if isinstance(write, PageSave):
             return await self._save_page_in_tx(write)
         if isinstance(write, PageDelete):
-            return await self._update_page_in_tx(
+            await self._update_page_in_tx(
                 "UPDATE miniapp_pages SET deleted = 1, updated_at = ? "
                 "WHERE owner = ? AND page_id = ? AND deleted = 0",
                 (_now(), write.owner, write.page_id),
                 write.page_id,
             )
+            # Deletion and unpinning commit together, even when a slug is reused.
+            return await self._unpin_in_tx(write.owner, write.page_id)
+        if isinstance(write, PagePin):
+            args = (write.owner, write.page_id)
+            async with self._conn.execute(
+                "SELECT 1 FROM miniapp_pages "
+                "WHERE owner = ? AND page_id = ? AND deleted = 0",
+                args,
+            ) as cur:
+                if (
+                    write.page_id in (*BUILTIN_PAGES, AGENT_HOME_PAGE)
+                    or not await cur.fetchone()
+                ):
+                    raise LookupError("dashboard not found")
+            if not write.pinned:
+                return await self._unpin_in_tx(*args)
+            await self._conn.execute(
+                "INSERT OR IGNORE INTO miniapp_dashboard_pins (owner, page_id) "
+                "VALUES (?, ?)",
+                args,
+            )
+            return None
         if isinstance(write, PageMove):
             return await self._update_page_in_tx(
                 "UPDATE miniapp_pages SET position = ? "
@@ -267,6 +309,12 @@ class MiniAppStore(SqlStorage):
                 write.page_id,
             )
         return await self._create_card_in_tx(write)
+
+    async def _unpin_in_tx(self, owner: str, page_id: str) -> None:
+        await self._conn.execute(
+            "DELETE FROM miniapp_dashboard_pins WHERE owner = ? AND page_id = ?",
+            (owner, page_id),
+        )
 
     async def _update_page_in_tx(
         self, sql: str, params: tuple[Any, ...], page_id: str

@@ -362,3 +362,94 @@ await tick();
 assert.deepEqual(editor.requests[2].body.args, { kind: "protein_g", value: 120 });
 assert.match(editor.main.text, /35 g short.*85 g.*120 g/);
 assert.equal(editor.requests.length, 3);
+
+// Personal dashboards use navigation metadata, never eagerly load a custom
+// query or submit the user's model request on opening, typing or cancellation.
+const forYou = { ...page("foryou"), kind: "agent", version: 3 };
+const sleepDashboard = { id: "my-sleep", title: "My <sleep>", kind: "agent", pinned: true };
+const personalPage = { ...page(sleepDashboard.id), ...sleepDashboard, version: 4 };
+personalPage.ir.queries = { nights: { source: "health.sleep", params: { days: 7 } } };
+const updatedNav = { pages: [...nav.pages, forYou, sleepDashboard] };
+const myHome = await boot([
+  initial(forYou), response({ message: "Wait a moment" }, 400), response({ message: "Sent" }),
+  response({ error: "Refresh failed" }, 500), response(updatedNav), response(personalPage),
+  response({ error: "Try again" }, 400), response({ pinned: false, message: "Unpinned" }),
+  response({ pinned: true, message: "Pinned" }), response(today()),
+], { hash: "#page/foryou" });
+const myButton = (el, name) => all(el).find(n => n.type === "button" && n.text === name);
+const click = node => node.dispatchEvent(new Event("click"));
+const go = async hash => {
+  location.hash = hash;
+  window.dispatchEvent(new Event("hashchange"));
+  await tick();
+};
+assert.match(myHome.main.text, /My dashboards.*Viewed foryou/);
+assert.doesNotMatch(myHome.main.text, /Pin to Today/);
+click(myButton(myHome.main, "New dashboard"));
+const composer = document.body.children[0];
+const question = all(composer).find(n => n.maxlength);
+const pinOption = all(composer).find(n => n.type === "checkbox");
+const review = myButton(composer, "Review request");
+const confirmations = [];
+let confirmRequest;
+window.Telegram.WebApp.showConfirm = (text, done) => { confirmations.push(text); confirmRequest = done; };
+question.value = "   ";
+question.dispatchEvent(new Event("input"));
+assert.equal(review.disabled, true);
+question.value = "Sleep over 14 days";
+question.dispatchEvent(new Event("input"));
+click(review);
+assert.match(confirmations[0], /Leave it unpinned.*Sleep over 14 days/);
+confirmRequest(false);
+await tick();
+assert.equal(myHome.requests.length, 1);
+pinOption.checked = true;
+click(review);
+click(review);
+assert.equal(confirmations.length, 2);
+confirmRequest(true);
+await tick();
+assert.match(composer.text, /Wait a moment/);
+assert.equal(review.disabled, false);
+click(review);
+confirmRequest(true);
+await tick();
+assert.equal(composer.open, false);
+assert.equal(myHome.requests.length, 3);
+assert.equal(myHome.requests[2].body.action, "AskBlacki");
+assert.equal(myHome.requests[2].auth, "Bearer first");
+assert.equal(myHome.requests[2].body.args.text, confirmations[2].split("\n\n")[1]);
+assert.match(myHome.requests[2].body.args.text, /Pin it to Today.*Sleep over 14 days/);
+click(myButton(myHome.main, "Refresh"));
+await tick();
+assert.equal(myHome.toast.text, "Refresh failed");
+click(myButton(myHome.main, "Refresh"));
+await tick();
+assert.match(myHome.main.text, /My <sleep>.*Pinned.*Viewed foryou/);
+const shortcut = all(myHome.main).find(n => n.href === "#page/my-sleep");
+assert.equal(myHome.requests.length, 5);
+await go(shortcut.href);
+assert.equal(myHome.requests[5].url, "/miniapp/api/page/my-sleep");
+assert.match(myHome.main.text, /Version 4.*health.sleep.*Viewed my-sleep/);
+click(myButton(myHome.main, "Unpin from Today"));
+await tick();
+assert.equal(myHome.toast.text, "Try again");
+click(myButton(myHome.main, "Unpin from Today"));
+await tick();
+assert.deepEqual(myHome.requests[7].body, { action: "page.pin", page: sleepDashboard.id, args: { pinned: false } });
+click(myButton(myHome.main, "Pin to Today"));
+await tick();
+assert.equal(myHome.requests[8].body.args.pinned, true);
+await go("#page/today");
+assert.equal(find(myHome, "dashboard-pins").children[1].href, "#page/my-sleep");
+assert.equal(myHome.requests.length, 10);
+
+// A late refresh cannot put names back on screen after the session is revoked.
+const lateRefresh = waitForRequest();
+const closed = await boot([initial(forYou), lateRefresh.pending, response({}, 403)], { hash: "#page/foryou" });
+click(myButton(closed.main, "Refresh"));
+await go("#page/health");
+lateRefresh.resolve(response(updatedNav));
+await tick();
+assert.match(closed.main.text, /Access expired/);
+assert.equal(closed.topnav.text, "");
