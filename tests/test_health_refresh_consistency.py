@@ -289,3 +289,77 @@ async def test_sync_local_day_window_and_travel(
     assert [
         (r["date"], r["steps"]) for r in (await service.summary(OWNER, days=2))["days"]
     ] == [(prior, 100), (today.isoformat(), 5)]
+
+
+async def test_daily_step_snapshot_overrides_retained_observations(
+    connected: tuple[GoogleHealthService, MiniAppService, Any],
+) -> None:
+    service, app, client = connected
+    storage = service.storage
+    link_state = await storage.get_connection(OWNER)
+    assert link_state
+    today = _today()
+    yesterday = today - timedelta(days=1)
+
+    def point(day: date, count: int, key: str) -> dict[str, Any]:
+        return {
+            "name": key,
+            "steps": {"count": count, "interval": {"startTime": f"{day}T06:00:00Z"}},
+        }
+
+    historic = today - timedelta(days=14)
+    stale = [
+        point(today, 500, "withdrawn"),
+        point(yesterday, 45, "older"),
+        point(historic, 10, "original"),
+    ]
+    assert await storage.archive.commit_page(
+        owner=OWNER,
+        account="watch",
+        generation=link_state.generation,
+        stream="steps",
+        expected=None,
+        checkpoint={"status": "complete"},
+        records=[{"representation": "v4:list", "data": item} for item in stale],
+    )
+    assert (await app.load(USER, "today"))["data"]["days"]["rows"][-1]["steps"] == 500
+
+    async def readings(token: str, data_type: str, **kw: Any) -> list[dict[str, Any]]:
+        return [point(today, 0, "current")] if data_type == "steps" else []
+
+    client.list_data_points.side_effect = readings
+    assert (await service.sync_user(OWNER, days=1)).status == "success"
+    # Historical replay must not bring back stale samples, even after a restart.
+    assert await storage.archive.commit_page(
+        owner=OWNER,
+        account="watch",
+        generation=link_state.generation,
+        stream="steps",
+        expected={"status": "complete"},
+        checkpoint={"status": "complete"},
+        records=[{"representation": "v4:list", "data": item} for item in stale],
+    )
+    for page in ("today", "health", "today"):
+        data = (await app.load(USER, page))["data"]["days"]["rows"]
+        assert [day["steps"] for day in data[-2:]] == [45, 0]
+    # Same archive revision, updated snapshot. Include a previously unseen day.
+    older = today - timedelta(days=2)
+    await storage.upsert_daily_summaries(
+        OWNER,
+        [
+            {"date": today.isoformat(), "steps": 20},
+            {"date": older.isoformat(), "steps": 75},
+            {"date": yesterday.isoformat(), "sleep": []},
+            {"date": historic.isoformat(), "steps": 30},
+        ],
+    )
+    await storage.upsert_daily_summaries(
+        "telegram-chat-7", [{"date": today.isoformat(), "steps": 99}]
+    )
+    values = (await app.load(USER, "today"))["data"]["days"]["rows"]
+    assert [day["steps"] for day in values[-3:]] == [75, 45, 20]
+    values = (await app.load(USER, "health"))["data"]["days"]["rows"]
+    assert values[-15]["steps"] == 10
+    assert (await storage.archive.coverage(OWNER))["observations_stored"] == 4
+    await link(service, "replacement")
+    assert (await app.load(USER, "today"))["data"]["days"]["rows"][-1]["steps"] is None
