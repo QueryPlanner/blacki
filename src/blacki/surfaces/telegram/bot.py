@@ -1048,7 +1048,7 @@ class TelegramBot:
                 with wiki_turn(self._wiki_message_turn(message)):
                     await self._route_non_text_message(message)
             elif self._tasks is not None and (
-                message.text.partition(" ")[0] in {"/task", "/watch"}
+                message.text.partition(" ")[0] in {"/task", "/watch", "/quiet"}
                 or message.text.strip().casefold().rstrip("?")
                 == "where did we leave off"
             ):

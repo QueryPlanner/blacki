@@ -448,3 +448,16 @@ Only the item and market go to the fixed provider. Checks have no purchase,
 browser or account access. Unchanged results stay silent. Outages consume
 attempts. A match, deadline or exhausted budget queues a single final notice.
 Set BLACKI_PRICE_WATCHES=0 in the agent environment to block checks.
+
+## Quiet hours
+
+Use /quiet 22:00 08:00 Asia/Kolkata for all your private topics, /quiet to
+inspect, or /quiet off to clear. Start is inclusive and end is exclusive
+in the selected IANA time zone. The scheduler keeps checking. Routine watch
+alerts wait until the window ends and expire after 24 hours. Blacki rechecks
+access and the source task before delivery. Direct replies and timed
+reminders bypass the window.
+
+Use /quiet urgent 3 to approve immediate alerts for watch 3 in this topic.
+Use /quiet routine 3 to remove that exception, or /quiet drop 3 to discard
+an already queued alert. Deleting the task also prevents pending delivery.

@@ -13,6 +13,7 @@ import httpx
 from blacki.core.storage.base import SqlStorage
 
 from .api import TelegramApiError
+from .quiet import policy
 
 logger = logging.getLogger("blacki.telegram.bot")
 RETRY_POLL_SECONDS = 3.0
@@ -94,18 +95,26 @@ class Outbox(SqlStorage):
             except TimeoutError:
                 continue
 
-    async def drain(self, bot: str, authorize: Authorize, send: Send) -> None:
-        now = int(time.time())
+    async def drain(
+        self,
+        bot: str,
+        authorize: Authorize,
+        send: Send,
+        *,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        now = int(clock())
         await self._execute_write(
             "DELETE FROM telegram_outbox WHERE expires<? AND parts IS NULL",
             (now - 86400,),
         )
         rows = await self._fetch_all(
             "SELECT * FROM telegram_outbox o WHERE bot=? AND state='pending' "
-            "AND (due<=? OR expires<=?) AND NOT EXISTS ("
+            "AND (due<=? OR expires<=?) AND (o.event LIKE 'watch:%' OR NOT EXISTS ("
             "SELECT 1 FROM telegram_outbox p WHERE p.bot=o.bot AND p.chat=o.chat "
             "AND p.topic IS o.topic AND p.parts IS NOT NULL AND p.rowid<o.rowid"
-            ") ORDER BY rowid LIMIT 50",
+            " AND p.event NOT LIKE 'watch:%')) "
+            "ORDER BY (o.event LIKE 'watch:%'),rowid",
             (bot, now, now),
         )
         for row in rows:
@@ -113,14 +122,28 @@ class Outbox(SqlStorage):
             while True:
                 chat = row["chat"]
                 allowed = chat < 0 or await authorize(chat)
-                now = int(time.time())
-                claimed = await self._execute_write(
-                    "UPDATE telegram_outbox SET state='sending' WHERE bot=? AND "
-                    "event=? "
-                    "AND state='pending' AND part=? AND (due<=? OR expires<=?)",
-                    (bot, row["event"], row["part"], now, now),
-                )
+                now = int(clock())
+                async with self._transaction("BEGIN IMMEDIATE"):
+                    decision = "send"
+                    if (
+                        allowed
+                        and now < row["expires"]
+                        and row["event"].startswith("watch:")
+                    ):
+                        decision = await policy(self, row, now)
+                        if decision == "hold":
+                            break
+                    claimed = await self._execute_write(
+                        "UPDATE telegram_outbox SET state='sending' WHERE bot=? AND "
+                        "event=? AND state='pending' AND part=? "
+                        "AND (due<=? OR expires<=?)",
+                        (bot, row["event"], row["part"], now, now),
+                        use_lock=False,
+                    )
                 if not claimed:
+                    break
+                if decision == "cancelled":
+                    await self._finish(row, decision)
                     break
                 if not allowed or now >= row["expires"]:
                     await self._finish(row, "denied" if not allowed else "expired")
