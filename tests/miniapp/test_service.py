@@ -23,7 +23,7 @@ from blacki.surfaces.miniapp.service import (
     hooks,
     reset_miniapp_service,
 )
-from blacki.surfaces.miniapp.sources import MiniAppUser, SourceParam
+from blacki.surfaces.miniapp.sources import MiniAppUser, SourceParam, _today
 
 from .conftest import seed_meal, seed_template
 
@@ -120,6 +120,25 @@ def test_split_blocks_valid() -> None:
     assert (blocks[0]["replace"], blocks[0]["note"]) == (True, "v1")
     assert blocks[0]["remove"] == ["old_item", "another_item"]
     assert (blocks[2]["position"], blocks[3]["version"]) == (1, 1)
+
+
+async def test_today_uses_log_date_and_only_saved_targets(
+    service: MiniAppService, user: MiniAppUser
+) -> None:
+    day = _today().isoformat()
+    await seed_meal(service.container.conn, user.chat_user_id, day, protein=None)
+    opened = await service.load_initial(user, "today")
+    assert opened["local_date"] == day
+    assert opened["data"]["food"]["rows"][0]["date"] == day
+    assert opened["data"]["food"]["rows"][0]["protein"] is None
+    assert opened["data"]["targets"]["rows"][0]["protein_g"] is None
+    await service.run_action(
+        user, _act("SaveTarget", "today", kind="protein_g", value=125)
+    )
+    full = await service.load(user, "today")
+    assert full["local_date"] == day
+    assert full["data"]["targets"]["rows"][0]["protein_g"] == 125
+    assert "local_date" not in await service.load(user, "health")
 
 
 async def test_pages_nav_and_cards(service: MiniAppService, user: MiniAppUser) -> None:

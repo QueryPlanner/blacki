@@ -122,6 +122,7 @@ async function runAction(action, ctx, button) {
   if (button) button.disabled = true;
   try {
     const result = await ctx.api.action({ action: action.a, page: ctx.pageId, card: ctx.cardId || "", args });
+    if (action.a === "SaveTarget") ctx.onTargetSaved?.(args);
     ctx.ui.toast(result.message || "Done");
     ctx.ui.haptic("success");
   } catch (err) {
@@ -152,7 +153,7 @@ const axis = (rows, x) => h("div", { class: "axis" }, h("span", {}, label(rows[0
 
 const PARTS = {
   Page: (p, ctx) => h("div", { class: "page" },
-    h("div", { class: "page-head wrap" }, h("h1", {}, p.title), p.subtitle && h("p", {}, p.subtitle)),
+    ctx.header || h("div", { class: "page-head wrap" }, h("h1", {}, p.title), p.subtitle && h("p", {}, p.subtitle)),
     h("div", { class: "wrap page-body" }, kids(p.children, ctx))),
   Section: (p, ctx) => h("section", { class: "r-section" }, h("h2", {}, p.title), kids(p.children, ctx)),
   Stack: (p, ctx) => h("div", { class: "r-stack" }, kids(p.children, ctx)),

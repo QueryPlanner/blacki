@@ -7,7 +7,7 @@ class Element extends EventTarget {
   children = [];
   style = { removeProperty() {} };
   dataset = {};
-  classList = new Set();
+  classList = new class extends Set { remove(value) { this.delete(value); } }();
   constructor(text = "") { super(); this.textContent = text; }
   append(...nodes) { this.children.push(...nodes); }
   prepend(...nodes) { this.children.unshift(...nodes); }
@@ -93,7 +93,8 @@ const cold = await boot([
   preview([{ date: "2026-12-14", asleep: 450, resting_hr: 60 }, { date: "2026-12-15" }]),
   activity.pending,
 ]);
-assert.match(cold.main.text, /14 Dec.*7\.5.*–.*60.*Loading steps/);
+assert.match(cold.main.text, /7h 30m.*14 Dec.*–.*60.*Loading steps/);
+assert.doesNotMatch(cold.main.text, /goal|No meals|Recorded today|Retry/);
 assert.doesNotMatch(cold.main.text, /15 Dec/);
 assert.equal(cold.requests[1].auth, "Bearer first");
 assert.equal(cold.requests[1].url, "/miniapp/api/page/today");
@@ -117,7 +118,7 @@ assert.match(switched.main.text, /Viewed health/);
 
 const empty = waitForRequest();
 const revoked = await boot([preview([]), empty.pending, response({ token: "new" }), response({}, 401)]);
-assert.match(revoked.main.text, /No recent recovery/);
+assert.match(revoked.main.text, /No reading/);
 empty.resolve(response({}, 401));
 await tick();
 assert.equal(revoked.requests.length, 4);
@@ -128,3 +129,83 @@ assert.equal(revoked.topnav.text + revoked.tabbar.text, "");
 const denied = await boot([response({ error: "Access denied" }, 403)]);
 assert.match(denied.main.text, /Access denied/);
 assert.equal(denied.requests.length, 1);
+
+// Match the current day in Blacki's timezone even if the phone has a different
+// calendar date. Each recovery metric may come from a different day.
+const date = "2026-12-15";
+const today = ({ day = {}, meal, goals = {}, status = "ok" } = {}) => ({
+  ...page("today"), local_date: date,
+  data: {
+    days: { status, rows: status === "ok" ? [
+      { date: "2026-12-14", asleep: 441, hrv: 42, steps: 12345 },
+      { date, resting_hr: 55, ...day },
+    ] : [] },
+    food: { status: "ok", rows: [
+      { date: "2026-12-14", protein: 190, kcal: 2500 },
+      ...(meal ? [{ date, ...meal }] : []),
+    ] },
+    targets: { status: "ok", rows: [goals] },
+  },
+});
+const all = node => [node, ...node.children.flatMap(all)];
+const find = (view, name) => all(view.main).find(node => node.className === name);
+const goals = { steps: 8000, protein_g: 100, calories_kcal: 1800, sleep_minutes: 480 };
+const meal = { protein: 85, kcal: 1850 };
+const dashboard = await boot([initial(today({ meal, goals, day: { steps: 0 } })), response(page("food"))]);
+assert.equal(dashboard.requests.length, 1);
+assert.match(dashboard.main.text, /Today.*15 Dec.*7h 21m.*14 Dec.*42.*14 Dec.*55.*15 Dec/);
+assert.match(dashboard.main.text, /15 g short.*Steps.*0.*8,000.*Sleep.*–.*8h 0m.*85 g.*100 g.*1,850 kcal.*1,800 kcal/);
+const meters = all(dashboard.main).filter(node => node.max);
+assert.deepEqual(meters.map(m => [m.value, m.max]), [[0, 8000], [85, 100], [1800, 1800]]);
+assert.deepEqual(find(dashboard, "today-links").children.map(a => a.href), ["#page/health", "#page/training"]);
+location.hash = find(dashboard, "today-next").href;
+window.dispatchEvent(new Event("hashchange"));
+await tick();
+assert.equal(dashboard.requests[1].url, "/miniapp/api/page/food");
+assert.match(dashboard.main.text, /Viewed food/);
+
+const gap = await boot([initial(today({ goals }))]);
+assert.match(gap.main.text, /No meals logged today.*Steps.*–.*Protein.*–/);
+assert.doesNotMatch(gap.main.text, /190 g|2,500|12,345|short|below/);
+assert.equal(all(gap.main).filter(n => n.max).length, 0);
+const blank = await boot([initial(today({ meal: { protein: null, kcal: 0 }, goals: { steps: -1, protein_g: 0 } }))]);
+assert.match(blank.main.text, /Choose food targets.*Protein.*–.*Calories.*–/);
+assert.doesNotMatch(blank.main.text, /140|0 kcal|0 g|No meals logged/);
+for (const [options, expected] of [
+  [{ day: { asleep: 445 }, goals, meal }, /35m below/],
+  [{ day: { steps: 7100 }, goals, meal: { protein: 100 } }, /900 steps/],
+  [{ day: { steps: 8000 }, goals, meal: { protein: 100 } }, /Review this week/],
+  [{ status: "not_connected" }, /connect_health/],
+  [{ status: "archive_consent_required" }, /connect_health/],
+]) {
+  assert.match((await boot([initial(today(options))])).main.text, expected);
+}
+const failed = await boot([initial(today({ status: "unavailable" })), response(today({ meal }))]);
+assert.match(failed.main.text, /Retry loading/);
+assert.doesNotMatch(failed.main.text, /No meals/);
+find(failed, "today-next").dispatchEvent(new Event("click"));
+await tick();
+assert.equal(failed.requests[1].url, "/miniapp/api/page/today");
+assert.match(failed.main.text, /Choose food targets/);
+
+// Moving the goal slider or rejecting a save must never invent a stored target.
+const editable = today({ meal });
+editable.ir.vars = { goal: { value: 140 } };
+editable.ir.root.props.children.push(
+  { type: "Slider", props: { var: "goal", label: "Preview", min: 60, max: 240 } },
+  { type: "Button", props: { label: "Save goal", action: { a: "SaveTarget", args: { kind: "protein_g", value: { k: "var", n: "goal" } } } } },
+);
+const editor = await boot([initial(editable), response({ error: "Save failed" }, 400), response({ message: "Saved" })]);
+const slider = all(editor.main).find(node => node.type === "range");
+slider.value = "120";
+slider.dispatchEvent(new Event("input"));
+assert.equal(editor.requests.length, 1);
+const save = all(editor.main).find(node => node.type === "button");
+save.dispatchEvent(new Event("click"));
+await tick();
+assert.match(editor.main.text, /Choose food targets/);
+save.dispatchEvent(new Event("click"));
+await tick();
+assert.deepEqual(editor.requests[2].body.args, { kind: "protein_g", value: 120 });
+assert.match(editor.main.text, /35 g short.*85 g.*120 g/);
+assert.equal(editor.requests.length, 3);
