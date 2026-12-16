@@ -584,118 +584,60 @@ async def test_session_labels_and_native_sanitization(
     assert req_et.contents == [empty_turn]
 
 
-async def test_private_history_keeps_recent_tool_chains_and_old_corrections() -> None:
+@pytest.mark.parametrize("with_summary", [False, True])
+async def test_private_telegram_appends_to_the_previous_openai_input(
+    with_summary: bool,
+) -> None:
+    """Aging a tool turn must not rewrite the cached input or its instructions."""
     from blacki.models.openai.request import build_responses_request
+
+    context = await _callback_context()
+    context.session.state["telegram_chat_type"] = "private"
+    plugin = TelegramModelOverridePlugin(root_is_openai=True)
 
     def text(role: str, value: str) -> types.Content:
         return types.Content(role=role, parts=[types.Part(text=value)])
 
-    call = types.Content(
-        role="model",
-        parts=[types.Part.from_function_call(name="lookup", args={"key": "one"})],
-    )
-    response = types.Content(
-        role="user",
-        parts=[
-            types.Part.from_function_response(
-                name="lookup", response={"large": "x" * 100_000}
-            )
-        ],
-    )
-    recent = [
-        text("user", "one"),
-        text("model", "done"),
-        text("user", "two"),
-        text("model", "ok"),
-        text("user", "check"),
-        call,
-        response,
-    ]
-    summary = text("model", "ADK summary")
-    correction = types.Content(
-        role="model",
-        parts=[
-            types.Part(text="reasoning", thought=True),
-            types.Part(
-                text="progress",
-                part_metadata=item_metadata(
-                    "gpt-6-luna", {"type": "message", "phase": "commentary"}
-                ),
-            ),
-            types.Part(text="Corrected time"),
-        ],
-    )
-    request = LlmRequest(
-        model="gpt-6-luna",
-        contents=[
-            summary,
-            text("user", "retired"),
-            text("model", "earlier"),
-            text("user", "x" * 49000),
-            text("model", "over budget"),
+    history = [text("model", "ADK summary")] if with_summary else []
+    parts = _model_turn_with_stored_items().parts
+    assert parts is not None
+    history.extend(
+        [
+            text("user", "Look up lunch"),
+            types.Content(role="model", parts=parts[:2]),
             types.Content(
                 role="user",
-                parts=[types.Part.from_bytes(data=b"old", mime_type="image/png")],
+                parts=[
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id=_CALL_ID, name="list_meals", response={"items": ["soup"]}
+                        )
+                    )
+                ],
             ),
-            text("model", "old upload"),
-            text("user", "unfinished"),
-            call,
-            text("user", "no reply"),
-            call,
-            response,
-            text("user", "change time"),
-            call,
-            response,
-            correction,
-            *recent,
-        ],
-        config=types.GenerateContentConfig(system_instruction="Keep rules"),
+        ]
     )
-    original = request.model_copy(deep=True)
-    plugin = TelegramModelOverridePlugin(root_is_openai=True)
-    context = await _callback_context()
-    await _run_plugin(plugin, request, context=context)
-    assert request.contents == original.contents
-    context.session.state["telegram_chat_type"] = "private"
-    await _run_plugin(plugin, request, context=context)
-    assert request.contents == [
-        summary,
-        text("user", "change time"),
-        text("model", "Corrected time"),
-        *recent,
-    ]
-    assert "Keep rules" in str(request.config.system_instruction)
-    assert "history search" in str(request.config.system_instruction)
-    assert len(original.contents) > len(request.contents)
-    assert correction.parts and len(correction.parts) == 3
-    inputs = build_responses_request(request, model="gpt-6-luna").input
-    assert [i["type"] for i in inputs if i.get("type", "").startswith("function")] == [
-        "function_call",
-        "function_call_output",
-    ]
-    assert len(str(inputs)) < len(str(original.contents))
-
-
-async def test_short_private_history_is_verbatim() -> None:
-    context = await _callback_context()
-    context.session.state["telegram_chat_type"] = "private"
-    parts = [types.Content(role="user", parts=[types.Part(text="current")])]
-    request = LlmRequest(model="gpt-6-luna", contents=parts)
-    await _run_plugin(
-        TelegramModelOverridePlugin(root_is_openai=True), request, context=context
-    )
-    assert request.contents == parts
-    assert request.config.system_instruction is None
-
-
-def test_history_keeps_all_small_dialogue_pairs_in_order() -> None:
-    from blacki.runtime.history import select_telegram_history
-
-    exchange = [
-        types.Content(role=role, parts=[types.Part(text=f"{role} {n}")])
-        for n in range(12)
-        for role in ("user", "model")
-    ]
-    request = LlmRequest(contents=exchange)
-    select_telegram_history(request)
-    assert request.contents == exchange
+    previous: list[dict[str, Any]] = []
+    for turn in range(7):
+        request = LlmRequest(
+            model=_MODEL,
+            contents=history.copy(),
+            config=types.GenerateContentConfig(system_instruction="Fixed rules"),
+        )
+        await _run_plugin(plugin, request, context=context)
+        wire = build_responses_request(request, model=_MODEL)
+        assert wire.store is False
+        assert wire.instructions == "Fixed rules"
+        assert wire.input[: len(previous)] == previous
+        assert len(wire.input) == len(previous) + (2 if turn else 4 + int(with_summary))
+        if not turn:
+            assert wire.input[-3:-1] == [_REASONING_ITEM, _FUNCTION_CALL_ITEM]
+            assert wire.input[-1]["call_id"] == _CALL_ID
+            assert "soup" in wire.input[-1]["output"]
+        previous = wire.input
+        history.append(
+            types.Content(role="model", parts=parts[2:])
+            if not turn
+            else text("model", f"Answer {turn}")
+        )
+        history.append(text("user", "x" * 49_000 if turn == 1 else f"Question {turn}"))

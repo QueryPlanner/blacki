@@ -48,7 +48,7 @@ class RecordingSummarizer(BaseEventsSummarizer):
         )
 
 
-def _conversation_event(index: int) -> Event:
+def _conversation_event(index: int, *, tokens: int = 200_000) -> Event:
     return Event(
         author="blacki",
         invocation_id=f"invocation-{index}",
@@ -58,7 +58,7 @@ def _conversation_event(index: int) -> Event:
             parts=[types.Part.from_text(text=f"Conversation event {index}")],
         ),
         usage_metadata=types.GenerateContentResponseUsageMetadata(
-            prompt_token_count=200_000
+            prompt_token_count=tokens
         ),
     )
 
@@ -159,6 +159,18 @@ def _responses_payload(output: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def test_only_telegram_openai_uses_the_smaller_budget() -> None:
+    native = LlmAgent(name="blacki", model="gemini-2.5-flash")
+    root = OpenAIResponsesLlm(model="gpt-6-luna", api_key="test-key")
+    for application in (
+        create_app(native, for_telegram=True),
+        create_app(LlmAgent(name="blacki", model=root)),
+    ):
+        config = application.events_compaction_config
+        assert config is not None
+        assert config.token_threshold == 200_000
+
+
 async def test_openai_compaction_stores_message_text_and_asks_for_low_effort(
     tmp_path: Path,
 ) -> None:
@@ -167,6 +179,8 @@ async def test_openai_compaction_stores_message_text_and_asks_for_low_effort(
 
     def handle(request: httpx.Request) -> httpx.Response:
         bodies.append(json.loads(request.content))
+        if len(bodies) == 1:
+            return httpx.Response(503, json={"error": {"message": "Unavailable"}})
         return httpx.Response(
             200, json=_responses_payload([REASONING_ITEM, MESSAGE_ITEM])
         )
@@ -181,15 +195,19 @@ async def test_openai_compaction_stores_message_text_and_asks_for_low_effort(
         )
 
     root = OpenAIResponsesLlm(
-        model="gpt-6-luna", api_key="test-key", client_factory=client_factory
+        model="gpt-6-luna",
+        api_key="test-key",
+        client_factory=client_factory,
+        max_retries=0,
     )
     agent = LlmAgent(name="blacki", model=root)
-    composed = create_app(agent)
+    composed = create_app(agent, for_telegram=True)
     config = composed.events_compaction_config
     assert config is not None
     assert isinstance(config.summarizer, OpenAIEventsSummarizer)
     retention_size = config.event_retention_size
-    assert retention_size is not None
+    assert retention_size == 8
+    assert config.token_threshold == 80_000
 
     user_id = "compaction-openai-user"
     session_id = "compaction-openai-session"
@@ -201,12 +219,36 @@ async def test_openai_compaction_stores_message_text_and_asks_for_low_effort(
         for index in range(retention_size + 1):
             await service.append_event(
                 session=session,
-                event=_conversation_event(index),
+                event=_conversation_event(index, tokens=79_999),
             )
+
+        assert not await _run_compaction_for_token_threshold_config(
+            config=config,
+            session=session,
+            session_service=service,
+            agent=agent,
+            agent_name="blacki",
+        )
+        assert not bodies
+        await service.append_event(
+            session=session,
+            event=_conversation_event(retention_size + 1, tokens=80_000),
+        )
+        # A failed summary must leave the completed turn and its history intact.
+        assert not await _run_compaction_for_token_threshold_config(
+            config=config,
+            session=session,
+            session_service=service,
+            agent=agent,
+            agent_name="blacki",
+        )
+        assert len(bodies) == 1
         hydrated_session = await service.get_session(
             app_name=composed.name, user_id=user_id, session_id=session_id
         )
         assert hydrated_session is not None
+        assert len(hydrated_session.events) == retention_size + 2
+        assert all(e.actions.compaction is None for e in hydrated_session.events)
 
         compacted = await _run_compaction_for_token_threshold_config(
             config=config,
@@ -217,7 +259,8 @@ async def test_openai_compaction_stores_message_text_and_asks_for_low_effort(
         )
 
         assert compacted is True
-        [body] = bodies
+        failed_body, body = bodies
+        assert failed_body == body
         assert body["reasoning"] == {"effort": "low", "summary": "auto"}
         assert body["store"] is False
 

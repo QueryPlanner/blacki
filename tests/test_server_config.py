@@ -255,7 +255,7 @@ async def test_start_telegram_bot_starts_polling_and_tolerates_scheduler_failure
     server._container = None
     assert server._telegram_bot is bot
     create_agent.assert_called_once_with(include_user_scoped_tools=True)
-    create_app.assert_called_once_with(telegram_agent)
+    create_app.assert_called_once_with(telegram_agent, for_telegram=True)
     create_runtime.assert_called_once_with(server.env, agent_app=telegram_app)
     bot.start_polling.assert_awaited_once()
     start_scheduler.assert_awaited_once()

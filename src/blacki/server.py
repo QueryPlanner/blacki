@@ -190,7 +190,9 @@ async def _start_telegram_bot() -> None:
                 "TELEGRAM_ACCESS_CODE": env.telegram_access_code,
             }
         )
-        telegram_app = create_app(create_agent(include_user_scoped_tools=True))
+        telegram_app = create_app(
+            create_agent(include_user_scoped_tools=True), for_telegram=True
+        )
         adk_runtime = create_adk_runtime(env, agent_app=telegram_app)
         inbox = None
         tasks = None
