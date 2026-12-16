@@ -27,6 +27,7 @@ from blacki.container import AppContainer
 from blacki.core.identity import health_user_id_for_telegram_user
 from blacki.core.timezone import get_app_timezone, now_utc
 from blacki.features.health.config import GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION
+from blacki.features.health.normalize import _duration_seconds, _interval_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +90,12 @@ _S = SourceSpec
 SOURCES: dict[str, SourceSpec] = {
     s.name: s
     for s in (
+        _S(
+            "health.history",
+            "60 calendar days through today, with gaps left empty.",
+            {},
+            ("date", "hrv", "resting_hr", "asleep", "steps"),
+        ),
         _S(
             "health.days",
             "One row per day: sleep, heart and steps together.",
@@ -300,8 +307,9 @@ class SourceContext:
 
     async def defer_activity(self) -> bool:
         """Check the current revisions without starting either large scan."""
-        await _archive(self, "steps", "exercise", cached_only=True)
-        if self._archive_status is not None or self._archive.keys() >= _ACTIVITY:
+        streams = ("steps",) if self.page_id == "health" else ("steps", "exercise")
+        await _archive(self, *streams, cached_only=True)
+        if self._archive_status is not None or self._archive.keys() >= set(streams):
             return False
         # health.days will still return the dated sleep and heart metrics.
         self.preview_only = True
@@ -356,8 +364,25 @@ def _latest_records(
         except json.JSONDecodeError:
             continue
         if stream == "exercise" and "tcx" not in inner:
+            # Keep a fresh exercise available until its TCX export arrives.
+            if isinstance(inner.get("exercise"), dict) and inner.get("name"):
+                native = "native:" + str(inner["name"])
+                if native not in seen:
+                    seen.add(native)
+                    yield inner
             continue
-        key = str(inner.get("name") or inner.get("exercise") or digest)
+        key = str(
+            inner.get("name")
+            or inner.get("dataPointName")
+            or inner.get("exercise")
+            or digest
+        )
+        if stream == "steps" and key == digest and inner.get("dataSource"):
+            # A corrected sample without a provider ID should replace its
+            # earlier value only for the exact same source and interval.
+            interval = (inner.get("steps") or {}).get("interval")
+            if interval:
+                key = str((inner["dataSource"], interval))
         if key not in seen:
             seen.add(key)
             yield inner
@@ -536,7 +561,9 @@ def _sleep_nights(
             except (KeyError, ValueError):
                 continue
             stages[str(st.get("type", "UNKNOWN"))] += mins
-        asleep = sum(v for k, v in stages.items() if k != "AWAKE")
+        asleep = _num((sleep.get("summary") or {}).get("minutesAsleep"))
+        if asleep is None:
+            asleep = sum(v for k, v in stages.items() if k != "AWAKE")
         if not asleep or (night in nights and nights[night]["asleep"] >= asleep):
             continue
         nights[night] = {
@@ -556,7 +583,12 @@ def _tcx_sessions(
     records: Iterable[dict[str, Any]], first: date, last: date
 ) -> list[dict[str, Any]]:
     sessions = []
+    native = {}
+    exported = set()
     for rec in records:
+        if isinstance(rec.get("exercise"), dict):
+            native[rec["name"]] = rec["exercise"]
+            continue
         tcx = str(rec.get("tcx") or "")
         if not (ident := re.search(r"<Id>([^<]+)</Id>", tcx)):
             continue
@@ -566,6 +598,7 @@ def _tcx_sessions(
             continue
         if not first <= start.date() <= last:
             continue
+        exported.add(rec.get("exercise"))
         sport = re.search(r'Sport="([^"]+)"', tcx)
         secs = sum(float(x) for x in re.findall(r"<TotalTimeSeconds>([^<]+)<", tcx))
         kcal = sum(int(x) for x in re.findall(r"<Calories>(\d+)<", tcx))
@@ -587,6 +620,30 @@ def _tcx_sessions(
                 "source": "tracker",
             }
         )
+    for key, activity in native.items():
+        if key in exported:
+            continue
+        iv = activity.get("interval") or {}
+        try:
+            start = _local(iv["startTime"], iv.get("startUtcOffset"))
+        except (ValueError, KeyError):
+            continue
+        duration = _duration_seconds(activity.get("activeDuration"))
+        if duration is None:
+            duration = _interval_seconds(iv)
+        if duration is not None and first <= start.date() <= last:
+            summary = activity.get("metricsSummary") or {}
+            sessions.append(
+                {
+                    "date": start.date().isoformat(),
+                    "time": start.strftime("%H:%M"),
+                    "name": "Workout",
+                    "minutes": round(duration / 60),
+                    "kcal": _num(summary.get("caloriesKcal")),
+                    "km": None,
+                    "source": "tracker",
+                }
+            )
     sessions.reverse()
     return sessions
 
@@ -628,6 +685,18 @@ async def _health_sleep(ctx: SourceContext, params: dict[str, Any]) -> dict[str,
 
 
 async def _health_days(ctx: SourceContext, params: dict[str, Any]) -> dict[str, Any]:
+    return await _calendar_days(ctx, params["days"], history=False)
+
+
+async def _health_history(ctx: SourceContext, params: dict[str, Any]) -> dict[str, Any]:
+    return await _calendar_days(ctx, 60, history=True)
+
+
+async def _calendar_days(
+    ctx: SourceContext, days: int, *, history: bool
+) -> dict[str, Any]:
+    # Preserve a slot for every calendar date, even when a stream has gaps.
+    # Health comparisons need neither meal records nor detailed sleep stages.
     streams = (
         "daily-heart-rate-variability",
         "daily-resting-heart-rate",
@@ -636,34 +705,34 @@ async def _health_days(ctx: SourceContext, params: dict[str, Any]) -> dict[str, 
     )
     if (data := await _archive(ctx, *streams)) is None:
         return _archive_not_ready(ctx)
-    start, _ = _window(params["days"])
+    start, _ = _window(days)
     hrv = _daily_values(data[streams[0]], *_DAILY["hrv"][1:])
     rhr = _daily_values(data[streams[1]], *_DAILY["resting_hr"][1:])
     nights = {r["date"]: r for r in data["sleep"]}
     steps = {date.fromisoformat(r["date"]): r["value"] for r in data["steps"]}
     food = {}
-    if not ctx.preview_only:
+    if not history and not ctx.preview_only:
         food = {
             r["date"]: r["kcal"]
-            for r in (await _food_days(ctx, {"days": params["days"]}))["rows"]
+            for r in (await _food_days(ctx, {"days": days}))["rows"]
         }
     rows = []
-    for i in range(params["days"]):
+    for i in range(days):
         day = start + timedelta(days=i)
         iso = day.isoformat()
         night = nights.get(iso) or {}
-        rows.append(
-            {
-                "date": iso,
-                "hrv": hrv.get(day),
-                "resting_hr": rhr.get(day),
-                "asleep": night.get("asleep"),
-                "deep": night.get("deep"),
-                "rem": night.get("rem"),
-                "steps": steps.get(day),
-                "kcal_in": food.get(iso),
-            }
-        )
+        row = {
+            "date": iso,
+            "hrv": hrv.get(day),
+            "resting_hr": rhr.get(day),
+            "asleep": night.get("asleep"),
+            "steps": steps.get(day),
+        }
+        if not history:
+            row.update(
+                deep=night.get("deep"), rem=night.get("rem"), kcal_in=food.get(iso)
+            )
+        rows.append(row)
     return _ok(rows)
 
 
@@ -877,7 +946,7 @@ async def _training_weekly(
         if (key := (d - timedelta(days=d.weekday())).isoformat()) in totals:
             totals[key]["minutes"] += s["minutes"]
             totals[key]["sessions"] += 1
-            totals[key]["kcal"] += s["kcal"]
+            totals[key]["kcal"] += s["kcal"] or 0
     return _ok([{"week": k, **v} for k, v in sorted(totals.items())])
 
 
@@ -937,6 +1006,7 @@ async def _cards(
 
 
 RESOLVERS: dict[str, Resolver] = {
+    "health.history": _health_history,
     "health.days": _health_days,
     "health.sleep": _health_sleep,
     "health.daily": _health_daily,

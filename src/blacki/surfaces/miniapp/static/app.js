@@ -88,9 +88,10 @@ const ui = {
 const PRIMARY = ["today", "health", "food", "training", "foryou"];
 function drawNav(current) {
   const link = (p) => h("a", { href: `#page/${p.id}`, "aria-current": p.id === current ? "page" : null }, p.title);
-  topnav.replaceChildren(...pages.map(link));
+  topnav.replaceChildren(...pages.map(link),
+    h("a", { href: "#sources", onclick: e => { e.preventDefault(); openSources(); } }, "Data sources"));
   const primary = PRIMARY.map((id) => pages.find((p) => p.id === id)).filter(Boolean);
-  const moreActive = !PRIMARY.includes(current);
+  const moreActive = current !== "#control" && !PRIMARY.includes(current);
   const more = h("a", { href: "#more", "aria-current": moreActive ? "page" : null, onclick: (e) => { e.preventDefault(); openMore(); } }, "More");
   tabbar.replaceChildren(...primary.map((p) => { const a = link(p); a.textContent = p.id === "foryou" ? "For you" : p.title; return a; }), more);
 }
@@ -99,6 +100,7 @@ function openMore() {
   const extra = pages.filter((p) => !PRIMARY.includes(p.id));
   sheet("More", [
     h("div", { class: "rows" }, extra.map((p) => h("a", { class: "row-item link-row", href: `#page/${p.id}`, onclick: () => closeSheet() }, h("i", { class: "key" }), h("div", {}, h("b", {}, p.title), h("small", {}, p.kind === "builtin" ? "Built in" : "Made by Blacki")), h("span", { class: "num" }, "›")))),
+    h("button", { class: "btn ghost", type: "button", onclick: openSources }, "Data sources"),
     h("button", { class: "btn", type: "button", onclick: () => { closeSheet(); openThemes(); } }, "Theme"),
   ]);
 }
@@ -114,6 +116,26 @@ function sheet(title, content) {
   return d;
 }
 function closeSheet() { if (openSheet) openSheet.close(); }
+
+async function openSources() {
+  const status = h("p", { class: "note", role: "status" }, "Checking local records…");
+  const rows = h("div", { class: "rows" });
+  const again = h("button", { class: "btn ghost", type: "button", onclick: openSources }, "Check again");
+  again.disabled = true;
+  const dialog = sheet("Data sources", [status, rows, again]);
+  try {
+    const result = await call("GET", "sources");
+    if (openSheet !== dialog) return;
+    status.textContent = `Checked ${result.checked}. Local records only. No provider was contacted.`;
+    rows.replaceChildren(...result.sources.map(source =>
+      h("div", { class: "row-item" }, h("i", { class: "key" }),
+        h("div", {}, h("b", {}, source.name), source.state, h("small", {}, source.detail)))));
+  } catch {
+    status.textContent = "Couldn’t check your data sources. Try again.";
+  } finally {
+    again.disabled = false;
+  }
+}
 
 function openThemes() {
   const note = h("p", { class: "gen" });
@@ -344,6 +366,15 @@ function showPreview(page) {
   performance.mark?.("blacki:preview");
 }
 
+function showHealthPreview(page) {
+  const week = page.data.days.rows.slice(-8, -1);
+  const count = field => week.filter(d => Number.isFinite(d[field])).length;
+  main.replaceChildren(h("div", { class: "wrap page-head preview" }, h("h1", {}, "Health"),
+    week.length > 0 && h("p", {}, `${shortDate(week[0].date)}–${shortDate(week.at(-1).date)} · Sleep ${count("asleep")}/7 · Resting heart rate ${count("resting_hr")}/7`),
+    h("p", { class: "note", role: "status" }, "Loading steps and trend comparisons…")));
+  performance.mark?.("blacki:preview");
+}
+
 function showPage(page, preserveScroll) {
   const ctx = new RenderContext({ ir: page.ir, data: page.data, kind: page.kind, pageId: page.id, api, ui });
   if (ctx.builtin && page.id === "today" && page.local_date) {
@@ -376,7 +407,7 @@ function showCard(card) {
 
 function currentPath() {
   const path = location.hash.slice(1);
-  return /^(page\/[a-z][a-z0-9-]{1,31}|card\/[A-Za-z0-9_-]{1,40})$/.test(path) ? path : "page/today";
+  return /^(control|page\/[a-z][a-z0-9-]{1,31}|card\/[A-Za-z0-9_-]{1,40})$/.test(path) ? path : "page/today";
 }
 
 let navigation = 0;
@@ -384,19 +415,26 @@ async function route(initial) {
   const visit = ++navigation;
   const path = currentPath();
   const [kind, id] = path.split("/");
-  drawNav(kind === "card" ? "foryou" : id);
+  drawNav(kind === "control" ? "#control" : kind === "card" ? "foryou" : id);
   if (tg?.BackButton) {
     path === "page/today" ? tg.BackButton.hide() : tg.BackButton.show();
   }
   try {
     if (initial?.error) throw new Error(initial.error);
     if (!initial?.item) main.replaceChildren(h("div", { class: "wrap loading" }, h("p", { class: "note" }, "Loading…")));
-    const deferred = path === "page/today" && initial?.item?.deferred;
-    if (deferred) showPreview(initial.item);
-    const item = deferred || !initial?.item ? await call("GET", path) : initial.item;
+    const deferred = kind === "page" && initial?.item?.deferred;
+    if (deferred && id === "health") showHealthPreview(initial.item);
+    else if (deferred) showPreview(initial.item);
+    const [item, controls] = await Promise.all([
+      deferred || !initial?.item ? call("GET", path) : initial.item,
+      kind === "control" ? import("./control.js") : null,
+    ]);
     // A slow older request must never overwrite a newer tab or reload.
     if (visit !== navigation) return;
-    if (kind === "card") showCard(item);
+    if (controls) {
+      main.replaceChildren(controls.renderControl(item, ui));
+      window.scrollTo(0, 0);
+    } else if (kind === "card") showCard(item);
     else showPage(item, deferred);
     if (visit === 1) performance.mark?.("blacki:first-view");
   } catch (err) {

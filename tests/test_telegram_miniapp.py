@@ -6,17 +6,26 @@ import asyncio
 import hashlib
 import logging
 from collections.abc import Iterator
+from pathlib import Path
 from typing import cast
 from unittest.mock import MagicMock, create_autospec
 
 import pytest
 
+from blacki.container import AppContainer
+from blacki.features.gmail.config import GmailConfig
+from blacki.features.gmail.oauth import GmailOAuthService
+from blacki.features.health.config import GoogleHealthConfig
+from blacki.features.health.service import GoogleHealthService
+from blacki.features.wiki.storage import WikiStore
 from blacki.runtime.adk import AdkRuntime
+from blacki.surfaces.miniapp.freshness import SourceSettings
 from blacki.surfaces.miniapp.service import hooks
 from blacki.surfaces.telegram import TelegramConfig
 from blacki.surfaces.telegram.access import TelegramAccessStorage
 from blacki.surfaces.telegram.api import TelegramApiClient
 from blacki.surfaces.telegram.bot import TelegramBot
+from blacki.surfaces.telegram.tasks import Tasks
 from blacki.surfaces.telegram.types import ChatType, Message
 
 LAUNCH_URL = "https://app.example.test/miniapp/"
@@ -25,9 +34,19 @@ ACCESS_CODE = "open-sesame"
 
 @pytest.fixture(autouse=True)
 def restore_miniapp_hooks() -> Iterator[None]:
-    orig_auth, orig_prompt = hooks.authorize, hooks.send_prompt
+    orig_auth, orig_prompt, orig_id = (
+        hooks.authorize,
+        hooks.send_prompt,
+        hooks.control_bot_id,
+    )
+    original_sources = hooks.source_settings
     yield
-    hooks.authorize, hooks.send_prompt = orig_auth, orig_prompt
+    hooks.authorize, hooks.send_prompt, hooks.control_bot_id = (
+        orig_auth,
+        orig_prompt,
+        orig_id,
+    )
+    hooks.source_settings = original_sources
 
 
 def _message(chat_id: int = 42, command: str = "/app") -> Message:
@@ -71,12 +90,47 @@ async def _drain(bot: TelegramBot) -> None:
         await asyncio.sleep(0)
 
 
+async def test_source_settings_follow_the_running_bot(tmp_path: Path) -> None:
+    bot, _ = _bot()
+    db = await AppContainer.create(tmp_path / "app.db")
+    bot.google_health_service = GoogleHealthService(
+        GoogleHealthConfig("id", "hidden", "", "", sync_interval_hours=5),
+        db.google_health_storage,
+    )
+    bot.gmail_oauth_service = GmailOAuthService(
+        GmailConfig("id", "hidden", "", ""), db.gmail_storage
+    )
+    bot.wiki_store = WikiStore(tmp_path / "wiki.db")
+    try:
+        bot.attach_miniapp(None)
+        assert hooks.source_settings == SourceSettings(5, True, bot.wiki_store.path)
+    finally:
+        await bot.google_health_service.close()
+        await bot.gmail_oauth_service.close()
+        await db.close()
+
+
+async def test_control_center_uses_active_bot_scope(tmp_path: Path) -> None:
+    bot, _ = _bot()
+    container = await AppContainer.create(tmp_path / "control.db")
+    try:
+        bot._tasks = Tasks(container.conn, container.lock)
+        bot.attach_miniapp(None)
+        assert hooks.control_bot_id == bot._bot_id
+        bot._tasks = None
+        bot.attach_miniapp(None)
+        assert hooks.control_bot_id is None
+    finally:
+        await container.close()
+
+
 async def test_attach_and_menu_button(caplog: pytest.LogCaptureFixture) -> None:
     bot, api = _bot()
     bot.attach_miniapp(None)
     await _drain(bot)
     assert hooks.authorize == bot.miniapp_user_authorized
     assert hooks.send_prompt == bot.submit_miniapp_prompt
+    assert hooks.source_settings == SourceSettings()
     api.set_chat_menu_button.assert_not_awaited()
 
     bot.attach_miniapp(LAUNCH_URL)

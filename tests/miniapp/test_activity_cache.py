@@ -171,6 +171,73 @@ async def test_relink_during_worker_read_discards_snapshot(
     assert not ctx._archive
 
 
+async def test_health_history_windows_preview_and_privacy(
+    live_app: MiniAppService, user: MiniAppUser
+) -> None:
+    app = live_app
+    await _link(app, user, "fitbit")
+    today = _today()
+    yesterday = today - timedelta(days=1)
+    await seed_meal(app.container.conn, user.chat_user_id, yesterday.isoformat())
+    await _ingest(
+        app, user, "steps", [_steps(yesterday, 0), _steps(today, 99, "today")]
+    )
+    await _ingest(app, user, "sleep", [_sleep(yesterday, "private-record")])
+    await _ingest(
+        app,
+        user,
+        "daily-resting-heart-rate",
+        [
+            {
+                "dailyRestingHeartRate": {
+                    "date": {
+                        "year": yesterday.year,
+                        "month": yesterday.month,
+                        "day": yesterday.day,
+                    },
+                    "beatsPerMinute": 59,
+                }
+            }
+        ],
+    )
+    # A direct link to Health must not wait for the cold activity scan.
+    with app._projections._lock:
+        async with asyncio.timeout(5):
+            preview = await app.load_initial(user, "health")
+    assert preview["deferred"] is True
+    assert set(preview["data"]) == {"days"}
+    assert preview["data"]["days"]["rows"][-2]["asleep"] == 360
+    assert preview["data"]["days"]["rows"][-2]["steps"] is None
+    full = await app.load(user, "health")
+    assert full["ir"]["queries"]["days"]["source"] == "health.history"
+    rows = full["data"]["days"]["rows"]
+    assert [row["date"] for row in rows] == [
+        (today - timedelta(days=i)).isoformat() for i in range(59, -1, -1)
+    ]
+    assert rows[-3]["steps"] is None and rows[-1]["steps"] == 99
+    assert rows[-2] == {
+        "date": yesterday.isoformat(),
+        "asleep": 360,
+        "steps": 0,
+        "resting_hr": 59,
+        "hrv": None,
+    }
+    assert "private-record" not in repr(full)
+    assert "kcal_in" not in repr(full)
+    assert await app.load_initial(user, "health") == full
+    assert (await app.load(MiniAppUser(777), "health"))["data"]["days"] == {
+        "status": "not_connected",
+        "rows": [],
+    }
+    await app.container.google_health_storage.mark_reauthorization_required(
+        user.chat_user_id
+    )
+    assert (await app.load_initial(user, "health"))["data"]["days"] == {
+        "status": "reauthorization_required",
+        "rows": [],
+    }
+
+
 async def test_today_preview_refresh_and_disconnect(
     live_app: MiniAppService, user: MiniAppUser
 ) -> None:

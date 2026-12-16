@@ -15,7 +15,7 @@ class Element extends EventTarget {
   setAttribute(key, value) { this[key] = value; }
   showModal() { this.open = true; }
   close() { this.open = false; this.dispatchEvent(new Event("close")); }
-  remove() { document.body.children = document.body.children.filter(c => c !== this); }
+  remove() { document.body.children = document.body.children.filter(node => node !== this); }
   get text() { return this.textContent + this.children.map(c => c.text).join(" "); }
 }
 globalThis.Node = Element;
@@ -91,6 +91,70 @@ assert.deepEqual(legacy.requests.map(r => r.url), ["/miniapp/api/session", "/min
 assert.equal(legacy.requests[0].body.dev, true);
 assert.match(legacy.main.text, /Viewed today/);
 
+// Health uses the server's calendar dates, including empty days. Neither an
+// incomplete today nor a missing reading should affect a comparison.
+const historyRows = Array.from({ length: 60 }, (_, i) => {
+  const ago = 59 - i;
+  const date = new Date(Date.UTC(2027, 0, 10 - ago)).toISOString().slice(0, 10);
+  if (!ago) return { date, steps: 99999, resting_hr: 200, asleep: 40, hrv: 999 };
+  if (ago > 14) return { date };
+  return {
+    date, asleep: ago <= 7 ? 450 : 420,
+    steps: ago === 1 ? 0 : ago === 2 ? null : ago <= 7 ? 6000 : 7000,
+    resting_hr: 60, hrv: ago < 4 ? 40.5 : null,
+  };
+});
+const health = (rows, status = "ok") => ({
+  ...page("health"), data: { days: { rows, status } },
+  ir: { root: { type: "HealthTrends", props: { data: "days" } } },
+});
+const healthPath = { hash: "#page/health" };
+const delayedHealth = waitForRequest();
+const trends = await boot([
+  initial({ ...health(historyRows), deferred: true }), delayedHealth.pending,
+], healthPath);
+assert.match(trends.main.text, /Health.*3 Jan–9 Jan.*Sleep 7\/7.*Loading steps/);
+assert.equal(trends.requests[1].url, "/miniapp/api/page/health");
+delayedHealth.resolve(response(health(historyRows)));
+await tick();
+assert.match(trends.main.text, /3–9 Jan 2027.*27 Dec 2026–2 Jan 2027/);
+assert.match(trends.main.text, /Time asleep.*\+30 min.*7h 30m.*7\/7 days.*7h 0m/);
+assert.match(trends.main.text, /Steps.*−2,000 steps.*5,000.*6\/7 days.*7,000/);
+assert.match(trends.main.text, /Resting heart rate.*No change.*60 bpm/);
+assert.match(trends.main.text, /Heart rate variability.*Low coverage.*40.5 ms.*3\/7 days.*–.*0\/7 days/);
+assert.doesNotMatch(trends.main.text, /99,999|999 ms|200 bpm|NaN/);
+const [heading, results] = trends.main.children[0].children;
+const [seven, month] = heading.children[1].children;
+assert.equal(seven["aria-pressed"], "true");
+const stepDetail = results.children[2];
+assert.equal(stepDetail.children.length, 1);
+for (const open of [true, false, true]) {
+  stepDetail.open = open;
+  stepDetail.dispatchEvent(new Event("toggle"));
+}
+assert.equal(stepDetail.children.length, 2);
+assert.match(stepDetail.text, /9 Jan 0 2 Jan 7,000 8 Jan – 1 Jan 7,000/);
+assert.equal(stepDetail.children[1].children[1].children.length, 7);
+month.dispatchEvent(new Event("click"));
+assert.equal(month["aria-pressed"], "true");
+assert.equal(seven["aria-pressed"], "false");
+assert.match(results.text, /13 Dec 2026–9 Jan 2027.*15 Nov–12 Dec 2026/);
+assert.match(results.text, /Time asleep.*Low coverage.*7h 15m.*14\/28 days.*0\/28 days/);
+assert.doesNotMatch(results.text, /\+30 min|2,000 steps|No change/);
+assert.equal(trends.requests.length, 2);
+const sparse = await boot([initial(health(historyRows.map(({ date }) => ({ date }))))], healthPath);
+assert.match(sparse.main.text, /No readings.*0\/7 days/);
+assert.doesNotMatch(sparse.main.text, /NaN|0 bpm|0h 0m|No change/);
+const boundary = await boot([initial(health(historyRows.map((row, i) => {
+  const ago = 59 - i;
+  return { ...row, hrv: (ago - 1) % 7 < 4 ? ago <= 7 ? 44.1 : 43.9 : null };
+})))], healthPath);
+assert.match(boundary.main.text, /variability.*\+0.2 ms.*44.1 ms.*4\/7 days.*43.9 ms.*4\/7 days/);
+const unavailable = await boot([initial(health([], "not_connected"))], healthPath);
+assert.match(unavailable.main.text, /connect_health/);
+const missing = await boot([initial({ ...health([]), deferred: true }), response(health([]))], healthPath);
+assert.match(missing.main.text, /Nothing here yet/);
+
 const activity = waitForRequest();
 const cold = await boot([
   preview([{ date: "2026-12-14", asleep: 450, resting_hr: 60 }, { date: "2026-12-15" }]),
@@ -133,6 +197,93 @@ const denied = await boot([response({ error: "Access denied" }, 403)]);
 assert.match(denied.main.text, /Access denied/);
 assert.equal(denied.requests.length, 1);
 
+// Source checks are explicitly opened, including on cold and failed reads.
+const pendingSources = waitForRequest();
+const sourcesView = await boot([
+  initial(page("today")),
+  response({ checked: "10:30", sources: [{ name: "Gmail", state: "On demand", detail: "Linked" }] }),
+  response({ error: "hidden provider message" }, 503),
+  pendingSources.pending,
+  response({}, 403),
+]);
+const activeSheet = () => document.body.children.at(-1);
+const clickSource = element => element.dispatchEvent(new Event("click"));
+clickSource(sourcesView.tabbar.children.find(button => button.text === "More"));
+assert.equal(sourcesView.requests.length, 1);
+const sourceButton = activeSheet().children[1].children.find(button => button.text === "Data sources");
+clickSource(sourceButton);
+assert.match(activeSheet().text, /Checking local records/);
+await tick();
+assert.deepEqual(sourcesView.requests[1], { url: "/miniapp/api/sources", auth: "Bearer first", body: undefined });
+assert.match(activeSheet().text, /Checked 10:30.*Gmail On demand Linked/);
+clickSource(activeSheet().children[1].children.at(-1));
+await tick();
+assert.match(activeSheet().text, /Couldn’t check/);
+assert.doesNotMatch(activeSheet().text, /hidden provider|Linked/);
+const desktopSource = sourcesView.topnav.children.find(item => item.text === "Data sources");
+clickSource(desktopSource);
+const closedSource = activeSheet();
+closedSource.close();
+pendingSources.resolve(response({ checked: "late", sources: [] }));
+await tick();
+assert.doesNotMatch(closedSource.text, /late/);
+clickSource(desktopSource);
+await tick();
+assert.equal(activeSheet(), undefined);
+assert.match(sourcesView.main.text, /Access expired/);
+
+// Agent activity is a private route distinct from a user's page named control.
+const { renderControl } = await import("./static/control.js");
+const activityData = {
+  tasks: [
+    { id: 3, version: 2, status: "active", goal: "Train", decision: "Window?" },
+    { id: 5, version: 1, status: "blocked", goal: "Find ticket", step: "Reconnect" },
+    { id: 6, version: 1, status: "active", goal: "Watch", due: 2000000000, deadline: 2000000120, attempts: 3, budget: 4 },
+  ],
+  skills: [{ source: 11, kind: "spot", version: 2, minutes: 15, checks: 3 }],
+  reminders: [{ message: "<img>Water", recurrence_text: "Daily", trigger_time: "2026-12-16T03:00:00Z", timezone_name: "Asia/Kolkata" }],
+  failures: [{ message: "Walk", state: "failed", trigger_time: "2026-12-15T03:00:00Z" }],
+  deliveries: [{ state: "unknown", total: 1 }],
+};
+const noActivity = { tasks: [], skills: [], reminders: [], failures: [], deliveries: [] };
+const center = await boot([initial(activityData), response(noActivity)], { hash: "#control" });
+assert.equal(center.requests[0].body.initial, "control");
+assert.match(center.main.text, /Agent activity/);
+assert.match(center.main.text, /Window\?/);
+assert.match(center.main.text, /\/task pause 3 v2/);
+assert.match(center.main.text, /\/task resume 5 v1/);
+assert.match(center.main.text, /\/skill show 11/);
+assert.doesNotMatch(center.main.text, /\/skill approve/);
+assert.match(center.main.text, /Next check/);
+assert.match(center.main.text, /Delivery failed/);
+assert.match(center.main.text, /Delivery unconfirmed/);
+assert.match(center.main.text, /<img>Water.*08:30/);
+const all = element => [element, ...element.children.flatMap(all)];
+all(center.main).find(node => node.text === "Refresh" && node.children.length).dispatchEvent(new Event("click"));
+await tick();
+assert.equal(center.requests[1].url, "/miniapp/api/control");
+assert.equal(center.requests[1].auth, "Bearer first");
+assert.match(center.main.text, /No open tasks/);
+assert.doesNotMatch(center.main.text, /Window\?/);
+const personal = await boot([initial(page("control"))], { hash: "#page/control" });
+assert.match(personal.main.text, /Viewed control/);
+
+let copied, feedback;
+const previewCommands = renderControl(activityData, { toast: text => { feedback = text; } });
+const copy = all(previewCommands).find(el => el["aria-label"] === "Copy /skill show 11");
+Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
+  clipboard: { writeText(text) { copied = text; } },
+} });
+copy.dispatchEvent(new Event("click"));
+await tick();
+assert.equal(copied, "/skill show 11");
+assert.match(feedback, /Copied/);
+delete globalThis.navigator;
+copy.dispatchEvent(new Event("click"));
+await tick();
+assert.match(feedback, /Long-press/);
+assert.equal(personal.requests.length, 1);
+
 // Match the current day in Blacki's timezone even if the phone has a different
 // calendar date. Each recovery metric may come from a different day.
 const date = "2026-12-15";
@@ -150,7 +301,6 @@ const today = ({ day = {}, meal, goals = {}, status = "ok" } = {}) => ({
     targets: { status: "ok", rows: [goals] },
   },
 });
-const all = node => [node, ...node.children.flatMap(all)];
 const find = (view, name) => all(view.main).find(node => node.className === name);
 const goals = { steps: 8000, protein_g: 100, calories_kcal: 1800, sleep_minutes: 480 };
 const meal = { protein: 85, kcal: 1850 };
@@ -216,10 +366,10 @@ assert.equal(editor.requests.length, 3);
 // Personal dashboards use navigation metadata, never eagerly load a custom
 // query or submit the user's model request on opening, typing or cancellation.
 const forYou = { ...page("foryou"), kind: "agent", version: 3 };
-const personal = { id: "my-sleep", title: "My <sleep>", kind: "agent", pinned: true };
-const personalPage = { ...page(personal.id), ...personal, version: 4 };
+const sleepDashboard = { id: "my-sleep", title: "My <sleep>", kind: "agent", pinned: true };
+const personalPage = { ...page(sleepDashboard.id), ...sleepDashboard, version: 4 };
 personalPage.ir.queries = { nights: { source: "health.sleep", params: { days: 7 } } };
-const updatedNav = { pages: [...nav.pages, forYou, personal] };
+const updatedNav = { pages: [...nav.pages, forYou, sleepDashboard] };
 const myHome = await boot([
   initial(forYou), response({ message: "Wait a moment" }, 400), response({ message: "Sent" }),
   response({ error: "Refresh failed" }, 500), response(updatedNav), response(personalPage),
@@ -286,7 +436,7 @@ await tick();
 assert.equal(myHome.toast.text, "Try again");
 click(myButton(myHome.main, "Unpin from Today"));
 await tick();
-assert.deepEqual(myHome.requests[7].body, { action: "page.pin", page: personal.id, args: { pinned: false } });
+assert.deepEqual(myHome.requests[7].body, { action: "page.pin", page: sleepDashboard.id, args: { pinned: false } });
 click(myButton(myHome.main, "Pin to Today"));
 await tick();
 assert.equal(myHome.requests[8].body.args.pinned, true);
