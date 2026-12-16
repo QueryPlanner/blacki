@@ -7,6 +7,8 @@ import logging
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
+from blacki.core.timezone import now_utc
+
 from .archive_worker import HealthArchiveWorker
 from .service import GoogleHealthService
 
@@ -28,7 +30,9 @@ class GoogleHealthScheduler:
             return
         self.scheduler.add_job(
             self._sync_all,
-            trigger=IntervalTrigger(hours=self.service.config.sync_interval_hours),
+            # Evaluate the persisted sync time on startup and after restarts.
+            trigger=IntervalTrigger(minutes=15),
+            next_run_time=now_utc(),
             id="google_health_sync",
             name="Synchronize Google Health records",
             replace_existing=True,
@@ -62,7 +66,7 @@ class GoogleHealthScheduler:
     async def _sync_all(self) -> None:
         """Run a scheduled sync while keeping provider failures isolated."""
         try:
-            results = await self.service.sync_all()
+            results = await self.service.sync_all(due_only=True)
         except Exception:
             logger.exception("Google Health scheduled sync failed")
             return

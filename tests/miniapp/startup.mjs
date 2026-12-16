@@ -7,12 +7,15 @@ class Element extends EventTarget {
   children = [];
   style = { removeProperty() {} };
   dataset = {};
-  classList = new Set();
+  classList = new class extends Set { remove(value) { this.delete(value); } }();
   constructor(text = "") { super(); this.textContent = text; }
   append(...nodes) { this.children.push(...nodes); }
   prepend(...nodes) { this.children.unshift(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
   setAttribute(key, value) { this[key] = value; }
+  showModal() { this.open = true; }
+  close() { this.open = false; this.dispatchEvent(new Event("close")); }
+  remove() { document.body.children = document.body.children.filter(node => node !== this); }
   get text() { return this.textContent + this.children.map(c => c.text).join(" "); }
 }
 globalThis.Node = Element;
@@ -88,12 +91,77 @@ assert.deepEqual(legacy.requests.map(r => r.url), ["/miniapp/api/session", "/min
 assert.equal(legacy.requests[0].body.dev, true);
 assert.match(legacy.main.text, /Viewed today/);
 
+// Health uses the server's calendar dates, including empty days. Neither an
+// incomplete today nor a missing reading should affect a comparison.
+const historyRows = Array.from({ length: 60 }, (_, i) => {
+  const ago = 59 - i;
+  const date = new Date(Date.UTC(2027, 0, 10 - ago)).toISOString().slice(0, 10);
+  if (!ago) return { date, steps: 99999, resting_hr: 200, asleep: 40, hrv: 999 };
+  if (ago > 14) return { date };
+  return {
+    date, asleep: ago <= 7 ? 450 : 420,
+    steps: ago === 1 ? 0 : ago === 2 ? null : ago <= 7 ? 6000 : 7000,
+    resting_hr: 60, hrv: ago < 4 ? 40.5 : null,
+  };
+});
+const health = (rows, status = "ok") => ({
+  ...page("health"), data: { days: { rows, status } },
+  ir: { root: { type: "HealthTrends", props: { data: "days" } } },
+});
+const healthPath = { hash: "#page/health" };
+const delayedHealth = waitForRequest();
+const trends = await boot([
+  initial({ ...health(historyRows), deferred: true }), delayedHealth.pending,
+], healthPath);
+assert.match(trends.main.text, /Health.*3 Jan–9 Jan.*Sleep 7\/7.*Loading steps/);
+assert.equal(trends.requests[1].url, "/miniapp/api/page/health");
+delayedHealth.resolve(response(health(historyRows)));
+await tick();
+assert.match(trends.main.text, /3–9 Jan 2027.*27 Dec 2026–2 Jan 2027/);
+assert.match(trends.main.text, /Time asleep.*\+30 min.*7h 30m.*7\/7 days.*7h 0m/);
+assert.match(trends.main.text, /Steps.*−2,000 steps.*5,000.*6\/7 days.*7,000/);
+assert.match(trends.main.text, /Resting heart rate.*No change.*60 bpm/);
+assert.match(trends.main.text, /Heart rate variability.*Low coverage.*40.5 ms.*3\/7 days.*–.*0\/7 days/);
+assert.doesNotMatch(trends.main.text, /99,999|999 ms|200 bpm|NaN/);
+const [heading, results] = trends.main.children[0].children;
+const [seven, month] = heading.children[1].children;
+assert.equal(seven["aria-pressed"], "true");
+const stepDetail = results.children[2];
+assert.equal(stepDetail.children.length, 1);
+for (const open of [true, false, true]) {
+  stepDetail.open = open;
+  stepDetail.dispatchEvent(new Event("toggle"));
+}
+assert.equal(stepDetail.children.length, 2);
+assert.match(stepDetail.text, /9 Jan 0 2 Jan 7,000 8 Jan – 1 Jan 7,000/);
+assert.equal(stepDetail.children[1].children[1].children.length, 7);
+month.dispatchEvent(new Event("click"));
+assert.equal(month["aria-pressed"], "true");
+assert.equal(seven["aria-pressed"], "false");
+assert.match(results.text, /13 Dec 2026–9 Jan 2027.*15 Nov–12 Dec 2026/);
+assert.match(results.text, /Time asleep.*Low coverage.*7h 15m.*14\/28 days.*0\/28 days/);
+assert.doesNotMatch(results.text, /\+30 min|2,000 steps|No change/);
+assert.equal(trends.requests.length, 2);
+const sparse = await boot([initial(health(historyRows.map(({ date }) => ({ date }))))], healthPath);
+assert.match(sparse.main.text, /No readings.*0\/7 days/);
+assert.doesNotMatch(sparse.main.text, /NaN|0 bpm|0h 0m|No change/);
+const boundary = await boot([initial(health(historyRows.map((row, i) => {
+  const ago = 59 - i;
+  return { ...row, hrv: (ago - 1) % 7 < 4 ? ago <= 7 ? 44.1 : 43.9 : null };
+})))], healthPath);
+assert.match(boundary.main.text, /variability.*\+0.2 ms.*44.1 ms.*4\/7 days.*43.9 ms.*4\/7 days/);
+const unavailable = await boot([initial(health([], "not_connected"))], healthPath);
+assert.match(unavailable.main.text, /connect_health/);
+const missing = await boot([initial({ ...health([]), deferred: true }), response(health([]))], healthPath);
+assert.match(missing.main.text, /Nothing here yet/);
+
 const activity = waitForRequest();
 const cold = await boot([
   preview([{ date: "2026-12-14", asleep: 450, resting_hr: 60 }, { date: "2026-12-15" }]),
   activity.pending,
 ]);
-assert.match(cold.main.text, /14 Dec.*7\.5.*–.*60.*Loading steps/);
+assert.match(cold.main.text, /7h 30m.*14 Dec.*–.*60.*Loading steps/);
+assert.doesNotMatch(cold.main.text, /goal|No meals|Recorded today|Retry/);
 assert.doesNotMatch(cold.main.text, /15 Dec/);
 assert.equal(cold.requests[1].auth, "Bearer first");
 assert.equal(cold.requests[1].url, "/miniapp/api/page/today");
@@ -117,7 +185,7 @@ assert.match(switched.main.text, /Viewed health/);
 
 const empty = waitForRequest();
 const revoked = await boot([preview([]), empty.pending, response({ token: "new" }), response({}, 401)]);
-assert.match(revoked.main.text, /No recent recovery/);
+assert.match(revoked.main.text, /No reading/);
 empty.resolve(response({}, 401));
 await tick();
 assert.equal(revoked.requests.length, 4);
@@ -128,6 +196,41 @@ assert.equal(revoked.topnav.text + revoked.tabbar.text, "");
 const denied = await boot([response({ error: "Access denied" }, 403)]);
 assert.match(denied.main.text, /Access denied/);
 assert.equal(denied.requests.length, 1);
+
+// Source checks are explicitly opened, including on cold and failed reads.
+const pendingSources = waitForRequest();
+const sourcesView = await boot([
+  initial(page("today")),
+  response({ checked: "10:30", sources: [{ name: "Gmail", state: "On demand", detail: "Linked" }] }),
+  response({ error: "hidden provider message" }, 503),
+  pendingSources.pending,
+  response({}, 403),
+]);
+const activeSheet = () => document.body.children.at(-1);
+const clickSource = element => element.dispatchEvent(new Event("click"));
+clickSource(sourcesView.tabbar.children.find(button => button.text === "More"));
+assert.equal(sourcesView.requests.length, 1);
+const sourceButton = activeSheet().children[1].children.find(button => button.text === "Data sources");
+clickSource(sourceButton);
+assert.match(activeSheet().text, /Checking local records/);
+await tick();
+assert.deepEqual(sourcesView.requests[1], { url: "/miniapp/api/sources", auth: "Bearer first", body: undefined });
+assert.match(activeSheet().text, /Checked 10:30.*Gmail On demand Linked/);
+clickSource(activeSheet().children[1].children.at(-1));
+await tick();
+assert.match(activeSheet().text, /Couldn’t check/);
+assert.doesNotMatch(activeSheet().text, /hidden provider|Linked/);
+const desktopSource = sourcesView.topnav.children.find(item => item.text === "Data sources");
+clickSource(desktopSource);
+const closedSource = activeSheet();
+closedSource.close();
+pendingSources.resolve(response({ checked: "late", sources: [] }));
+await tick();
+assert.doesNotMatch(closedSource.text, /late/);
+clickSource(desktopSource);
+await tick();
+assert.equal(activeSheet(), undefined);
+assert.match(sourcesView.main.text, /Access expired/);
 
 // Agent activity is a private route distinct from a user's page named control.
 const { renderControl } = await import("./static/control.js");
@@ -181,6 +284,7 @@ await tick();
 assert.match(feedback, /Long-press/);
 assert.equal(personal.requests.length, 1);
 
+{
 // Exercise the shipped private controls. Declining a confirmation sends nothing.
 const byLabel = (root, value) => all(root).find(node => node["aria-label"] === value);
 const byText = (root, value) => all(root).find(node => node.tag === "button" && node.text === value);
@@ -285,3 +389,88 @@ assert.equal(posted.length, 0);
 accept = true;
 await tap(byText(lifting, "Save workout"));
 assert.deepEqual(posted.pop(), { action: "workout.save", page: "training", args: { exercise: "Bench press", sets: [{ kg: 55, reps: 5 }] } });
+}
+
+// Match the current day in Blacki's timezone even if the phone has a different
+// calendar date. Each recovery metric may come from a different day.
+const date = "2026-12-15";
+const today = ({ day = {}, meal, goals = {}, status = "ok" } = {}) => ({
+  ...page("today"), local_date: date,
+  data: {
+    days: { status, rows: status === "ok" ? [
+      { date: "2026-12-14", asleep: 441, hrv: 42, steps: 12345 },
+      { date, resting_hr: 55, ...day },
+    ] : [] },
+    food: { status: "ok", rows: [
+      { date: "2026-12-14", protein: 190, kcal: 2500 },
+      ...(meal ? [{ date, ...meal }] : []),
+    ] },
+    targets: { status: "ok", rows: [goals] },
+  },
+});
+const find = (view, name) => all(view.main).find(node => node.className === name);
+const goals = { steps: 8000, protein_g: 100, calories_kcal: 1800, sleep_minutes: 480 };
+const meal = { protein: 85, kcal: 1850 };
+const dashboard = await boot([initial(today({ meal, goals, day: { steps: 0 } })), response(page("food"))]);
+assert.equal(dashboard.requests.length, 1);
+assert.match(dashboard.main.text, /Today.*15 Dec.*7h 21m.*14 Dec.*42.*14 Dec.*55.*15 Dec/);
+assert.match(dashboard.main.text, /15 g short.*Steps.*0.*8,000.*Sleep.*–.*8h 0m.*85 g.*100 g.*1,850 kcal.*1,800 kcal/);
+const meters = all(dashboard.main).filter(node => node.max);
+assert.deepEqual(meters.map(m => [m.value, m.max]), [[0, 8000], [85, 100], [1800, 1800]]);
+assert.deepEqual(find(dashboard, "today-links").children.map(a => a.href), ["#page/health", "#page/training"]);
+location.hash = find(dashboard, "today-next").href;
+window.dispatchEvent(new Event("hashchange"));
+await tick();
+assert.equal(dashboard.requests[1].url, "/miniapp/api/page/food");
+assert.match(dashboard.main.text, /Viewed food/);
+
+const gap = await boot([initial(today({ goals }))]);
+assert.match(gap.main.text, /No meals logged today.*Steps.*–.*Protein.*–/);
+assert.doesNotMatch(gap.main.text, /190 g|2,500|12,345|short|below/);
+assert.equal(all(gap.main).filter(n => n.max).length, 0);
+const blank = await boot([initial(today({ meal: { protein: null, kcal: 0 }, goals: { steps: -1, protein_g: 0 } }))]);
+assert.match(blank.main.text, /Choose food targets.*Protein.*–.*Calories.*–/);
+assert.doesNotMatch(blank.main.text, /140|0 kcal|0 g|No meals logged/);
+for (const [options, expected] of [
+  [{ day: { asleep: 445 }, goals, meal }, /35m below/],
+  [{ day: { steps: 7100 }, goals, meal: { protein: 100 } }, /900 steps/],
+  [{ day: { steps: 8000 }, goals, meal: { protein: 100 } }, /Review this week/],
+  [{ status: "not_connected" }, /connect_health/],
+  [{ status: "archive_consent_required" }, /connect_health/],
+]) {
+  assert.match((await boot([initial(today(options))])).main.text, expected);
+}
+const failed = await boot([initial(today({ status: "unavailable" })), response(today({ meal }))]);
+assert.match(failed.main.text, /Retry loading/);
+assert.doesNotMatch(failed.main.text, /No meals/);
+find(failed, "today-next").dispatchEvent(new Event("click"));
+await tick();
+assert.equal(failed.requests[1].url, "/miniapp/api/page/today");
+assert.match(failed.main.text, /Choose food targets/);
+
+// Moving the goal slider or rejecting a save must never invent a stored target.
+const editable = today({ meal });
+editable.ir.vars = { goal: { value: 140 } };
+editable.ir.root.props.children.push(
+  { type: "Slider", props: { var: "goal", label: "Preview", min: 60, max: 240 } },
+  { type: "Button", props: { label: "Save goal", action: { a: "SaveTarget", args: { kind: "protein_g", value: { k: "var", n: "goal" } } } } },
+);
+const editor = await boot([initial(editable), response({ error: "Save failed" }, 400), response({ message: "Saved" })]);
+const slider = all(editor.main).find(node => node.type === "range");
+slider.value = "120";
+slider.dispatchEvent(new Event("input"));
+assert.equal(editor.requests.length, 1);
+const save = all(editor.main).find(node => node.type === "button" && node.text === "Save goal");
+window.confirm = () => false;
+save.dispatchEvent(new Event("click"));
+await tick();
+assert.equal(editor.requests.length, 1);
+window.confirm = () => true;
+save.dispatchEvent(new Event("click"));
+await tick();
+assert.match(editor.main.text, /Choose food targets/);
+save.dispatchEvent(new Event("click"));
+await tick();
+assert.deepEqual(editor.requests[2].body.args, { kind: "protein_g", value: 120 });
+assert.match(editor.main.text, /35 g short.*85 g.*120 g/);
+assert.equal(editor.requests.length, 3);

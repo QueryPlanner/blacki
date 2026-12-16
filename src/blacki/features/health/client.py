@@ -512,7 +512,7 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
 
 def _filter_for_data_type(data_type: str, start_time: str, end_time: str) -> str:
     name = data_type.replace("-", "_")
-    if data_type in {"daily-resting-heart-rate", "daily-heart-rate-zones"}:
+    if data_type.startswith("daily-"):
         field, lo, hi = f"{name}.date", start_time[:10], end_time[:10]
     elif data_type == "exercise":
         field, lo, hi = (

@@ -14,8 +14,16 @@ from blacki.container import AppContainer, get_container
 
 from .catalog import AGENT_HOME_PAGE, BUILTIN_PAGES, TARGET_KINDS, reference_text
 from .compiler import CompileError, compile_program
+from .freshness import SourceSettings
 from .lang import Call, LangError, Literal, Program, Statement, parse
-from .sources import SOURCES, ArchiveProjections, MiniAppUser, SourceContext, resolve
+from .sources import (
+    SOURCES,
+    ArchiveProjections,
+    MiniAppUser,
+    SourceContext,
+    _today,
+    resolve,
+)
 from .store import (
     BUILTIN_TITLES,
     CardCreate,
@@ -72,6 +80,7 @@ class Hooks:
 
     authorize: Authorizer | None = None
     send_prompt: PromptHandler | None = None
+    source_settings: SourceSettings = SourceSettings()
     control_bot_id: str | None = None
 
 
@@ -143,8 +152,11 @@ class MiniAppService:
                 raise LookupError("page not found")
             ir = page["ir"]
             meta = {k: page[k] for k in ("id", "title", "kind", "version")}
+        if page_id == "today":
+            # The device may use a different day from Blacki's food and health logs.
+            meta["local_date"] = _today().isoformat()
         ctx = self._context(user, page_id)
-        if initial and page_id == "today" and await ctx.defer_activity():
+        if initial and page_id in {"today", "health"} and await ctx.defer_activity():
             # The preview has no forms, meal log or pinned cards. Only send
             # the dated recovery rows used by the read-only opening view.
             query = ir["queries"]["days"]
@@ -846,3 +858,4 @@ def reset_miniapp_service() -> None:
     global _service
     _service = None
     hooks.control_bot_id = None
+    hooks.source_settings = SourceSettings()
