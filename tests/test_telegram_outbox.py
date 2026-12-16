@@ -4,16 +4,19 @@ import asyncio
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
-from test_telegram_bot import _make_bot, _update
+from test_telegram_bot import RecordingRuntime, _make_bot, _msg, _update
 
 from blacki.core.storage.sqlite import create_connection
 from blacki.features.reminders.scheduler import ReminderScheduler
 from blacki.features.reminders.storage import Reminder, SqliteReminderStorage
 from blacki.surfaces.telegram.api import TelegramApiError
+from blacki.surfaces.telegram.inbox import TelegramInbox
 from blacki.surfaces.telegram.outbox import Outbox
+from blacki.surfaces.telegram.types import Update
 
 
 @pytest.fixture
@@ -32,6 +35,230 @@ async def queues(tmp_path: Path) -> AsyncIterator[tuple[Outbox, SqliteReminderSt
 
 async def allowed(chat: int) -> bool:
     return chat != 999
+
+
+class _WaitingRuntime(RecordingRuntime):
+    """Hold the model boundary open while the real Telegram worker shuts down."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def run_user_turn(self, **kwargs: Any) -> str:
+        response = await super().run_user_turn(**kwargs)
+        self.started.set()
+        await self.release.wait()
+        assert not self.closed
+        return response
+
+
+def _private_prompt(sender: int = 123) -> Update:
+    return _update(
+        _msg(
+            "sensitive question",
+            from_user={"id": sender, "is_bot": False, "first_name": "Test"},
+            thread_id=8,
+        ),
+        update_id=42,
+    )
+
+
+async def test_shutdown_stops_polling_then_finishes_a_reply_once(
+    queues: tuple[Outbox, SqliteReminderStorage],
+) -> None:
+    box, _ = queues
+    runtime = _WaitingRuntime()
+    bot, _, api = _make_bot(runtime=runtime)
+    bot._outbox = box
+    inbox = TelegramInbox(box.conn, box._lock)
+    await inbox.initialize()
+    bot._inbox = inbox
+    await inbox.admit(bot._bot_id, _private_prompt())
+    polling_stopped = asyncio.Event()
+
+    async def poll(**kwargs: Any) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            polling_stopped.set()
+
+    api.get_updates.side_effect = poll
+    async with asyncio.timeout(3):
+        await bot.start_polling()
+        await runtime.started.wait()
+        stop = asyncio.create_task(bot.stop())
+        await polling_stopped.wait()
+        assert (bot._running, runtime.closed) == (False, False)
+        api.close.assert_not_awaited()
+        runtime.release.set()
+        await stop
+    assert runtime.closed and not bot._turn_tasks and not bot._background_tasks
+    api.close.assert_awaited_once()
+    assert await inbox._fetch_one("SELECT state,payload FROM telegram_inbox") == {
+        "state": "handled",
+        "payload": None,
+    }
+    # A reply may be handed off just before the worker stops taking new claims.
+    await box.recover(bot._bot_id)
+    await box.drain(bot._bot_id, allowed, bot._send_chunk)
+    api.send_message.assert_awaited_once()
+    assert api.send_message.await_args.kwargs["text"] == "Test response"
+    assert len(runtime.run_user_turn_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "outcome", ["notify", "revoked", "wrong_sender", "storage_error", "sent"]
+)
+async def test_forced_stop_retires_the_turn_without_replaying_it(
+    queues: tuple[Outbox, SqliteReminderStorage],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    outcome: str,
+) -> None:
+    monkeypatch.setattr("blacki.surfaces.telegram.bot._TURN_DRAIN_SECONDS", 0)
+    box, _ = queues
+    runtime = _WaitingRuntime()
+    bot, _, api = _make_bot(runtime=runtime)
+    bot._outbox = box
+    inbox = TelegramInbox(box.conn, box._lock)
+    await inbox.initialize()
+    bot._inbox = inbox
+    item = _private_prompt(456 if outcome == "wrong_sender" else 123)
+    await inbox.admit(bot._bot_id, item)
+    api.get_updates.side_effect = asyncio.CancelledError
+    if outcome == "sent":
+        await box.enqueue(bot._bot_id, "update:42", 123, 8, ["Prior reply"])
+        await box.drain(bot._bot_id, allowed, bot._send_chunk)
+    if outcome == "storage_error":
+        await box.conn.execute("""
+            CREATE TRIGGER reject_notice BEFORE INSERT ON telegram_outbox
+            BEGIN SELECT RAISE(ABORT, 'sensitive failure'); END
+        """)
+    async with asyncio.timeout(3):
+        await bot.start_polling()
+        await runtime.started.wait()
+        await bot.stop()
+    await inbox.recover(bot._bot_id)
+    await inbox.admit(bot._bot_id, item)
+    assert not await inbox.pending(bot._bot_id)
+    assert await inbox._fetch_one("SELECT state,payload FROM telegram_inbox") == {
+        "state": "interrupted",
+        "payload": None,
+    }
+    assert "sensitive" not in caplog.text
+    assert "Telegram turn interrupted by shutdown" in caplog.text
+    assert len(runtime.run_user_turn_calls) == 1
+    if outcome in {"storage_error", "wrong_sender"}:
+        assert not await box._fetch_all("SELECT * FROM telegram_outbox")
+        api.send_message.assert_not_awaited()
+        return
+    if outcome != "sent":
+        [notice] = await box._fetch_all("SELECT * FROM telegram_outbox")
+        assert notice["event"] == "update:42"
+        assert 0 < notice["expires"] - time.time() <= 120
+        assert "sensitive" not in notice["parts"]
+
+    async def authorized(chat: int) -> bool:
+        return chat == 123 and outcome != "revoked"
+
+    await box.recover(bot._bot_id)
+    for _ in range(2):
+        await box.drain(bot._bot_id, authorized, bot._send_chunk)
+    if outcome == "revoked":
+        api.send_message.assert_not_awaited()
+    else:
+        api.send_message.assert_awaited_once()
+        kwargs = api.send_message.await_args.kwargs
+        assert (kwargs["chat_id"], kwargs["message_thread_id"]) == (123, 8)
+        expected = "Prior reply" if outcome == "sent" else "before retrying"
+        assert expected in kwargs["text"]
+
+
+async def test_shutdown_does_not_claim_a_reply_waiting_for_the_database(
+    queues: tuple[Outbox, SqliteReminderStorage],
+) -> None:
+    box, _ = queues
+    bot, _, api = _make_bot()
+    authorized = asyncio.Event()
+    await box.enqueue("bot", "event", 123, None, ["reply"])
+
+    async def hold_claim(chat: int) -> bool:
+        await box._lock.acquire()
+        authorized.set()
+        return True
+
+    async with asyncio.timeout(3):
+        worker = asyncio.create_task(box.drain("bot", hold_claim, bot._send_chunk))
+        await authorized.wait()
+        box.stop_after_send()
+        box._lock.release()
+        await worker
+    api.send_message.assert_not_awaited()
+    assert await box._fetch_one("SELECT state FROM telegram_outbox") == {
+        "state": "pending"
+    }
+
+
+@pytest.mark.parametrize("hang", [False, True])
+async def test_shutdown_bounds_a_claimed_send_and_preserves_unclaimed_parts(
+    queues: tuple[Outbox, SqliteReminderStorage],
+    monkeypatch: pytest.MonkeyPatch,
+    hang: bool,
+) -> None:
+    box, _ = queues
+    bot, _, api = _make_bot()
+    bot._outbox = box
+    api.get_updates.side_effect = asyncio.CancelledError
+    sending = asyncio.Event()
+    release = asyncio.Event()
+    if hang:
+        monkeypatch.setattr("blacki.surfaces.telegram.bot._DELIVERY_STOP_SECONDS", 0)
+
+    async def send(**kwargs: Any) -> None:
+        sending.set()
+        await release.wait()
+        api.close.assert_not_awaited()
+
+    api.send_message.side_effect = send
+    await box.enqueue(bot._bot_id, "update:42", 123, None, ["one", "two"])
+    async with asyncio.timeout(3):
+        await bot.start_polling()
+        await sending.wait()
+        stop = asyncio.create_task(bot.stop())
+        await box.wake.wait()
+        if not hang:
+            release.set()
+        await stop
+    assert api.send_message.await_count == 1
+    await box.recover(bot._bot_id)
+    assert await box._fetch_one("SELECT state,part FROM telegram_outbox") == (
+        {"state": "unknown", "part": 0} if hang else {"state": "pending", "part": 1}
+    )
+    api.send_message.side_effect = None
+    await box.drain(bot._bot_id, allowed, bot._send_chunk)
+    assert [c.kwargs["text"] for c in api.send_message.await_args_list] == (
+        ["one"] if hang else ["one", "two"]
+    )
+
+
+async def test_cancelled_miniapp_prompt_is_not_a_telegram_update(
+    queues: tuple[Outbox, SqliteReminderStorage],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    box, _ = queues
+    runtime = _WaitingRuntime()
+    bot, _, api = _make_bot(runtime=runtime)
+    bot._outbox = box
+    monkeypatch.setattr("blacki.surfaces.telegram.bot._TURN_DRAIN_SECONDS", 0)
+    async with asyncio.timeout(3):
+        await bot.submit_miniapp_prompt(123, "short question")
+        await runtime.started.wait()
+        await bot.stop()
+    assert not await box._fetch_all("SELECT * FROM telegram_outbox")
+    api.send_message.assert_awaited_once_with(
+        chat_id=123, text="From the app: short question"
+    )
 
 
 async def test_resume_in_order_after_rate_limit(
