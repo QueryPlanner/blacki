@@ -289,6 +289,15 @@ async def _start_reminder_scheduler() -> None:
     scheduler = get_scheduler()
     if _telegram_bot is not None:
         scheduler.set_callback(_telegram_bot.handle_scheduled_reminder)
+        scheduler.scheduler.add_job(
+            _telegram_bot.check_prices,
+            "interval",
+            seconds=15,
+            id="price_checks",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
     await scheduler.start()
     logger.info("Reminder scheduler started")
 
