@@ -1,14 +1,14 @@
 # Health: built-in, locked.
 root = Page("Health", [views], subtitle: "From your Google Health archive.")
-rhr = Query("health.daily", {metric: "resting_hr", days: 60})
-hrv = Query("health.daily", {metric: "hrv", days: 60})
+days = Query("health.history")
 spo2 = Query("health.daily", {metric: "spo2", days: 30})
 breath = Query("health.daily", {metric: "breathing", days: 30})
 body = Query("body.weighins", {days: 365})
 vo2 = Query("health.daily", {metric: "vo2_max", days: 90})
 sleep = Query("health.sleep", {days: 30})
 
-views = Tabs([sleepTab, heartTab, bodyTab, vitalsTab])
+views = Tabs([trendsTab, sleepTab, heartTab, bodyTab, vitalsTab])
+trendsTab = Tab("Trends", [HealthTrends(days)])
 
 sleepTab = Tab("Sleep", [sleepStats, stages, nights])
 sleepStats = StatRow([avgSleep, avgDeep, avgRem])
@@ -18,13 +18,13 @@ avgRem = Stat("Average REM", Round(Avg(sleep.rem)), unit: "min", tone: "inverse"
 stages = SleepStages(nights: 14)
 nights = Table(sleep, [Column("date", "Night", format: "date"), Column("bed", "Bed"), Column("wake", "Up"), Column("asleep", "Asleep", format: "minutes")], limit: 7)
 
-heartTab = Tab("Heart", [heartStats, rhrLine, hrvBars])
+heartTab = Tab("Heart", [heartStats, rhrLine, hrvLine])
 heartStats = StatRow([rhrNow, rhrAvg, hrvAvg])
-rhrNow = Stat("Resting heart rate", Latest(rhr.value), unit: "bpm", tone: "hot")
-rhrAvg = Stat("60-day average", Round(Avg(rhr.value)), unit: "bpm")
-hrvAvg = Stat("HRV, 60-day average", Round(Avg(hrv.value)), unit: "ms", tone: "inverse")
-rhrLine = Line(rhr, "date", "value")
-hrvBars = KeyBars(hrv, "date", "value", highlight: value >= Avg(hrv.value))
+rhrNow = Stat("Latest resting heart rate", Latest(days.resting_hr), unit: "bpm", tone: "hot")
+rhrAvg = Stat("60-day average", Round(Avg(days.resting_hr)), unit: "bpm")
+hrvAvg = Stat("HRV, 60-day average", Round(Avg(days.hrv)), unit: "ms", tone: "inverse")
+rhrLine = Section("Resting heart rate · bpm", [Line(days, "date", "resting_hr")])
+hrvLine = Section("Heart rate variability · ms", [Line(days, "date", "hrv")])
 
 bodyTab = Tab("Body", [bodyStats, weightLine])
 bodyStats = StatRow([weight, fat, fitness])

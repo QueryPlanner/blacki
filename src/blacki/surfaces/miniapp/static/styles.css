@@ -375,6 +375,30 @@ dialog.sheet::backdrop { background: rgb(0 0 0 / .55); }
 .made-by { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding-top: 14px; color: var(--muted); font-size: var(--step-small); }
 .chip-btn { padding: 8px 14px 10px; background: var(--surface-2); color: var(--ink); border-radius: 0 0 var(--radius-selector) var(--radius-selector); font-size: var(--step-small); font-weight: 500; min-height: 36px; }
 .chips.no-gap { margin: 0; flex-wrap: nowrap; }
+.r-tabs { min-width: 0; }
+.r-tabs > .tab-panel { margin-top: 20px; }
+.r-tabs > .tab-panel[hidden] { display: none; }
+@media (max-width: 540px) {
+  .r-tabs .tabs button { flex: 1 0 auto; padding-inline: 6px; min-height: 44px; font-size: var(--step-small); }
+}
+.health-trends { font-variant-numeric: tabular-nums; }
+.health-trends .chips button { min-height: 44px; }
+.health-results { display: grid; gap: 6px; margin-top: 12px; }
+.health-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.health-pair b { display: block; font-weight: 600; font-size: var(--step-lead); }
+.health-pair small, .health-pair.periods { color: var(--muted); font-size: var(--step-small); }
+.health-pair.periods { padding: 0 14px 6px; }
+.health-pair.periods b { color: var(--ink); font-size: var(--step-small); }
+.health-results details { background: var(--surface); }
+.health-results summary { list-style: none; cursor: pointer; padding: 12px 14px; }
+.health-results summary::-webkit-details-marker { display: none; }
+.health-label { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; font-size: var(--step-small); }
+.health-label span { margin-left: auto; }
+.health-label::after { content: ""; width: 6px; height: 6px; border: solid currentColor; border-width: 0 2px 2px 0; transform: translateY(-2px) rotate(45deg); }
+.health-results [open] .health-label::after { transform: rotate(225deg); }
+.health-results table { border-collapse: collapse; width: 100%; font-size: var(--step-small); }
+.health-results th, .health-results td { text-align: left; padding: 6px 4px; border-top: 1px solid var(--surface-2); }
+.health-results th { width: 25%; padding-left: 14px; font-weight: 500; color: var(--muted); }
 .btn.quiet, .btn.ghost { background: var(--surface-2); color: var(--ink); }
 .btn.danger { background: var(--color-error); color: var(--color-error-content); }
 .btn:disabled { opacity: .5; }

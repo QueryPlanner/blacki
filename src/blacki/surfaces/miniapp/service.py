@@ -143,7 +143,7 @@ class MiniAppService:
             ir = page["ir"]
             meta = {k: page[k] for k in ("id", "title", "kind", "version")}
         ctx = self._context(user, page_id)
-        if initial and page_id == "today" and await ctx.defer_activity():
+        if initial and page_id in {"today", "health"} and await ctx.defer_activity():
             # The preview has no forms, meal log or pinned cards. Only send
             # the dated recovery rows used by the read-only opening view.
             query = ir["queries"]["days"]

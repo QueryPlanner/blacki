@@ -153,6 +153,7 @@ _ERROR_CASES = [
     (_p('SetLogger("Bench", [[600, 8]])'), r"kg 0\.\.500 and reps 1\.\.100"),
     (_p('Table("not_q", [Column("date", "A")])'), "must name a Query"),
     (_p('KeyBars(Query("unknown.src"), "x", "y")'), "unknown data source"),
+    (_p('HealthTrends(Query("health.sleep"))'), "HealthTrends needs Query"),
     (
         _p('Table(q, [Column("bad", "B")])', 'q = Query("health.sleep")'),
         "not in this data",

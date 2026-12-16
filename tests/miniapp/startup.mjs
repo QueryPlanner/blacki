@@ -88,6 +88,70 @@ assert.deepEqual(legacy.requests.map(r => r.url), ["/miniapp/api/session", "/min
 assert.equal(legacy.requests[0].body.dev, true);
 assert.match(legacy.main.text, /Viewed today/);
 
+// Health uses the server's calendar dates, including empty days. Neither an
+// incomplete today nor a missing reading should affect a comparison.
+const historyRows = Array.from({ length: 60 }, (_, i) => {
+  const ago = 59 - i;
+  const date = new Date(Date.UTC(2027, 0, 10 - ago)).toISOString().slice(0, 10);
+  if (!ago) return { date, steps: 99999, resting_hr: 200, asleep: 40, hrv: 999 };
+  if (ago > 14) return { date };
+  return {
+    date, asleep: ago <= 7 ? 450 : 420,
+    steps: ago === 1 ? 0 : ago === 2 ? null : ago <= 7 ? 6000 : 7000,
+    resting_hr: 60, hrv: ago < 4 ? 40.5 : null,
+  };
+});
+const health = (rows, status = "ok") => ({
+  ...page("health"), data: { days: { rows, status } },
+  ir: { root: { type: "HealthTrends", props: { data: "days" } } },
+});
+const healthPath = { hash: "#page/health" };
+const delayedHealth = waitForRequest();
+const trends = await boot([
+  initial({ ...health(historyRows), deferred: true }), delayedHealth.pending,
+], healthPath);
+assert.match(trends.main.text, /Health.*3 Jan–9 Jan.*Sleep 7\/7.*Loading steps/);
+assert.equal(trends.requests[1].url, "/miniapp/api/page/health");
+delayedHealth.resolve(response(health(historyRows)));
+await tick();
+assert.match(trends.main.text, /3–9 Jan 2027.*27 Dec 2026–2 Jan 2027/);
+assert.match(trends.main.text, /Time asleep.*\+30 min.*7h 30m.*7\/7 days.*7h 0m/);
+assert.match(trends.main.text, /Steps.*−2,000 steps.*5,000.*6\/7 days.*7,000/);
+assert.match(trends.main.text, /Resting heart rate.*No change.*60 bpm/);
+assert.match(trends.main.text, /Heart rate variability.*Low coverage.*40.5 ms.*3\/7 days.*–.*0\/7 days/);
+assert.doesNotMatch(trends.main.text, /99,999|999 ms|200 bpm|NaN/);
+const [heading, results] = trends.main.children[0].children;
+const [seven, month] = heading.children[1].children;
+assert.equal(seven["aria-pressed"], "true");
+const stepDetail = results.children[2];
+assert.equal(stepDetail.children.length, 1);
+for (const open of [true, false, true]) {
+  stepDetail.open = open;
+  stepDetail.dispatchEvent(new Event("toggle"));
+}
+assert.equal(stepDetail.children.length, 2);
+assert.match(stepDetail.text, /9 Jan 0 2 Jan 7,000 8 Jan – 1 Jan 7,000/);
+assert.equal(stepDetail.children[1].children[1].children.length, 7);
+month.dispatchEvent(new Event("click"));
+assert.equal(month["aria-pressed"], "true");
+assert.equal(seven["aria-pressed"], "false");
+assert.match(results.text, /13 Dec 2026–9 Jan 2027.*15 Nov–12 Dec 2026/);
+assert.match(results.text, /Time asleep.*Low coverage.*7h 15m.*14\/28 days.*0\/28 days/);
+assert.doesNotMatch(results.text, /\+30 min|2,000 steps|No change/);
+assert.equal(trends.requests.length, 2);
+const sparse = await boot([initial(health(historyRows.map(({ date }) => ({ date }))))], healthPath);
+assert.match(sparse.main.text, /No readings.*0\/7 days/);
+assert.doesNotMatch(sparse.main.text, /NaN|0 bpm|0h 0m|No change/);
+const boundary = await boot([initial(health(historyRows.map((row, i) => {
+  const ago = 59 - i;
+  return { ...row, hrv: (ago - 1) % 7 < 4 ? ago <= 7 ? 44.1 : 43.9 : null };
+})))], healthPath);
+assert.match(boundary.main.text, /variability.*\+0.2 ms.*44.1 ms.*4\/7 days.*43.9 ms.*4\/7 days/);
+const unavailable = await boot([initial(health([], "not_connected"))], healthPath);
+assert.match(unavailable.main.text, /connect_health/);
+const missing = await boot([initial({ ...health([]), deferred: true }), response(health([]))], healthPath);
+assert.match(missing.main.text, /Nothing here yet/);
+
 const activity = waitForRequest();
 const cold = await boot([
   preview([{ date: "2026-12-14", asleep: 450, resting_hr: 60 }, { date: "2026-12-15" }]),
