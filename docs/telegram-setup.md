@@ -461,3 +461,23 @@ reminders bypass the window.
 Use /quiet urgent 3 to approve immediate alerts for watch 3 in this topic.
 Use /quiet routine 3 to remove that exception, or /quiet drop 3 to discard
 an already queued alert. Deleting the task also prevents pending delivery.
+
+## Private skill drafts
+
+A verified watch match can suggest a reusable procedure in its private topic.
+Only the workflow type, period and check count are reused. All item, currency
+and price inputs become placeholders. Manually completed tasks, failed checks
+and cancelled watches cannot create drafts. Existing bundled skills and tool
+permissions are independent.
+
+Use /skill to list the latest 20. For example, /skill show 3 previews the
+steps and /skill approve 3 v1 approves that exact version. Send
+/skill use 3 BTC INR 5000 for an approved spot workflow to preview a command.
+Send the resulting /watch command separately to start. No model or tool runs
+during the preview. An App Store draft only matches App Store IDs.
+
+Use /skill revise 3 v2 daily for 14 daily checks or hourly for 24 hourly
+checks. Each revision needs a fresh preview and approval. Use /skill reject,
+disable or delete with the skill ID and current version. Skills persist
+independently when old task records expire. Delete a skill to remove its
+text and prevent the same completion from proposing it again.
