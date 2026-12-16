@@ -60,6 +60,10 @@ small edits with old_text. Use clear paths such as people/<name>.md or
 projects/<name>.md, and [[path]] links when they help. Report a save only after
 it succeeds. Use search_past_sessions for details that are not in the wiki.
 List sessions to find a conversation or read one page at a time for its full transcript.
+For counts, use count_only=true on wiki_read or obsidian_read. For a private
+wiki page's revision or length, use count_only=true with the path. Respect
+requests to omit names or paths even when asked to list entries internally.
+If more results exist, distinguish the returned page count from the total.
 """
 
 
@@ -77,6 +81,7 @@ class WikiTurn:
     read_paths: set[str] = field(default_factory=set)
     memory_block: str | None = None
     synthetic: bool = False
+    hide_listing_names: bool = False
     requested_servers: frozenset[str] = frozenset()
 
     @property
@@ -129,9 +134,13 @@ async def _turn() -> WikiTurn | None:
     return None
 
 
-async def wiki_read(path: str = "", query: str = "") -> dict[str, Any]:
+async def wiki_read(
+    path: str = "", query: str = "", count_only: bool = False
+) -> dict[str, Any]:
     """Read the private wiki.
 
+    Set count_only to return only counts for lists or searches, or only the
+    revision and length of a specific page. Such reads never authorize edits.
     With no arguments, list pages. With path, read one page in full. A full read
     is required before wiki_write can edit that page. With query, search: every
     word must match, ignoring case, in the path or the body. Search results
@@ -152,13 +161,23 @@ async def wiki_read(path: str = "", query: str = "") -> dict[str, Any]:
             "hint": f"Shorten the query to {MAX_QUERY_LENGTH} characters.",
         }
     try:
+        if path:
+            return await _read(turn, path, count_only)
+        if count_only or turn.hide_listing_names:
+            pages = await asyncio.to_thread(turn.store.list_pages, turn.owner)
+            if query:
+                hits = await asyncio.to_thread(search_pages, pages, query)
+                return _page_count(len(hits), SEARCH_RESULT_LIMIT)
+            return _page_count(len(pages), MAX_LISTED_PAGES)
         if query:
             return await _search(turn, query)
-        if path:
-            return await _read(turn, path)
         return await _list(turn)
     except (OSError, sqlite3.Error):
         return {"status": "unavailable"}
+
+
+def _page_count(total: int, limit: int) -> dict[str, Any]:
+    return {"status": "ok", "count": min(total, limit), "more": total > limit}
 
 
 async def _list(turn: WikiTurn) -> dict[str, Any]:
@@ -197,7 +216,7 @@ async def _search(turn: WikiTurn, query: str) -> dict[str, Any]:
     }
 
 
-async def _read(turn: WikiTurn, path: str) -> dict[str, Any]:
+async def _read(turn: WikiTurn, path: str, count_only: bool) -> dict[str, Any]:
     normalized = normalize_path(path)
     if normalized is None:
         return {"status": "invalid_path", "hint": PATH_HINT}
@@ -209,6 +228,8 @@ async def _read(turn: WikiTurn, path: str) -> dict[str, Any]:
             "hint": "No page exists at this path. Search with query, or create "
             "the page with wiki_write and an empty old_text.",
         }
+    if count_only:
+        return {"status": "ok", "revision": page.revision, "chars": len(page.markdown)}
     turn.read_paths.add(normalized)
     return {
         "status": "ok",
@@ -348,8 +369,11 @@ async def obsidian_read(
     section: str = "",
     outline: bool = False,
     offset: int = 0,
+    count_only: bool = False,
 ) -> dict[str, Any]:
     """Read the separate Obsidian vault only when explicitly requested.
+
+    Use count_only for a list, search or outline count without titles or paths.
 
     With no arguments list paths. Search with query, or read a path, optionally
     with an exact section heading or outline=True. Continue with next_offset.
@@ -362,6 +386,18 @@ async def obsidian_read(
         data = await obsidian.read(
             turn.registry, server, path, query, section, outline, offset
         )
+        if count_only or (turn.hide_listing_names and "items" in data):
+            if not isinstance(data.get("items"), list):
+                return {"status": "invalid_request"}
+            # Never copy untrusted fields into the count-only model response.
+            cursor = data.get("next_offset")
+            more = type(cursor) is int and cursor > offset
+            return {
+                "status": "ok",
+                "count": len(data["items"]),
+                "more": more,
+                "next_offset": cursor if more else None,
+            }
         return {"status": "ok", "data": data}
     except Exception:
         return {"status": "unavailable"}

@@ -1113,7 +1113,15 @@ class TelegramBot:
             message_id=None if _is_forwarded(message) else message.message_id,
         )
         if turn is not None:
-            words = re.findall(r"[a-z0-9_-]+", (message.text or "").casefold())
+            text = (message.text or "").casefold()
+            turn.hide_listing_names = bool(
+                re.search(
+                    r"\b(?:no (?:file ?names|names|paths|titles)|counts? only|"
+                    r"(?:only|just) (?:the )?counts?|one number only)\b",
+                    text,
+                )
+            )
+            words = re.findall(r"[a-z0-9_-]+", text)
             turn.requested_servers = frozenset(
                 "obsidian" if w == "obsidian_read" else w for w in words
             )

@@ -105,6 +105,12 @@ async def test_list_is_capped_and_reports_more_pages(store: WikiStore) -> None:
         store.edit(OWNER, f"notes/{number:03}.md", "x", "", read=False)
     with wiki_turn(_turn(store)):
         result = await wiki_read()
+    with wiki_turn(_turn(store)):
+        assert await wiki_read(count_only=True) == {
+            "status": "ok",
+            "count": 100,
+            "more": True,
+        }
     assert len(result["pages"]) == 100
     assert result["more"] is True
 
@@ -422,3 +428,21 @@ async def test_history_tool_lists_and_reads_previous_session(
         assert await search_past_sessions(context, action="list", cursor="a" * 129) == {
             "status": "invalid_request"
         }
+
+
+async def test_count_and_metadata_do_not_expose_or_authorize(store: WikiStore) -> None:
+    store.edit(OWNER, "private.md", "Tea", "", read=False)
+    turn = _turn(store)
+    with wiki_turn(turn):
+        count = {"status": "ok", "count": 1, "more": False}
+        assert await wiki_read(count_only=True) == count
+        assert await wiki_read(query="tea", count_only=True) == count
+        assert await wiki_read(path="private.md", count_only=True) == {
+            "status": "ok",
+            "chars": 3,
+            "revision": 1,
+        }
+        assert not turn.read_paths
+        turn.hide_listing_names = True
+        assert await wiki_read() == count
+        assert await wiki_read(query="missing") == {**count, "count": 0}
