@@ -454,6 +454,7 @@ async def query_archive(
                 "can hit this budget even with a narrow date range."
             ),
         }
+    statuses = await storage.archive.stream_statuses(owner)
     current = await storage.get_connection(owner)
     if (
         current is None
@@ -479,6 +480,6 @@ async def query_archive(
             "remain separate observations. Provider deletion does not erase "
             "observations. Ingestion may change results between pages."
         ),
-        coverage=(await storage.archive.coverage(owner))["streams"][data_type],
+        coverage=statuses[data_type],
     )
     return result

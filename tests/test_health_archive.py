@@ -883,3 +883,42 @@ async def test_pending_oauth_preserves_the_disclosure_version(
     else:
         assert len(archive.requests) > before
         assert await archive.records()
+
+
+async def test_count_is_optional_and_never_scans_scheduler_connection(
+    archive: ArchiveHarness, tmp_path: Path
+) -> None:
+    from blacki.features.health.archive import _observation_count
+
+    owner = "telegram-chat-42"
+    path = await archive.storage.archive.database_path()
+    assert _observation_count("", owner) is None
+    assert _observation_count(str(tmp_path / "absent.db"), owner) is None
+    assert not (tmp_path / "absent.db").exists()
+    assert _observation_count(path, owner) == 0
+    await archive.conn.execute(
+        """
+        WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<2000)
+        INSERT INTO google_health_archive
+        SELECT ?, 'a', 'steps', i, '{}', '', '' FROM ids
+    """,
+        (owner,),
+    )
+    assert _observation_count(path, owner, budget=0) is None
+    assert _observation_count(path, "telegram-chat-7") == 0
+    statements: list[str] = []
+    await archive.conn.set_trace_callback(statements.append)
+    summary = await archive.worker.service.summary(owner)
+    assert summary["archive"]["observations_stored"] == 2000
+    assert not any("count(*)" in sql.lower() for sql in statements)
+    assert "steps" in await archive.storage.archive.stream_statuses(owner)
+
+
+async def test_disconnect_during_summary_withholds_results(
+    archive: ArchiveHarness,
+) -> None:
+    owner = "telegram-chat-42"
+    request = asyncio.create_task(archive.worker.service.summary(owner))
+    await asyncio.sleep(0)  # Queue the connection read ahead of the disconnect.
+    assert await archive.storage.delete_connection(owner)
+    assert await request == {"status": "connection_changed"}

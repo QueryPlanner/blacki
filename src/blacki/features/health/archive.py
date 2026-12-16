@@ -6,10 +6,15 @@ No payloads are exposed to the model, sandbox, Telegram, or R2.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import sqlite3
 from collections.abc import Mapping
+from contextlib import closing
 from datetime import date
+from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from blacki.core.storage.base import SqlStorage
@@ -52,6 +57,26 @@ _COVERAGE_KEYS = frozenset(
 
 def _token_digest(request: str, token: str) -> str:
     return hashlib.sha256(f"{request}:{token}".encode()).hexdigest()
+
+
+def _observation_count(path: str, owner: str, budget: float = 0.25) -> int | None:
+    """An optional statistic must not queue a table scan ahead of reminders."""
+    if not path:  # No independent reader for an in-memory database.
+        return None
+    deadline = monotonic() + budget
+    try:
+        uri = Path(path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=budget)) as reader:
+            reader.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
+            return int(
+                reader.execute(
+                    "SELECT count(*) FROM google_health_archive WHERE owner = ?",
+                    (owner,),
+                ).fetchone()[0]
+            )
+    except sqlite3.OperationalError:
+        # Null means unknown. A busy or large archive is not an empty archive.
+        return None
 
 
 class HealthArchiveStorage(SqlStorage):
@@ -219,16 +244,11 @@ class HealthArchiveStorage(SqlStorage):
         rows = await self._fetch_all("PRAGMA database_list")
         return str(rows[0]["file"])
 
-    async def coverage(self, owner: str) -> dict[str, Any]:
-        """Return status metadata without health payloads or provider identifiers."""
-        from .catalog import HEALTH_STREAMS, UNREADABLE_DATA_TYPES
+    async def stream_statuses(self, owner: str) -> dict[str, dict[str, Any]]:
+        """Read only the small checkpoint and bounds tables for stream queries."""
+        from .catalog import HEALTH_STREAMS
 
         progress = await self.progress(owner)
-        count = await self._fetch_all(
-            "SELECT count(*) AS observations FROM google_health_archive "
-            "WHERE owner = ?",
-            (owner,),
-        )
         statuses = {
             spec.key: {
                 k: v
@@ -251,8 +271,18 @@ class HealthArchiveStorage(SqlStorage):
                 and observed < covered
             ):
                 state["status"] = "extension_pending"
+        return statuses
+
+    async def coverage(self, owner: str) -> dict[str, Any]:
+        """Return status metadata without health payloads or provider identifiers."""
+        from .catalog import UNREADABLE_DATA_TYPES
+
+        statuses = await self.stream_statuses(owner)
+        count = await asyncio.to_thread(
+            _observation_count, await self.database_path(), owner
+        )
         return {
-            "observations_stored": int(count[0]["observations"]),
+            "observations_stored": count,
             "storage": "private_host_database",
             "semantics": "observation_archive",
             "streams": statuses,

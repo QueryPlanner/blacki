@@ -369,10 +369,18 @@ async def summarize_stored_health(
     summaries = await storage.get_daily_summaries(
         user_id, start_date=start_date, end_date=end_date
     )
+    archive = await storage.archive.coverage(user_id)
+    current = await storage.get_connection(user_id)
+    if (
+        current is None
+        or current.status != "connected"
+        or current.generation != connection.generation
+    ):
+        return {"status": "connection_changed"}
     return {
         "status": "success",
         "source": "google_health",
-        "archive": await storage.archive.coverage(user_id),
+        "archive": archive,
         "days": summaries,
         "trends": _build_trends(summaries),
     }
