@@ -7,15 +7,14 @@ import json
 import math
 import re
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, TypeGuard
 
 from .models import HealthDay, HealthSleep, HealthWorkout
 
 DATA_COMPONENTS = {
-    "steps": "steps",
     "distance": "distance",
     "active-energy-burned": "activeEnergyBurned",
     "active-minutes": "activeMinutes",
@@ -72,11 +71,30 @@ class _DayBuilder:
         )
 
 
+def daily_steps(points: Iterable[Mapping[str, Any]]) -> dict[str, int]:
+    """Count each platform separately. A watch and a phone can track the same walk."""
+    totals: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for point in points:
+        body = point.get("steps")
+        if not isinstance(body, Mapping):
+            continue
+        count = _number(body.get("count"))
+        day = _date_for_component(body, "steps")
+        if day is None or count is None or count < 0:
+            continue
+        source = point.get("dataSource")
+        platform = source.get("platform") if isinstance(source, Mapping) else None
+        totals[day][str(platform or "?")] += int(count)
+    return {day: max(values.values()) for day, values in totals.items()}
+
+
 def normalize_data_points(
     data_points_by_type: Mapping[str, Sequence[Mapping[str, Any]]],
 ) -> list[HealthDay]:
     """Normalize API data points and omit records with no usable date."""
     builders: dict[str, _DayBuilder] = defaultdict(_DayBuilder)
+    for step_date, total in daily_steps(data_points_by_type.get("steps", ())).items():
+        builders[step_date].steps = total
     for data_type, points in data_points_by_type.items():
         component_name = DATA_COMPONENTS.get(data_type)
         if component_name is None:
@@ -97,10 +115,7 @@ def _apply_component(
     data_type: str,
     point: Mapping[str, Any],
 ) -> None:
-    if data_type == "steps":
-        if (value := _number(component.get("count"))) is not None:
-            builder.steps = (builder.steps or 0) + max(0, int(value))
-    elif data_type == "distance":
+    if data_type == "distance":
         if (value := _number(component.get("millimeters"))) is not None:
             builder.distance_meters = (builder.distance_meters or 0.0) + max(
                 0.0, value / 1000
@@ -309,6 +324,26 @@ def _date_for_component(component: Mapping[str, Any], data_type: str) -> str | N
         direct := _date_from_value(component.get("date"))
     ):
         return direct
+    interval = component.get("interval")
+    if isinstance(interval, Mapping):
+        anchor = "end" if data_type == "sleep" else "start"
+        if local_day := _date_from_value(interval.get(f"civil{anchor.title()}Time")):
+            return local_day
+        stamp = interval.get(f"{anchor}Time")
+        offset = interval.get(f"{anchor}UtcOffset")
+        if (
+            isinstance(stamp, str)
+            and isinstance(offset, str)
+            and _DURATION_PATTERN.fullmatch(offset)
+        ):
+            try:
+                instant = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                shifted = instant.replace(tzinfo=instant.tzinfo or UTC).astimezone(
+                    UTC
+                ) + timedelta(seconds=float(offset[:-1]))
+                return shifted.date().isoformat()
+            except (ValueError, OverflowError):
+                pass
     interval_keys = (
         ("civilEndTime", "endTime", "civilStartTime", "startTime")
         if data_type == "sleep"
