@@ -434,3 +434,17 @@ files, model conversations or email into checkpoints. Settings remain in
 the wiki. Active, paused and blocked tasks persist until you finish or delete
 them. Use /task delete 1 v2 to remove a record. Completed and cancelled tasks
 are purged after 30 days on startup or the next task command.
+
+## One-time price alerts
+
+Send /watch app-284882215 INR below 5000 1440 14 in a private topic to check
+an App Store ID once a day for up to 14 attempts. Use BTC or ETH for Coinbase
+spot prices. Choose INR or USD, a strict upper threshold, a period of 1–1440
+minutes, and 1–90 checks. Blacki checks on the next available 15-second tick.
+The deadline is the period times the budget from creation, including pauses.
+Use /task to inspect, pause, resume, cancel or delete the linked task.
+
+Only the item and market go to the fixed provider. Checks have no purchase,
+browser or account access. Unchanged results stay silent. Outages consume
+attempts. A match, deadline or exhausted budget queues a single final notice.
+Set BLACKI_PRICE_WATCHES=0 in the agent environment to block checks.

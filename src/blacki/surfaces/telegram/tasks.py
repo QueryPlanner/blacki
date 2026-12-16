@@ -1,10 +1,13 @@
 """Short private task checkpoints. Nothing here grants authority to act."""
 
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, cast
 
 from blacki.core.storage.base import SqlStorage
+
+from .prices import USAGE, amount, valid_item
 
 
 @dataclass(frozen=True)
@@ -80,11 +83,25 @@ class Tasks(SqlStorage):
         await self._conn.execute(
             "CREATE INDEX IF NOT EXISTS owner_tasks ON private_tasks(bot,chat,topic)"
         )
+
+        await self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS price_watches(
+                task INTEGER PRIMARY KEY REFERENCES private_tasks(id) ON DELETE CASCADE,
+                item TEXT NOT NULL, currency TEXT NOT NULL, threshold TEXT NOT NULL,
+                cadence INTEGER NOT NULL, budget INTEGER NOT NULL,
+                due INTEGER NOT NULL, deadline INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0, matched INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+        await self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS next_price ON price_watches(due)"
+        )
         await self.cleanup()
 
     async def cleanup(self) -> None:
         await self._conn.execute(
-            "DELETE FROM private_tasks WHERE status IN ('cancelled','completed') "
+            "DELETE FROM private_tasks WHERE status IN "
+            "('cancelled','completed','expired','exhausted') "
             "AND updated < unixepoch()-2592000"
         )
 
@@ -102,7 +119,48 @@ class Tasks(SqlStorage):
             return None
         return await self.read(owner, linked_id)
 
+    async def create_watch(self, owner: Owner, command: str, now: int) -> str:
+        args = command.split()
+        if len(args) != 7:
+            return USAGE
+        _, item, currency, op, limit, period, total = args
+        cadence = number(period) * 60
+        budget = number(total)
+        if not (
+            op == "below"
+            and valid_item(item, currency)
+            and amount(limit)
+            and 60 <= cadence <= 86400
+            and 1 <= budget <= 90
+        ):
+            return USAGE
+        goal = f"{item} below {currency} {limit}"
+        step = f"Check every {period} min, at most {budget} attempts. Alert once."
+        async with self._transaction("BEGIN IMMEDIATE"):
+            task = await self._execute(
+                "INSERT INTO private_tasks(bot,chat,topic,goal,step) VALUES(?,?,?,?,?)",
+                (*owner.key, goal, step),
+                use_lock=False,
+            )
+            await self._conn.execute(
+                "INSERT INTO price_watches(task,item,currency,threshold,cadence,"
+                "budget,due,deadline) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    task,
+                    item,
+                    currency,
+                    limit,
+                    cadence,
+                    budget,
+                    now,
+                    now + cadence * budget,
+                ),
+            )
+        return f"Task {task} v1 · {goal}\n{step}"
+
     async def command(self, owner: Owner, command: str) -> str:
+        if command.partition(" ")[0] == "/watch":
+            return await self.create_watch(owner, command, int(time.time()))
         async with self._transaction("BEGIN IMMEDIATE"):
             await self.cleanup()
             return await self._apply(owner, command)
@@ -163,6 +221,10 @@ class Tasks(SqlStorage):
                     "DELETE FROM private_tasks WHERE id=?", (task,)
                 )
                 return "Task deleted."
+            if action in {"checkpoint", "block", "complete"} and await self._fetch_one(
+                "SELECT 1 FROM price_watches WHERE task=?", (task,)
+            ):
+                return "Only a verified check can update this watch."
             status = row["status"]
             result, step, decision = row["result"], row["step"], row["decision"]
             if action == "checkpoint" and status == "active":

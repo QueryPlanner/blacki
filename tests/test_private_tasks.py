@@ -1,7 +1,6 @@
 """Direct owner controls, persistence and isolation across restarts."""
 
 import asyncio
-from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
@@ -11,17 +10,6 @@ from blacki.core.storage.sqlite import create_connection
 from blacki.surfaces.telegram.tasks import HELP, STALE, Owner, Tasks
 
 OWNER = Owner("bot", 42, 7)
-
-
-@pytest.fixture
-async def tasks(tmp_path: Path) -> AsyncIterator[Tasks]:
-    conn = await create_connection(tmp_path / "private.db")
-    store = Tasks(conn, asyncio.Lock())
-    await store.initialize()
-    try:
-        yield store
-    finally:
-        await conn.close()
 
 
 async def test_resume_after_restart(tmp_path: Path) -> None:

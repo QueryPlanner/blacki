@@ -3,13 +3,17 @@
 import asyncio
 import os
 import warnings
-from collections.abc import Callable, Generator
+from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import AbstractContextManager
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import dotenv
 import pytest
+
+from blacki.core.storage.sqlite import create_connection
+from blacki.surfaces.telegram.tasks import Tasks
 
 os.environ.setdefault("BLACKI_WIKI_ENABLED", "false")
 
@@ -474,3 +478,14 @@ def mock_print_config() -> Callable[[type], AbstractContextManager[MagicMock]]:
             yield mock
 
     return _mock_print_config
+
+
+@pytest.fixture
+async def tasks(tmp_path: Path) -> AsyncIterator[Tasks]:
+    conn = await create_connection(tmp_path / "private.db")
+    store = Tasks(conn, asyncio.Lock())
+    await store.initialize()
+    try:
+        yield store
+    finally:
+        await conn.close()

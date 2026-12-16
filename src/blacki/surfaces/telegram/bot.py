@@ -74,6 +74,7 @@ from .types import (
     Video,
     WebAppInfo,
 )
+from .watches import PriceChecks
 
 if TYPE_CHECKING:
     from blacki.features.gmail.oauth import GmailOAuthService
@@ -1047,7 +1048,7 @@ class TelegramBot:
                 with wiki_turn(self._wiki_message_turn(message)):
                     await self._route_non_text_message(message)
             elif self._tasks is not None and (
-                message.text.partition(" ")[0] == "/task"
+                message.text.partition(" ")[0] in {"/task", "/watch"}
                 or message.text.strip().casefold().rstrip("?")
                 == "where did we leave off"
             ):
@@ -1066,6 +1067,12 @@ class TelegramBot:
                     )
         finally:
             self._chat_type_context.reset(token)
+
+    async def check_prices(self) -> None:
+        if self._tasks is not None and self._outbox is not None:
+            await PriceChecks(
+                self._tasks, self._outbox, self._bot_id, self.miniapp_user_authorized
+            ).tick()
 
     async def _private_command(self, tasks: Tasks, message: Message, text: str) -> None:
         chat = message.chat.id
