@@ -11,6 +11,7 @@ from typing import Any
 from .formatting import format_for_telegram
 from .outbox import Authorize, Outbox
 from .prices import quote, valid_item
+from .private_skills import suggest
 from .tasks import Owner, Tasks
 
 logger = logging.getLogger(__name__)
@@ -130,13 +131,16 @@ class PriceChecks:
             "updated=unixepoch(),version=version+1 WHERE id=?",
             (state, result, task),
         )
+        suggestion = ""
         if state == "completed":
             await self.tasks.conn.execute(
                 "UPDATE price_watches SET matched=1 WHERE task=?", (task,)
             )
+            if await suggest(self.tasks, task):
+                suggestion = f"\nReview a reusable draft with /skill show {task}."
         text = (
             f"Task {task} {state} · {row['item']} below "
-            f"{row['currency']} {row['threshold']}\n{result}"
+            f"{row['currency']} {row['threshold']}\n{result}{suggestion}"
         )
         await self.outbox.enqueue(
             owner.bot,

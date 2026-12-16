@@ -1048,7 +1048,8 @@ class TelegramBot:
                 with wiki_turn(self._wiki_message_turn(message)):
                     await self._route_non_text_message(message)
             elif self._tasks is not None and (
-                message.text.partition(" ")[0] in {"/task", "/watch", "/quiet"}
+                message.text.partition(" ")[0]
+                in {"/task", "/watch", "/quiet", "/skill"}
                 or message.text.strip().casefold().rstrip("?")
                 == "where did we leave off"
             ):
@@ -2052,6 +2053,8 @@ class TelegramBot:
             "*Commands:*\n"
             "• /start \\- Start a conversation\n"
             "• /help \\- Show this help message\n"
+            "• /task, /watch \\- Save progress or check a price privately\n"
+            "• /quiet, /skill \\- Manage alerts and private procedures\n"
             "• /reset \\- Start a fresh conversation session\n"
             "• /model \\<model\\-id\\> \\- Use an OpenAI model "
             "\\(e\\.g\\. gpt\\-6\\.1\\-terra\\)\n"

@@ -8,6 +8,7 @@ from typing import Any, cast
 from blacki.core.storage.base import SqlStorage
 
 from .prices import USAGE, amount, valid_item
+from .private_skills import manage
 from .quiet import configure
 
 
@@ -107,6 +108,18 @@ class Tasks(SqlStorage):
                 PRIMARY KEY(bot,chat)
             )
         """)
+        await self._ensure_columns(
+            "price_watches", {"suggested": "INTEGER NOT NULL DEFAULT 0"}
+        )
+        await self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS private_procedures(
+                source INTEGER PRIMARY KEY, bot TEXT NOT NULL,
+                chat INTEGER NOT NULL, topic INTEGER NOT NULL,
+                kind TEXT NOT NULL, minutes INTEGER NOT NULL, checks INTEGER NOT NULL,
+                body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+                version INTEGER NOT NULL DEFAULT 1, preview INTEGER NOT NULL DEFAULT 0
+            )
+        """)
         await self.cleanup()
 
     async def cleanup(self) -> None:
@@ -174,6 +187,8 @@ class Tasks(SqlStorage):
             return await self.create_watch(owner, command, int(time.time()))
         async with self._transaction("BEGIN IMMEDIATE"):
             await self.cleanup()
+            if command.partition(" ")[0] == "/skill":
+                return await manage(self, owner, command)
             if command.partition(" ")[0] == "/quiet":
                 return await configure(self, owner, command)
             return await self._apply(owner, command)
