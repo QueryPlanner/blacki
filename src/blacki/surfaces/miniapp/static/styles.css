@@ -143,10 +143,35 @@ footer { margin-top: clamp(80px, 12vw, 180px); padding-bottom: 40px; }
 .page-head { padding-top: 28px; padding-bottom: 8px; }
 .page-head h1 { font-size: clamp(2.6rem, 1.4rem + 5.2vw, 5rem); }
 .page-head p { margin-top: 12px; max-width: 46ch; }
-.preview h2 { margin: 24px 0 12px; font-size: var(--step-lead); }
-.preview .figs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.preview .figbox { padding: clamp(8px, 3vw, 20px); overflow-wrap: anywhere; }
-.preview .figbox b { font-size: clamp(1.5rem, 6vw, 3rem); }
+/* Today's opening readings stay in place as the rest of the page arrives. */
+.today-overview { display: grid; gap: 18px; padding-block: 12px 24px; font-variant-numeric: tabular-nums; }
+.today-title { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.today-title h1 { font-size: clamp(2rem, 5vw, 2.75rem); }
+.today-title time, .today-readings span, .today-overview small { color: var(--muted); font-size: var(--step-small); font-weight: 500; }
+.today-readings { display: grid; grid-template-columns: 1.15fr 1fr 1fr; gap: 8px; }
+.today-readings > div { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
+.today-readings b { font-size: clamp(1.2rem, 5.3vw, 2rem); line-height: 1.25; font-weight: 600; letter-spacing: -.03em; }
+.today-readings b small { margin-left: 3px; letter-spacing: 0; }
+.today-next { display: grid; gap: 4px; padding: 14px 16px 16px; border-radius: 0 0 var(--key-r) var(--key-r); background: var(--accent); color: var(--accent-ink); text-decoration: none; text-align: left; }
+.today-next b { display: flex; align-items: center; justify-content: space-between; gap: 16px; font-weight: 600; line-height: 1.25; }
+.today-next b::after { content: ""; width: 8px; height: 8px; flex: none; border: solid currentColor; border-width: 2px 2px 0 0; transform: rotate(45deg); }
+.today-next span { max-width: 60ch; font-size: var(--step-small); }
+.today-next:hover b, .today-next:active b { text-decoration: underline; text-underline-offset: 3px; }
+.today-totals h2 { font-size: var(--step-lead); line-height: 1.25; margin-bottom: 4px; }
+.today-progress { display: grid; grid-template-columns: auto 1fr; align-items: baseline; gap: 5px 14px; padding-block: 8px; border-bottom: 1px solid var(--surface-2); }
+.today-progress b { text-align: right; font-weight: 600; overflow-wrap: anywhere; }
+.today-progress progress { grid-column: 1 / -1; display: block; appearance: none; width: 100%; height: 5px; border: 0; background: var(--surface-2); accent-color: var(--accent); }
+.today-progress progress::-webkit-progress-bar { background: var(--surface-2); }
+.today-progress progress::-webkit-progress-value { background: var(--accent); }
+.today-links { display: flex; flex-wrap: wrap; column-gap: 24px; margin-block: -10px; }
+.today-links a { display: inline-flex; align-items: center; min-height: 44px; color: var(--ink); font-size: .9375rem; font-weight: 500; text-underline-offset: 4px; }
+.today-links a:is(:hover, :active) { text-decoration-thickness: 2px; }
+.today-overview + .page-body > div:empty { display: none; }
+@media (min-width: 760px) {
+  .today-overview { grid-template-columns: 1fr 1fr; column-gap: clamp(32px, 6vw, 84px); align-items: start; }
+  .today-title, .today-readings, .today-next, .today-links { grid-column: 1; }
+  .today-totals { grid-column: 2; grid-row: 1 / 5; }
+}
 .tabs { display: flex; gap: 4px; margin-top: 28px; overflow-x: auto; scrollbar-width: none; }
 .tabs button { flex: 0 0 auto; padding: 10px 18px 12px; background: var(--surface); color: var(--muted); font-weight: 500; border-radius: 0 0 var(--radius-selector) var(--radius-selector); }
 .tabs button[aria-selected="true"] { background: var(--accent); color: var(--accent-ink); }
