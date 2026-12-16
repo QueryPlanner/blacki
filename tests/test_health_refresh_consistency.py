@@ -1,7 +1,7 @@
 """Verify the same successful refresh reaches chat and owner-only Mini App reads."""
 
 from collections.abc import AsyncIterator
-from datetime import timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import create_autospec
@@ -22,9 +22,10 @@ from blacki.features.health.config import (
     GOOGLE_HEALTH_SCOPES,
     GoogleHealthConfig,
 )
-from blacki.features.health.service import GoogleHealthService
+from blacki.features.health.normalize import daily_steps, normalize_data_points
+from blacki.features.health.service import GoogleHealthService, _sync_window
 from blacki.surfaces.miniapp.service import MiniAppService
-from blacki.surfaces.miniapp.sources import MiniAppUser, _today, resolve
+from blacki.surfaces.miniapp.sources import MiniAppUser, _steps_by_day, _today, resolve
 
 USER = MiniAppUser(42)
 OWNER = USER.chat_user_id
@@ -219,3 +220,72 @@ async def test_no_archive_without_scope_and_consent(
     client.list_data_points.return_value = [{"opaque": True}]
     assert (await service.sync_all(due_only=True))[0].status == "success"
     assert (await service.storage.archive.coverage(OWNER))["observations_stored"] == 0
+
+
+def test_daily_totals_across_platforms_and_midnight() -> None:
+    def sample(count: int, platform: str, **interval: Any) -> dict[str, Any]:
+        return {
+            "steps": {"count": count, "interval": interval},
+            "dataSource": {"platform": platform},
+        }
+
+    points = [
+        sample(
+            100,
+            "phone",
+            civilStartTime="2026-11-30T23:45:00",
+            startTime="2026-12-01T02:45:00Z",
+        ),
+        sample(60, "watch", startTime="2026-12-01T01:15:00Z", startUtcOffset="-14400s"),
+        sample(
+            70, "watch", startTime="2026-11-30T21:20:00-04:00", startUtcOffset="-14400s"
+        ),
+        sample(0, "phone", startTime="2026-11-30T19:20:00Z", startUtcOffset="19800s"),
+        sample(60, "watch", startTime="invalid", startUtcOffset="19800s"),
+        sample(-200, "watch", startTime="2026-11-29T08:00:00Z"),
+    ]
+    expected = {"2026-11-30": 130, "2026-12-01": 0}
+    assert daily_steps(points) == expected
+    assert {
+        r.date: r.steps for r in normalize_data_points({"steps": points})
+    } == expected
+    assert _steps_by_day(points) == {
+        date.fromisoformat(k): v for k, v in expected.items()
+    }
+
+
+async def test_sync_local_day_window_and_travel(
+    connected: tuple[GoogleHealthService, MiniAppService, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENT_TIMEZONE", "Asia/Kolkata")
+    service, _, client = connected
+    start, end = _sync_window(1)
+    assert start.endswith("T00:00:00+05:30") and end.endswith("T00:00:00+05:30")
+    today = datetime.fromisoformat(start).date()
+    prior = (today - timedelta(days=1)).isoformat()
+    await service.storage.upsert_daily_summaries(OWNER, [{"date": prior, "steps": 100}])
+    client.list_data_points.return_value = [
+        {
+            "steps": {
+                "count": 5,
+                "interval": {
+                    "startTime": f"{prior}T20:00:00Z",
+                    "startUtcOffset": "19800s",
+                },
+            }
+        },
+        {
+            "steps": {
+                "count": 7,
+                "interval": {
+                    "startTime": f"{prior}T21:00:00Z",
+                    "startUtcOffset": "-18000s",
+                },
+            }
+        },
+    ]
+    assert (await service.sync_user(OWNER, days=1)).status == "success"
+    assert [
+        (r["date"], r["steps"]) for r in (await service.summary(OWNER, days=2))["days"]
+    ] == [(prior, 100), (today.isoformat(), 5)]
