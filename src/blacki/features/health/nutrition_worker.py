@@ -26,6 +26,18 @@ _MAX_BACKOFF_SECONDS = 3600.0
 _POLL_INTERVAL_SECONDS = 60.0
 _TOKEN_EXPIRY_SAFETY_MARGIN_SECONDS = 60.0
 _TERMINAL_REVISION_STATES = {"synced", "deleted", "failed", "cancelled"}
+# A completed Operation may still report an ambiguous server failure. Only
+# explicit Google RPC rejections (status or numeric code) prove no creation.
+_CREATE_REJECTIONS = {
+    "INVALID_ARGUMENT",
+    "provider_error_3",
+    "PERMISSION_DENIED",
+    "provider_error_7",
+    "RESOURCE_EXHAUSTED",
+    "provider_error_8",
+    "UNAUTHENTICATED",
+    "provider_error_16",
+}
 
 
 class NutritionExportWorker:
@@ -198,6 +210,11 @@ class NutritionExportWorker:
             await self._backoff(nutrition, meal_id, attempts, desired_revision, exc)
             return
 
+        # An edit or withdrawal took over while Google rejected the old create.
+        # A withdrawal shares its local key, so the revision check alone is
+        # insufficient to protect its status from the obsolete result.
+        if outcome == "superseded":
+            return
         if outcome == "resolved":
             await nutrition.record_remote_result(int(pending["sequence"]))
             still_pending, _ = _select_pending_revision(
@@ -267,6 +284,15 @@ class NutritionExportWorker:
             )
             return "failed", _ProviderError("unverified_meal_id")
 
+        async def rejected(
+            error: Exception, *, retry: bool = False
+        ) -> tuple[str, Exception | None]:
+            if await nutrition.reject_revision(
+                sequence, "queued" if retry else "failed"
+            ):
+                return "superseded", None
+            return ("retry" if retry else "failed"), error
+
         if is_upsert:
             if revision["state"] != "queued":
                 return await unverified()
@@ -302,22 +328,20 @@ class NutritionExportWorker:
                     json.loads(revision["payload_json"]),
                 )
         except GoogleHealthAuthError:
-            await nutrition.revision_state(sequence, "queued")
+            await nutrition.reject_revision(sequence, "queued")
             raise
         except GoogleHealthApiError as exc:
             if not is_upsert and exc.status_code == 404:
                 await nutrition.revision_state(sequence, "deleted")
                 return "resolved", None
             if exc.status_code == 429:
-                await nutrition.revision_state(sequence, "queued")
-                return "retry", exc
+                return await rejected(exc, retry=True)
             if is_upsert and exc.status_code not in {400, 403, 404, 422}:
                 return await unverified()
             if _is_transient(exc):
                 await nutrition.revision_state(sequence, "uncertain")
                 return "retry", exc
-            await nutrition.revision_state(sequence, "failed")
-            return "failed", exc
+            return await rejected(exc)
 
         if operation.successful:
             if is_upsert:
@@ -334,8 +358,12 @@ class NutritionExportWorker:
                 return await unverified()
             await nutrition.revision_state(sequence, "uncertain")
             return "retry", None
-        await nutrition.revision_state(sequence, "failed")
-        return "failed", _ProviderError(operation.error_code)
+        if is_upsert and (
+            operation.response is not None
+            or operation.error_code not in _CREATE_REJECTIONS
+        ):
+            return await unverified()
+        return await rejected(_ProviderError(operation.error_code))
 
     async def _backoff(
         self,

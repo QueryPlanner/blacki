@@ -234,8 +234,8 @@ async def test_transport_failure_blocks_create_and_reconciles_only_delete(
                 done=True, name="op/e", error_code="internal", response=None
             ),
             "failed",
-            "failed",
-            "internal",
+            "uncertain",
+            "unverified_meal_id",
         ),
         (
             "delete",
@@ -878,3 +878,94 @@ async def test_create_cannot_delete_or_rebind_an_existing_google_id(
     assert client.create_nutrition_log.await_count == 2
     assert (await storage.nutrition.revisions(77))[0]["state"] == "uncertain"
     assert (await storage.nutrition.revisions(76))[0]["provider_name"] == RESOURCE
+
+
+@pytest.mark.parametrize("withdraw_only", [False, True])
+@pytest.mark.parametrize("status", [200, 400, 401, 403, 429, 503])
+async def test_edit_during_rejected_create(
+    connected_worker: WorkerFixture, status: int, withdraw_only: bool
+) -> None:
+    worker, _, storage = connected_worker
+    nutrition = storage.nutrition
+    await _enqueue(storage, 78)
+    replacement = {
+        "nutritionLog": {**PAYLOAD["nutritionLog"], "foodDisplayName": "Soup"}
+    }
+    posts: list[dict[str, Any]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "oauth2.googleapis.com":
+            return httpx.Response(
+                200, json={"access_token": "token", "expires_in": 3600}
+            )
+        assert request.method == "POST" and request.url.path.endswith("/dataPoints")
+        posts.append(json.loads(request.content))
+        if len(posts) == 1:
+            # The edit runs while the original POST is still in flight.
+            key = await nutrition.latest_remote_resource(78, HEALTH_USER_ID)
+            assert key
+            await _enqueue(storage, 78, operation="delete", target_resource_name=key)
+            if not withdraw_only:
+                await _enqueue(storage, 78, payload=replacement)
+            if status == 200:
+                return httpx.Response(200, json={"done": True, "error": {"code": 3}})
+            return httpx.Response(status, json={"error": {"code": status}})
+        return httpx.Response(200, json={"done": True, "response": {"name": RESOURCE}})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    worker.client = GoogleHealthClient(worker.config, http_client=http)
+    await worker._dispatch_due()
+    if status in (401, 403):
+        assert (await nutrition.meal(78) or {})["status"] == "authorization_required"
+        await storage.upsert_connection(
+            telegram_user_id=USER_ID,
+            encrypted_refresh_token=worker.config.cipher.encrypt("new"),
+            health_user_id=HEALTH_USER_ID,
+            legacy_fitbit_user_id=None,
+            scopes=GOOGLE_HEALTH_SCOPES,
+        )
+    await worker._dispatch_due()
+    await worker._dispatch_due()
+    await worker.close()
+    states = [r["state"] for r in await nutrition.revisions(78)]
+    if status == 503:
+        assert states[:2] == ["uncertain", "queued"]
+        assert await nutrition.counts(USER_ID) == {"unverified_meal_id": 1}
+        assert posts == [PAYLOAD]
+    else:
+        assert states[:2] == ["cancelled", "cancelled"]
+        assert await nutrition.counts(USER_ID) == {
+            "deleted" if withdraw_only else "synced": 1
+        }
+        assert posts == ([PAYLOAD] if withdraw_only else [PAYLOAD, replacement])
+
+
+async def test_interrupted_rejection_cannot_leave_a_half_cancelled_pair(
+    connected_worker: WorkerFixture,
+) -> None:
+    worker, client, storage = connected_worker
+    nutrition = storage.nutrition
+    await _enqueue(storage, 79)
+    original = (await nutrition.revisions(79))[0]
+    await nutrition.revision_state(original["sequence"], "in_flight")
+    await _enqueue(
+        storage, 79, operation="delete", target_resource_name=original["resource_name"]
+    )
+    await _enqueue(storage, 79)
+    await storage.conn.execute("""
+        CREATE TEMP TRIGGER interrupt_rejection BEFORE UPDATE ON nutrition_revisions
+        WHEN OLD.operation = 'upsert' AND NEW.state = 'cancelled'
+        BEGIN SELECT RAISE(ABORT, 'interrupted'); END
+    """)
+    with pytest.raises(aiosqlite.IntegrityError, match="interrupted"):
+        await nutrition.reject_revision(original["sequence"], "queued")
+    assert [r["state"] for r in await nutrition.revisions(79)] == [
+        "in_flight",
+        "queued",
+        "queued",
+    ]
+    # After a crash, the live rejection is no longer known. Block replay.
+    await worker._dispatch_due()
+    assert await nutrition.counts(USER_ID) == {"unverified_meal_id": 1}
+    client.create_nutrition_log.assert_not_awaited()
+    client.delete_nutrition_log.assert_not_awaited()

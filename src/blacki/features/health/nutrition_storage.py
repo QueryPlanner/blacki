@@ -304,6 +304,33 @@ class NutritionStorage(SqlStorage):
             )
         )
 
+    async def reject_revision(self, sequence: int, state: str) -> bool:
+        """Retire a withdrawal queued during a definitively rejected create.
+
+        Only the dispatch that received the rejection has this proof. Never
+        infer it on restart from a missing ID or an old terminal state.
+        """
+        async with self._transaction():
+            superseded = await self._execute_write(
+                """
+                UPDATE nutrition_revisions SET state = 'cancelled'
+                WHERE operation = 'delete' AND state = 'queued' AND sequence > ?
+                  AND (meal_id, resource_name) IN (
+                      SELECT meal_id, resource_name FROM nutrition_revisions
+                      WHERE sequence = ? AND operation = 'upsert'
+                        AND state = 'in_flight' AND provider_name IS NULL
+                  )
+                """,
+                (sequence, sequence),
+                use_lock=False,
+            )
+            await self._conn.execute(
+                "UPDATE nutrition_revisions SET state = ? "
+                "WHERE sequence = ? AND state = 'in_flight'",
+                ("cancelled" if superseded else state, sequence),
+            )
+            return bool(superseded)
+
     async def revision_state(self, sequence: int, state: str) -> None:
         """Record provider progress for one immutable revision."""
         async with self._transaction():
