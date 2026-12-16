@@ -91,7 +91,7 @@ function drawNav(current) {
   topnav.replaceChildren(...pages.map(link),
     h("a", { href: "#sources", onclick: e => { e.preventDefault(); openSources(); } }, "Data sources"));
   const primary = PRIMARY.map((id) => pages.find((p) => p.id === id)).filter(Boolean);
-  const moreActive = !PRIMARY.includes(current);
+  const moreActive = current !== "#control" && !PRIMARY.includes(current);
   const more = h("a", { href: "#more", "aria-current": moreActive ? "page" : null, onclick: (e) => { e.preventDefault(); openMore(); } }, "More");
   tabbar.replaceChildren(...primary.map((p) => { const a = link(p); a.textContent = p.id === "foryou" ? "For you" : p.title; return a; }), more);
 }
@@ -163,31 +163,126 @@ function showError(message) {
   main.replaceChildren(h("div", { class: "wrap page-head" }, h("h1", {}, "Hmm."), h("p", {}, message)));
 }
 
-function showPreview(page) {
-  // The normal page stays interactive once mounted. Never replace a live form
-  // or a selected day while the heavier activity sources finish loading.
-  const days = page.data.days?.rows ?? [];
-  const day = [...days].reverse().find(d => d.asleep != null || d.hrv != null || d.resting_hr != null);
-  const summary = h("div", { class: "wrap page-head preview" }, h("h1", {}, "Today"));
-  if (day) {
-    const stat = (label, value, unit) => h("div", { class: "figbox" },
-      h("b", {}, value == null ? "–" : value, value != null && h("small", {}, unit)),
-      h("span", {}, label));
-    summary.append(
-      h("h2", {}, `Recovery · ${shortDate(day.date)}`),
-      h("div", { class: "figs" },
-        stat("Sleep", day.asleep == null ? null : (day.asleep / 60).toFixed(1), "h"),
-        stat("HRV", day.hrv, "ms"), stat("Resting heart rate", day.resting_hr, "bpm")));
-  } else {
-    summary.append(h("p", {}, "No recent recovery readings available."));
+// Today uses the same dated rows in the opening preview and the full view.
+// A later heart reading must not silently move an older sleep to a new date.
+const recorded = value => Number.isFinite(value) && value >= 0;
+const number = value => value.toLocaleString("en-GB", { maximumFractionDigits: 1 });
+function duration(minutes) {
+  const total = Math.round(minutes);
+  return (total >= 60 ? Math.floor(total / 60) + "h " : "") + (total % 60) + "m";
+}
+
+function recoverySummary(days) {
+  const recent = [...days].reverse();
+  const reading = (field, label, unit) => {
+    const row = recent.find(d => recorded(d[field]));
+    return h("div", {},
+      h("span", {}, label),
+      h("b", {}, !row ? "–" : field === "asleep" ? duration(row[field]) : number(row[field]),
+        row && unit && h("small", {}, unit)),
+      h("small", {}, row ? shortDate(row.date) : "No reading"));
+  };
+  return h("div", { class: "today-readings" },
+    reading("asleep", "Sleep"), reading("hrv", "HRV", "ms"), reading("resting_hr", "Resting HR", "bpm"));
+}
+
+function nextStep(data, day, meal, goals) {
+  if (["not_connected", "archive_consent_required"].includes(data.days?.status)) {
+    return ["health", "Set up Google Health", "Use /connect_health in the Telegram chat to see your readings."];
   }
-  summary.append(h("p", { class: "note", role: "status" }, "Loading steps, training and the rest of your day…"));
-  main.replaceChildren(summary);
+  if ([data.days, data.food, data.targets].some(source => source?.status !== "ok")) {
+    return ["today", "Retry loading", "Some records are unavailable. Your totals may be incomplete."];
+  }
+  if (recorded(day?.asleep) && day.asleep < goals.sleep_minutes) {
+    return ["health", "Review sleep history", duration(goals.sleep_minutes - day.asleep) + " below your saved sleep goal."];
+  }
+  if (recorded(meal?.protein) && meal.protein < goals.protein_g) {
+    return ["food", "Review logged meals", number(goals.protein_g - meal.protein) + " g short of your protein target in the log."];
+  }
+  if (recorded(day?.steps) && day.steps < goals.steps) {
+    return ["training", "Check your activity", number(goals.steps - day.steps) + " steps to your saved goal."];
+  }
+  if (!meal) {
+    return ["food", "View meal log", "No meals logged today. Send a meal to Blacki in Telegram to add it."];
+  }
+  if (!goals.protein_g && !goals.calories_kcal) {
+    return ["food", "Choose food targets", "Save a protein or calorie target to track your progress here."];
+  }
+  return ["training", "Review this week’s training", "See recent sessions and log a lift."];
+}
+
+function progressRow(label, value, unit, target) {
+  const measured = recorded(value);
+  const amount = n => unit === "min" ? duration(n) : number(n) + unit;
+  return h("div", { class: "today-progress" },
+    h("span", {}, label),
+    h("b", {}, measured ? amount(value) : "–", target && h("small", {}, " / " + amount(target))),
+    measured && target && h("progress", { max: target, value: Math.min(value, target), "aria-label": label }));
+}
+
+function paintToday(header, page) {
+  const { data, local_date: date } = page;
+  const days = data.days?.rows ?? [];
+  header.replaceChildren(
+    h("div", { class: "today-title" }, h("h1", {}, "Today"),
+      date && h("time", { datetime: date }, shortDate(date))),
+    recoverySummary(days));
+  if (page.deferred) {
+    header.append(h("p", { class: "note", role: "status" }, "Loading steps, meals and training…"));
+    return;
+  }
+
+  const day = days.find(d => d.date === date);
+  const meal = data.food?.rows.find(d => d.date === date);
+  // The slider starts on a preview value. Only a saved target can enter this comparison.
+  const saved = data.targets?.rows[0] ?? {};
+  const goals = Object.fromEntries(Object.entries(saved).filter(([, n]) => recorded(n) && n > 0));
+  const [destination, action, reason] = nextStep(data, day, meal, goals);
+  const links = [["health", "Sleep history"], ["food", "Meal log"], ["training", "Workouts"]];
+  header.append(
+    h(destination === "today" ? "button" : "a", {
+      class: "today-next",
+      ...(destination === "today" ? { type: "button", onclick: ui.reload } : { href: "#page/" + destination }),
+    },
+      h("b", {}, action), h("span", {}, reason)),
+    h("div", { class: "today-totals" },
+      h("h2", {}, "Recorded today"),
+      progressRow("Steps", day?.steps, "", goals.steps),
+      goals.sleep_minutes && progressRow("Sleep", day?.asleep, "min", goals.sleep_minutes),
+      progressRow("Protein", meal?.protein, " g", goals.protein_g),
+      // The archive can use zero for meals with no calorie field.
+      progressRow("Calories", meal?.kcal || null, " kcal", goals.calories_kcal)),
+    h("nav", { class: "today-links", "aria-label": "More for today" },
+      links.filter(([id]) => id !== destination).map(([id, label]) => h("a", { href: "#page/" + id }, label))));
+}
+
+function showPreview(page) {
+  const header = h("header", { class: "wrap today-overview" });
+  paintToday(header, page);
+  main.replaceChildren(header);
+  performance.mark?.("blacki:preview");
+}
+
+function showHealthPreview(page) {
+  const week = page.data.days.rows.slice(-8, -1);
+  const count = field => week.filter(d => Number.isFinite(d[field])).length;
+  main.replaceChildren(h("div", { class: "wrap page-head preview" }, h("h1", {}, "Health"),
+    week.length > 0 && h("p", {}, `${shortDate(week[0].date)}–${shortDate(week.at(-1).date)} · Sleep ${count("asleep")}/7 · Resting heart rate ${count("resting_hr")}/7`),
+    h("p", { class: "note", role: "status" }, "Loading steps and trend comparisons…")));
   performance.mark?.("blacki:preview");
 }
 
 function showPage(page, preserveScroll) {
   const ctx = new RenderContext({ ir: page.ir, data: page.data, kind: page.kind, pageId: page.id, api, ui });
+  if (ctx.builtin && page.id === "today" && page.local_date) {
+    ctx.header = h("header", { class: "wrap today-overview" });
+    paintToday(ctx.header, page);
+    ctx.onTargetSaved = ({ kind, value }) => {
+      const previous = page.data.targets?.rows[0];
+      page.data.targets = { status: "ok", rows: [{ ...previous, [kind]: value }] };
+      paintToday(ctx.header, page);
+    };
+  }
   const view = renderPage(ctx);
   if (page.kind === "agent") view.prepend(h("div", { class: "wrap made-by" }, h("span", {}, `Made by Blacki · version ${page.version}`)));
   main.replaceChildren(view);
@@ -209,7 +304,7 @@ function showCard(card) {
 
 function currentPath() {
   const path = location.hash.slice(1);
-  return /^(page\/[a-z][a-z0-9-]{1,31}|card\/[A-Za-z0-9_-]{1,40})$/.test(path) ? path : "page/today";
+  return /^(control|page\/[a-z][a-z0-9-]{1,31}|card\/[A-Za-z0-9_-]{1,40})$/.test(path) ? path : "page/today";
 }
 
 let navigation = 0;
@@ -217,19 +312,26 @@ async function route(initial) {
   const visit = ++navigation;
   const path = currentPath();
   const [kind, id] = path.split("/");
-  drawNav(kind === "card" ? "foryou" : id);
+  drawNav(kind === "control" ? "#control" : kind === "card" ? "foryou" : id);
   if (tg?.BackButton) {
     path === "page/today" ? tg.BackButton.hide() : tg.BackButton.show();
   }
   try {
     if (initial?.error) throw new Error(initial.error);
     if (!initial?.item) main.replaceChildren(h("div", { class: "wrap loading" }, h("p", { class: "note" }, "Loading…")));
-    const deferred = path === "page/today" && initial?.item?.deferred;
-    if (deferred) showPreview(initial.item);
-    const item = deferred || !initial?.item ? await call("GET", path) : initial.item;
+    const deferred = kind === "page" && initial?.item?.deferred;
+    if (deferred && id === "health") showHealthPreview(initial.item);
+    else if (deferred) showPreview(initial.item);
+    const [item, controls] = await Promise.all([
+      deferred || !initial?.item ? call("GET", path) : initial.item,
+      kind === "control" ? import("./control.js") : null,
+    ]);
     // A slow older request must never overwrite a newer tab or reload.
     if (visit !== navigation) return;
-    if (kind === "card") showCard(item);
+    if (controls) {
+      main.replaceChildren(controls.renderControl(item, ui));
+      window.scrollTo(0, 0);
+    } else if (kind === "card") showCard(item);
     else showPage(item, deferred);
     if (visit === 1) performance.mark?.("blacki:first-view");
   } catch (err) {

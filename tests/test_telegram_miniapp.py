@@ -25,6 +25,7 @@ from blacki.surfaces.telegram import TelegramConfig
 from blacki.surfaces.telegram.access import TelegramAccessStorage
 from blacki.surfaces.telegram.api import TelegramApiClient
 from blacki.surfaces.telegram.bot import TelegramBot
+from blacki.surfaces.telegram.tasks import Tasks
 from blacki.surfaces.telegram.types import ChatType, Message
 
 LAUNCH_URL = "https://app.example.test/miniapp/"
@@ -33,10 +34,18 @@ ACCESS_CODE = "open-sesame"
 
 @pytest.fixture(autouse=True)
 def restore_miniapp_hooks() -> Iterator[None]:
-    orig_auth, orig_prompt = hooks.authorize, hooks.send_prompt
+    orig_auth, orig_prompt, orig_id = (
+        hooks.authorize,
+        hooks.send_prompt,
+        hooks.control_bot_id,
+    )
     original_sources = hooks.source_settings
     yield
-    hooks.authorize, hooks.send_prompt = orig_auth, orig_prompt
+    hooks.authorize, hooks.send_prompt, hooks.control_bot_id = (
+        orig_auth,
+        orig_prompt,
+        orig_id,
+    )
     hooks.source_settings = original_sources
 
 
@@ -99,6 +108,20 @@ async def test_source_settings_follow_the_running_bot(tmp_path: Path) -> None:
         await bot.google_health_service.close()
         await bot.gmail_oauth_service.close()
         await db.close()
+
+
+async def test_control_center_uses_active_bot_scope(tmp_path: Path) -> None:
+    bot, _ = _bot()
+    container = await AppContainer.create(tmp_path / "control.db")
+    try:
+        bot._tasks = Tasks(container.conn, container.lock)
+        bot.attach_miniapp(None)
+        assert hooks.control_bot_id == bot._bot_id
+        bot._tasks = None
+        bot.attach_miniapp(None)
+        assert hooks.control_bot_id is None
+    finally:
+        await container.close()
 
 
 async def test_attach_and_menu_button(caplog: pytest.LogCaptureFixture) -> None:

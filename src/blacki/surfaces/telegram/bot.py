@@ -400,6 +400,7 @@ class TelegramBot:
             gmail=self.gmail_oauth_service is not None,
             wiki_path=self.wiki_store.path if self.wiki_store else None,
         )
+        hooks.control_bot_id = self._bot_id if self._tasks is not None else None
         if launch_url:
             self._spawn_background(self._set_miniapp_menu_button(launch_url))
 
