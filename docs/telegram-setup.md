@@ -417,3 +417,20 @@ The database stores the owner, aliases, URLs, connection state and enabled
 tool names. Keep its permissions private. Without it the bot ignores MCP
 commands and continues to use the existing wiki. No MCP environment variables
 or new GitHub secrets are required.
+
+## Private task checkpoints
+
+In a private topic, send /task new Review budget. Save an owner-verified result
+with /task checkpoint 1 v1 Totals checked | Review changes | Approve changes?
+using the ID and version in the reply. Ask “Where did we leave off?” or use
+/task show 1 to read progress. Use /task for the last 20 tasks and controls.
+A block records an expired sandbox or disconnected integration. Restore the
+source or reconnect separately before resuming. A decision is only a note.
+Nothing is replayed or authorized by resuming.
+
+Enter short, non-sensitive labels only. Filters reject common secret formats
+but cannot recognize arbitrary private prose. Blacki does not import source
+files, model conversations or email into checkpoints. Settings remain in
+the wiki. Active, paused and blocked tasks persist until you finish or delete
+them. Use /task delete 1 v2 to remove a record. Completed and cancelled tasks
+are purged after 30 days on startup or the next task command.

@@ -51,6 +51,7 @@ from .outbox import Outbox
 from .progress_callbacks import clear_telegram_progress_for_conversation
 from .settings_menu import SettingsMenu
 from .streaming import split_long_message
+from .tasks import Owner, Tasks
 from .transcription import (
     MAX_CLOUDFLARE_WHISPER_AUDIO_BYTES,
     MAX_CONCURRENT_CLOUDFLARE_TRANSCRIPTIONS,
@@ -284,6 +285,7 @@ class TelegramBot:
         wiki_store: WikiStore | None = None,
         inbox: TelegramInbox | None = None,
         outbox: Outbox | None = None,
+        tasks: Tasks | None = None,
     ) -> None:
         self.config = config
         self.runtime = runtime
@@ -292,6 +294,7 @@ class TelegramBot:
         self.access_storage = access_storage
         self.wiki_store = wiki_store
         self._inbox = inbox
+        self._tasks = tasks
         self._outbox = outbox
         self._event = ContextVar[str]("telegram_delivery", default="")
         self._bot_id = hashlib.sha256(
@@ -1043,6 +1046,12 @@ class TelegramBot:
             if message.text is None:
                 with wiki_turn(self._wiki_message_turn(message)):
                     await self._route_non_text_message(message)
+            elif self._tasks is not None and (
+                message.text.partition(" ")[0] == "/task"
+                or message.text.strip().casefold().rstrip("?")
+                == "where did we leave off"
+            ):
+                await self._private_command(self._tasks, message, message.text)
             elif message.text.startswith("/"):
                 await self._handle_command(message, message.text)
             else:
@@ -1057,6 +1066,28 @@ class TelegramBot:
                     )
         finally:
             self._chat_type_context.reset(token)
+
+    async def _private_command(self, tasks: Tasks, message: Message, text: str) -> None:
+        chat = message.chat.id
+        if (
+            message.chat.type != ChatType.PRIVATE
+            or chat <= 0
+            or not message.from_user
+            or message.from_user.id != chat
+            or message.from_user.is_bot
+            or _is_forwarded(message)
+            or not await self.miniapp_user_authorized(chat)
+        ):
+            return
+        owner = Owner(self._bot_id, chat, message.message_thread_id or 0)
+        reply = await tasks.command(
+            owner, text if text.startswith("/") else "/task latest"
+        )
+        await self._send_final_response(
+            chat_id=chat,
+            message_thread_id=message.message_thread_id,
+            response_text=reply,
+        )
 
     def _wiki_message_turn(self, message: Message) -> WikiTurn | None:
         if (
