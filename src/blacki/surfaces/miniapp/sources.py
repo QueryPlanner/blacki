@@ -27,7 +27,11 @@ from blacki.container import AppContainer
 from blacki.core.identity import health_user_id_for_telegram_user
 from blacki.core.timezone import get_app_timezone, now_utc
 from blacki.features.health.config import GOOGLE_HEALTH_ARCHIVE_CONSENT_VERSION
-from blacki.features.health.normalize import _duration_seconds, _interval_seconds
+from blacki.features.health.normalize import (
+    _duration_seconds,
+    _interval_seconds,
+    daily_steps,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -520,23 +524,10 @@ def _daily_values(
 
 
 def _steps_by_day(records: Iterable[dict[str, Any]]) -> dict[date, int]:
-    """Sum steps per local day per platform, keeping the larger platform total."""
-    per: dict[date, dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    for rec in records:
-        body = rec.get("steps") or {}
-        iv = body.get("interval") or {}
-        try:
-            day = (
-                _civil(iv["civilStartTime"]["date"])
-                if "civilStartTime" in iv
-                else _local(iv["startTime"], iv.get("startUtcOffset")).date()
-            )
-            count = int(body.get("count", 0))
-        except (KeyError, TypeError, ValueError):
-            continue
-        platform = str((rec.get("dataSource") or {}).get("platform", "?"))
-        per[day][platform] += count
-    return {d: max(v.values()) for d, v in per.items()}
+    """Use the same daily totals as the private Telegram summary."""
+    return {
+        date.fromisoformat(day): count for day, count in daily_steps(records).items()
+    }
 
 
 def _sleep_nights(

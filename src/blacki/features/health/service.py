@@ -11,7 +11,7 @@ from typing import Any
 
 from blacki.core.crypto import TokenEncryptionError
 from blacki.core.identity import health_user_id_for_telegram_user
-from blacki.core.timezone import now_utc
+from blacki.core.timezone import get_app_timezone, now_utc
 
 from .catalog import HEALTH_STREAMS, SCOPE_PREFIX
 from .client import GoogleHealthApiError, GoogleHealthAuthError, GoogleHealthClient
@@ -326,7 +326,13 @@ class GoogleHealthService:
             data_by_type[data_type] = points
             records_fetched += len(points)
 
-        normalized_days = normalize_data_points(data_by_type)
+        # Travel or a provider returning a crossing interval must not overwrite
+        # previously saved days outside the replacement window.
+        normalized_days = [
+            day
+            for day in normalize_data_points(data_by_type)
+            if start_time[:10] <= day.date < end_time[:10]
+        ]
         published = await self.storage.replace_daily_summaries(
             user_id,
             [day.to_dict() for day in normalized_days],
@@ -511,12 +517,16 @@ def _hash_state(state: str) -> str:
 
 def _sync_window(days: int) -> tuple[str, str]:
     start_date, end_date = _date_window(days)
-    return f"{start_date}T00:00:00Z", f"{end_date}T00:00:00Z"
+    zone = get_app_timezone()
+    return (
+        datetime.fromisoformat(start_date).replace(tzinfo=zone).isoformat(),
+        datetime.fromisoformat(end_date).replace(tzinfo=zone).isoformat(),
+    )
 
 
 def _date_window(days: int) -> tuple[str, str]:
     safe_days = max(1, min(days, 14))
-    current = now_utc().date()
+    current = now_utc().astimezone(get_app_timezone()).date()
     return (
         (current - timedelta(days=safe_days - 1)).isoformat(),
         (current + timedelta(days=1)).isoformat(),
